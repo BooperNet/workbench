@@ -1,5 +1,7 @@
 FROM docker.io/library/node:26-trixie-slim
 
+LABEL dev.boopernet.workbench.image=workbench
+
 # Tools the agent needs for ordinary repo work. gh comes from GitHub's apt repo.
 # The root filesystem is read-only at runtime, so anything else the agent
 # needs goes into the workspace or home volume (npm, pip --user, venvs).

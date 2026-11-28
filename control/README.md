@@ -50,6 +50,16 @@ One-time setup:
 3. `cd infra && terraform output -raw workbench_access_aud | podman secret create --replace workbench_access_aud -`
 4. `podman compose up -d --build --force-recreate` here.
 
+After a rebuild, remove the old control images (compose leaves them untagged;
+the `control` label is set on the final stage only):
+
+```sh
+podman image prune -f --filter label=dev.boopernet.workbench.image
+```
+
+This removes only untagged images with that label, never tagged ones, images a
+container uses, or other stacks' images. It is not hooked into compose.
+
 Secrets used: `workbench_access_aud`, `phone_remote_allowed_emails` (the same
 Access email list), `wb_github_app_key`, `wb_github_client_secret`.
 

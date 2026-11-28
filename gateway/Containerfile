@@ -1,5 +1,7 @@
 FROM docker.io/mitmproxy/mitmproxy:12.3.1
 
+LABEL dev.boopernet.workbench.image=gateway
+
 COPY gateway.py /app/gateway.py
 COPY test_gateway.py /app/test_gateway.py
 

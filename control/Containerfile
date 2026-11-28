@@ -21,6 +21,7 @@ ADD --checksum=sha256:e2cb9cf9e3aa486cda4dea18036ee3c99af7a80a8145d49a16e6ea9c59
 RUN tar -xzf /dl/${TARGETARCH}.tar.gz -C /dl && install -m 0755 /dl/bin/podman-remote-static-linux_${TARGETARCH} /podman
 
 FROM docker.io/library/node:24-slim
+LABEL dev.boopernet.workbench.image=control
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 ca-certificates \
  && rm -rf /var/lib/apt/lists/*
