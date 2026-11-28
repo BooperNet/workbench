@@ -1046,7 +1046,11 @@ def cmd_resume(args: argparse.Namespace) -> None:
     prev = collect_run(wb["name"], args.run)
     if not prev.get("session_id"):
         raise WbError(f"run {args.run} has no session to resume")
-    message = " ".join(args.message) or "The user has answered. Continue the task."
+    if args.stdin:
+        message = sys.stdin.read().strip()
+    else:
+        message = " ".join(args.message)
+    message = message or "The user has answered. Continue the task."
     run_id = new_run_id()
     meta = start_run(cfg, wb, run_id,
                      ["run-issue.sh", "resume", prev["repo"], prev["session_id"], message],
@@ -1294,6 +1298,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("message", nargs="*")
     s.add_argument("-d", "--detach", action="store_true")
     s.add_argument("--json", action="store_true", help="print the run as JSON (implies -d)")
+    s.add_argument("--stdin", action="store_true", help="read the message from stdin")
     s.set_defaults(func=cmd_resume)
 
     s = sub.add_parser("runs", help="list runs and their outcomes")

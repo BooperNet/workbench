@@ -68,7 +68,10 @@ export class Control {
 
   private async wb(args: string[], input?: string, timeoutMs = 180_000): Promise<string> {
     const r = await this.exec([...this.cfg.wbCommand, ...args], { input, timeoutMs, env: { WB_HOME: this.cfg.wbHome } });
-    if (r.code !== 0) throw new CommandError(wbError(r));
+    if (r.code !== 0) {
+      console.error(JSON.stringify({ level: 40, msg: "wb failed", cmd: args[0], error: wbError(r) }));
+      throw new CommandError(wbError(r));
+    }
     return r.stdout;
   }
 
@@ -255,7 +258,7 @@ export class Control {
     if (!w.repos.some((r) => r.toLowerCase() === repo.toLowerCase())) throw new CommandError(`${repo} is not one of ${name}'s repositories`);
     const title = (this.github.canRead && (await this.github.issueTitle(repo, issue))) || undefined;
     const raw = await this.locks.run(`wb:${name}`, () => this.wbJson<{ id: string }>([
-      "run", name, "--issue", `${repo}#${issue}`, "--by", "user", "--json", ...(title ? ["--title", title.slice(0, 300)] : []),
+      "run", name, "--issue", `${repo}#${issue}`, "--by", "user", "--json", ...(title ? [`--title=${title.slice(0, 300)}`] : []),
     ]));
     this.audit("started run", `${name} · ${repo.split("/")[1]}#${issue}`, title);
     return this.findRun(name, raw.id);
@@ -267,8 +270,8 @@ export class Control {
     if (!msg) throw new CommandError("write an answer first");
     const prev = this.state.rawRun(name, runId);
     if (!prev) throw new CommandError("no such run", 404);
-    // "--" so an answer starting with "-" is never read as an option.
-    const raw = await this.locks.run(`wb:${name}`, () => this.wbJson<{ id: string }>(["resume", name, runId, "--json", "--", msg]));
+    // On stdin, so the answer is never parsed as arguments.
+    const raw = await this.locks.run(`wb:${name}`, () => this.wbJson<{ id: string }>(["resume", name, runId, "--json", "--stdin"], msg));
     this.audit("resumed run", `${name} · ${(prev.repo ?? "").split("/")[1]}#${prev.issue}`, msg.slice(0, 300));
     return this.findRun(name, raw.id);
   }
@@ -372,7 +375,7 @@ export class Control {
   async createCredential(c: CredentialInput, value: string): Promise<void> {
     if (!CRED_RE.test(c.name) || c.name === "github") throw new CommandError("name: lower-case letters, digits and dashes (2-40), not github");
     const meta = credMeta(c);
-    await this.locks.run("creds", () => this.wb(["cred", "add", c.name, "--meta", JSON.stringify(meta)], value));
+    await this.locks.run("creds", () => this.wb(["cred", "add", c.name, `--meta=${JSON.stringify(meta)}`], value));
     this.audit("stored credential", c.name, `${c.delivery}${c.hosts.length ? `, ${c.hosts.join(", ")}` : ""}`);
   }
 
@@ -381,7 +384,7 @@ export class Control {
     const cur = this.state.credentials([]).find((x) => x.name === name);
     if (!cur) throw new CommandError("no such credential", 404);
     const meta = credMeta({ ...cur, ...patch, name });
-    await this.locks.run("creds", () => this.wb(["cred", "edit", name, "--meta", JSON.stringify(meta)]));
+    await this.locks.run("creds", () => this.wb(["cred", "edit", name, `--meta=${JSON.stringify(meta)}`]));
     this.audit("edited credential", name, Object.keys(patch).join(", "));
   }
 

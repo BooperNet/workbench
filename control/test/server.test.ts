@@ -102,10 +102,11 @@ describe("API", () => {
     expect(JSON.parse(c.input!)).toMatchObject({ grants: [grant], hosts: ["example.org"], logOnly: false });
   });
 
-  it("puts a resume answer after -- so it can't be an option", async () => {
-    await post("/api/workbenches/demo/runs/20261128-201917-2709/resume", { message: "--yes do it" });
+  it("sends a resume answer on stdin, never as arguments", async () => {
+    await post("/api/workbenches/demo/runs/20261128-201917-2709/resume", { message: "--yes open a roadmap issue" });
     const c = ctx.calls.find((x) => x.cmd.includes("resume"))!;
-    expect(c.cmd.slice(-2)).toEqual(["--", "--yes do it"]);
+    expect(c.cmd).toEqual(["python3", "wb", "resume", "demo", "20261128-201917-2709", "--json", "--stdin"]);
+    expect(c.input).toBe("--yes open a roadmap issue");
   });
 
   it("reports wb errors as 400 with wb's message", async () => {
