@@ -28,7 +28,7 @@ services:
       PUBLIC_ORIGIN: https://workbench.boopernet.dev
       CF_ACCESS_TEAM_DOMAIN: boopernet-auth.cloudflareaccess.com
       CF_ACCESS_AUD_FILE: /run/secrets/workbench_access_aud
-      ALLOWED_EMAILS_FILE: /run/secrets/allowed_emails
+      ALLOWED_EMAILS_FILE: /run/secrets/phone_remote_allowed_emails
       WB_HOME: ${HOME}/.local/share/boopernet-workbench
       GITHUB_APP_KEY_FILE: /run/secrets/wb_github_app_key
       GITHUB_CLIENT_ID: Iv23liKB6aig4hdNmera
@@ -36,7 +36,7 @@ services:
       GITHUB_ALLOWED_LOGIN: bjornarfl
     secrets:
       - workbench_access_aud
-      - allowed_emails
+      - phone_remote_allowed_emails
       - wb_github_app_key
       - wb_github_client_secret
     volumes:
@@ -62,10 +62,10 @@ networks:
 secrets:
   workbench_access_aud:
     external: true
-  # Same allowlist as phone-remote (the user's GitHub email).
-  allowed_emails:
+  # Same allowlist as phone-remote (the user's GitHub email). podman-compose
+  # can't rename external secrets, so it keeps phone-remote's name.
+  phone_remote_allowed_emails:
     external: true
-    name: phone_remote_allowed_emails
   wb_github_app_key:
     external: true
   wb_github_client_secret:
