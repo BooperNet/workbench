@@ -1,0 +1,30 @@
+services:
+  workbench:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: localhost/boopernet-workbench:latest
+    container_name: workbench
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    # Remote Control's first-run prompts need a terminal; it runs under tmux.
+    tty: true
+    stdin_open: true
+    mem_limit: 1536m
+    cpus: 2
+    volumes:
+      # Home holds the claude.ai login (~/.claude, ~/.claude.json) and gh auth.
+      - home:/home/agent
+      - workspace:/workspace
+    tmpfs:
+      - /tmp:size=512m
+    # Outbound only. Not on boopernet-tunnel: nothing routes in to this
+    # container. No egress allowlist yet (plan Phase 4).
+
+volumes:
+  home:
+  workspace:
