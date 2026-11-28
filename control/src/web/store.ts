@@ -1,0 +1,787 @@
+// In-memory store for the mockup. Actions mutate mock state and append audit
+// entries the way the control plane would; screens subscribe with useStore.
+// Phase 3 replaces this with API calls and server-sent updates.
+import { useRef, useSyncExternalStore } from "react";
+import type {
+  AgentRequest, AllowEntry, AuditEntry, Credential, CredentialBinding, Decision, IssueContent, NetworkRule,
+  PlanIssue, UnplannedIssue, WorkbenchSpec, Deployment, EgressEntry, Plan, PullRequest,
+  RepoGrant, Run, RunEvent, UsageReading, Workbench, WorkbenchMode, GithubAuth,
+} from "../shared/types";
+import { sameContent } from "./diff";
+import { summary } from "./grants";
+import * as mock from "./mock";
+
+export interface State {
+  workbenches: Workbench[];
+  runs: Run[];
+  runEvents: Record<string, RunEvent[]>;
+  requests: AgentRequest[];
+  pulls: PullRequest[];
+  deployments: Deployment[];
+  plans: Plan[];
+  usage: UsageReading;
+  egress: EgressEntry[];
+  audit: AuditEntry[];
+  credentials: Credential[];
+  rules: NetworkRule[];
+  unplanned: UnplannedIssue[];
+  toast?: { id: number; text: string };
+}
+
+const clone = <T,>(v: T): T => structuredClone(v);
+
+export function initialState(): State {
+  return {
+    workbenches: clone(mock.workbenches),
+    runs: clone(mock.runs),
+    runEvents: clone(mock.runEvents),
+    requests: clone(mock.requests),
+    pulls: clone(mock.pulls),
+    deployments: clone(mock.deployments),
+    plans: clone(mock.plans),
+    usage: clone(mock.usage),
+    egress: clone(mock.egress),
+    audit: clone(mock.audit),
+    credentials: clone(mock.CREDENTIALS),
+    rules: clone(mock.NETWORK_RULES),
+    unplanned: clone(mock.UNPLANNED),
+  };
+}
+
+const contentOf = (i: IssueContent): IssueContent =>
+  ({ title: i.title, body: i.body, blockedBy: [...i.blockedBy], estimate: i.estimate });
+
+/** Apply a change to one plan issue. */
+function mapIssue(s: State, planId: string, number: number, f: (i: PlanIssue) => PlanIssue): State {
+  return { ...s, plans: s.plans.map((p) => (p.id === planId ? { ...p, issues: p.issues.map((i) => (i.number === number ? f(i) : i)) } : p)) };
+}
+
+/** State an issue should be in from its dependencies (when not running/done/blocked). */
+function readiness(i: PlanIssue, all: PlanIssue[]): PlanIssue["state"] {
+  if (["running", "done", "blocked", "failed", "deferred"].includes(i.state)) return i.state;
+  const waiting = i.blockedBy.some((n) => all.find((x) => x.number === n)?.state !== "done");
+  return waiting ? "waiting" : "ready";
+}
+
+/** Add a host to the library if no rule covers it yet. */
+function ensureRule(s: State, host: string, source: NetworkRule["source"]): State {
+  if (s.rules.some((r) => r.host === host)) return s;
+  return { ...s, rules: [...s.rules, { host, tier: "library", source, created: nowIso() }] };
+}
+
+let state: State = initialState();
+const listeners = new Set<() => void>();
+
+function set(next: State): void {
+  state = next;
+  listeners.forEach((l) => l());
+}
+
+export function getState(): State {
+  return state;
+}
+
+export function resetState(): void {
+  set(initialState());
+}
+
+function subscribe(l: () => void): () => void {
+  listeners.add(l);
+  return () => { listeners.delete(l); };
+}
+
+/**
+ * Subscribe to a slice of state. Selectors may build new arrays; the result
+ * is cached per (state, selector) so useSyncExternalStore sees a stable value.
+ */
+export function useStore<T>(select: (s: State) => T): T {
+  const cache = useRef<{ s: State; f: (s: State) => T; v: T } | null>(null);
+  const get = () => {
+    const c = cache.current;
+    if (c && c.s === state && c.f === select) return c.v;
+    const v = select(state);
+    cache.current = { s: state, f: select, v };
+    return v;
+  };
+  return useSyncExternalStore(subscribe, get);
+}
+
+const nowIso = () => new Date().toISOString();
+let toastSeq = 0;
+
+function withAudit(s: State, actor: string, action: string, target: string, detail?: string): State {
+  return { ...s, audit: [{ ts: nowIso(), actor, action, target, detail }, ...s.audit] };
+}
+
+function toast(s: State, text: string): State {
+  return { ...s, toast: { id: ++toastSeq, text } };
+}
+
+export const EXPIRY_LABEL: Record<NonNullable<Decision["expiry"]>, string> = {
+  run: "until this run ends", "1h": "for 1 hour", "24h": "for 24 hours", "7d": "for 7 days",
+  never: "permanently",
+};
+
+function expiryIso(e: Decision["expiry"]): string | undefined {
+  const h = { run: 2, "1h": 1, "24h": 24, "7d": 168, never: undefined }[e ?? "never"];
+  return h === undefined ? undefined : new Date(Date.now() + h * 3_600_000).toISOString();
+}
+
+export function requestTarget(r: AgentRequest): string {
+  switch (r.kind) {
+    case "egress": return r.domain;
+    case "secret": return `${r.name} (${r.scope})`;
+    case "repo": return `${r.repo} (${r.permission})`;
+  }
+}
+
+/** Approve, deny, or approve with changes. Pure, so it can be unit tested. */
+export function applyDecision(s: State, id: string, d: Decision): State {
+  const req = s.requests.find((r) => r.id === id);
+  if (!req || req.state !== "pending") return s;
+  const decided: AgentRequest = { ...req, state: d.approve ? "approved" : "denied", decidedAt: nowIso(), decision: d };
+  let next: State = { ...s, requests: s.requests.map((r) => (r.id === id ? decided : r)) };
+  const value = d.narrowed ?? (req.kind === "egress" ? req.domain : req.kind === "repo" ? req.permission : req.scope);
+  if (d.approve && req.kind === "egress") {
+    const entry: AllowEntry = { host: value, addedBy: "request", requestId: id, expires: expiryIso(d.expiry) };
+    next = {
+      ...next,
+      workbenches: next.workbenches.map((w) =>
+        w.name === req.workbench ? { ...w, allow: [...w.allow.filter((a) => a.host !== value), entry] } : w),
+    };
+    next = ensureRule(next, value, "approved request");
+  }
+  if (d.approve && req.kind === "secret") {
+    const cred = next.credentials.find((c) => c.name === req.name);
+    const binding: CredentialBinding = {
+      name: req.name, envVar: cred?.envVar ?? req.name.toUpperCase().replace(/-/g, "_"),
+      addedBy: "request", requestId: id, expires: expiryIso(d.expiry),
+    };
+    next = {
+      ...next,
+      workbenches: next.workbenches.map((w) =>
+        w.name === req.workbench ? { ...w, credentials: [...w.credentials.filter((c) => c.name !== req.name), binding] } : w),
+    };
+  }
+  if (d.approve && req.kind === "repo") {
+    next = {
+      ...next,
+      workbenches: next.workbenches.map((w) =>
+        w.name === req.workbench && !w.repos.includes(req.repo) ? { ...w, repos: [...w.repos, req.repo] } : w),
+    };
+  }
+  const verb = d.approve ? (d.narrowed ? "approved with changes" : "approved") : "denied";
+  const what = req.kind === "egress" ? value : req.kind === "repo" ? `${req.repo} (${value})` : `${req.name} (${value})`;
+  next = withAudit(next, "you", `${verb} ${req.kind}`, `${what} for ${req.workbench}`,
+    d.approve ? `expires ${EXPIRY_LABEL[d.expiry ?? "never"]}` : d.note);
+  return toast(next, `${d.approve ? "Approved" : "Denied"}: ${what}`);
+}
+
+export const actions = {
+  decide(id: string, d: Decision) {
+    set(applyDecision(state, id, d));
+  },
+
+  reviewPr(repo: string, number: number, kind: "approve" | "merge" | "send-back", comment?: string) {
+    const pr = state.pulls.find((p) => p.repo === repo && p.number === number);
+    if (!pr) return;
+    const reviewState = kind === "merge" ? "merged" : kind === "approve" ? "approved" : "changes-requested";
+    let next: State = {
+      ...state,
+      pulls: state.pulls.map((p) => (p === pr ? { ...p, reviewState } : p)),
+    };
+    const label = { approve: "approved PR", merge: "merged PR", "send-back": "requested changes on PR" }[kind];
+    next = withAudit(next, "you", label, `${repo.split("/")[1]}#${number}`, comment);
+    if (kind === "send-back" && pr.workbench && pr.runId) {
+      next = startResume(next, pr.runId, comment || "Address the review comments on the PR.");
+    }
+    set(toast(next, `${label[0]!.toUpperCase()}${label.slice(1)} ${repo.split("/")[1]}#${number}`));
+  },
+
+  decideDeployment(id: number, approve: boolean) {
+    const d = state.deployments.find((x) => x.id === id);
+    if (!d) return;
+    let next: State = {
+      ...state,
+      deployments: state.deployments.map((x) => (x.id === id ? { ...x, state: approve ? "approved" : "rejected" } : x)),
+    };
+    next = withAudit(next, "you", approve ? "approved deployment" : "rejected deployment",
+      `${d.repo.split("/")[1]} → ${d.environment}`, `${d.workflow} @ ${d.sha}`);
+    set(toast(next, `${approve ? "Approved" : "Rejected"} ${d.environment} deployment`));
+  },
+
+  resume(runId: string, message: string) {
+    set(toast(startResume(state, runId, message), "Resumed with your answer"));
+  },
+
+  startRun(workbench: string, repo: string, issue: number, title: string) {
+    const id = `r-${100 + state.runs.length + 1}`;
+    const run: Run = {
+      id, workbench, repo, issue, issueTitle: title, kind: "issue", status: "running",
+      startedBy: "user", started: nowIso(), model: "claude-sonnet-5-5", turns: 0,
+    };
+    let next: State = {
+      ...state,
+      runs: [run, ...state.runs],
+      runEvents: { ...state.runEvents, [id]: [{ t: nowIso(), type: "workbench", msg: `cloning ${repo}` }] },
+      workbenches: state.workbenches.map((w) => (w.name === workbench ? { ...w, state: "running", currentRunId: id } : w)),
+    };
+    next = withAudit(next, "you", "started run", `${workbench} · ${repo.split("/")[1]}#${issue}`);
+    set(toast(next, `Started run for #${issue}`));
+    return id;
+  },
+
+  createWorkbench(input: {
+    name: string; mode: WorkbenchMode; grants: RepoGrant[]; github: GithubAuth; allow: string[]; logOnly: boolean;
+    credentials: { name: string; envVar: string }[];
+    startIssue?: { repo: string; number: number; title: string };
+    /** Link to a plan: its setup is used, and a headless one becomes the scheduler's target. */
+    plan?: string;
+  }) {
+    const linked = input.plan ? state.plans.find((p) => p.id === input.plan) : undefined;
+    if (linked?.recommended) {
+      input = { ...input, grants: linked.recommended.grants, allow: linked.recommended.hosts,
+        credentials: linked.recommended.credentials, logOnly: !!linked.recommended.logOnly };
+    }
+    const repos = input.grants.map((g) => g.repo);
+    const wb: Workbench = {
+      name: input.name, mode: input.mode, plan: linked?.id, state: "starting", repos, grants: input.grants, github: input.github,
+      credentials: input.credentials.map((c) => ({ ...c, addedBy: linked ? "plan" as const : "user" as const })),
+      gateway: "running", memoryMb: input.mode === "interactive" ? 1536 : 1024, created: nowIso(),
+      logOnly: input.logOnly, allow: input.allow.map((host) => ({ host, addedBy: "user" })),
+      loggedIn: input.mode === "interactive" ? false : undefined,
+    };
+    let next: State = { ...state, workbenches: [...state.workbenches, wb] };
+    if (linked && input.mode === "headless" && !linked.workbench) {
+      next = { ...next, plans: next.plans.map((p) => (p.id === linked.id ? { ...p, workbench: input.name } : p)) };
+    }
+    next = withAudit(next, "you", "created workbench", input.name + (linked ? ` (plan ${linked.title})` : ""),
+      `${input.mode}, ${input.grants.map((g) => `${g.repo} (${summary(g)})`).join("; ")}, github=${input.github}`
+      + `${input.credentials.length ? `, credentials: ${input.credentials.map((c) => `${c.name} as ${c.envVar}`).join(", ")}` : ""}`
+      + `${input.logOnly ? ", log-only" : ""}`);
+    set(toast(next, `Creating ${input.name}…`));
+    setTimeout(() => {
+      set({ ...state, workbenches: state.workbenches.map((w) => (w.name === input.name ? { ...w, state: "idle" } : w)) });
+      const s = input.startIssue;
+      if (s) actions.startRun(input.name, s.repo, s.number, s.title);
+    }, 1500);
+  },
+
+  allowHost(name: string, host: string) {
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((w) =>
+        w.name === name && !w.allow.some((a) => a.host === host)
+          ? { ...w, allow: [...w.allow, { host, addedBy: "user" }] } : w),
+    };
+    next = ensureRule(next, host, "added by you");
+    next = withAudit(next, "you", "allowed host", `${host} for ${name}`);
+    set(toast(next, `${host} allowed for ${name} (live)`));
+  },
+
+  disallowHost(name: string, host: string) {
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((w) => (w.name === name ? { ...w, allow: w.allow.filter((a) => a.host !== host) } : w)),
+    };
+    next = withAudit(next, "you", "removed host", `${host} from ${name}`);
+    set(toast(next, `${host} removed from ${name}`));
+  },
+
+  addRule(host: string, tier: NetworkRule["tier"], note?: string) {
+    if (state.rules.some((r) => r.host === host)) return;
+    let next: State = { ...state, rules: [...state.rules, { host, tier, note, source: "added by you", created: nowIso() }] };
+    next = withAudit(next, "you", tier === "base" ? "added base host" : "added library host", host,
+      tier === "base" ? "every workbench, live" : undefined);
+    set(toast(next, tier === "base" ? `${host} allowed for every workbench` : `${host} added to the library`));
+  },
+
+  /** Edit a rule; a renamed host is renamed in every workbench that uses it. */
+  updateRule(host: string, patch: { host?: string; note?: string; tier?: NetworkRule["tier"] }, keepOn = false) {
+    const to = patch.host ?? host;
+    if (to !== host && state.rules.some((r) => r.host === to)) return;
+    const wasBase = state.rules.find((r) => r.host === host)?.tier === "base";
+    let next: State = {
+      ...state,
+      rules: state.rules.map((r) => (r.host === host ? { ...r, ...patch, host: to } : r)),
+      workbenches: state.workbenches.map((w) => {
+        let allow = to === host ? w.allow : w.allow.map((a) => (a.host === host ? { ...a, host: to } : a));
+        // Base -> library: optionally keep it on where it was (everywhere).
+        if (wasBase && patch.tier === "library" && keepOn && !allow.some((a) => a.host === to)) {
+          allow = [...allow, { host: to, addedBy: "user" }];
+        }
+        return { ...w, allow };
+      }),
+    };
+    const what = [to !== host && `host → ${to}`, patch.tier && `tier → ${patch.tier}`, patch.note !== undefined && "note"]
+      .filter(Boolean).join(", ");
+    next = withAudit(next, "you", "edited network rule", host, what || undefined);
+    set(toast(next, `${to} updated`));
+  },
+
+  deleteRule(host: string) {
+    const users = state.workbenches.filter((w) => w.allow.some((a) => a.host === host)).map((w) => w.name);
+    let next: State = {
+      ...state,
+      rules: state.rules.filter((r) => r.host !== host),
+      workbenches: state.workbenches.map((w) => ({ ...w, allow: w.allow.filter((a) => a.host !== host) })),
+    };
+    next = withAudit(next, "you", "deleted network rule", host, users.length ? `removed from ${users.join(", ")}` : undefined);
+    set(toast(next, `${host} deleted`));
+  },
+
+  updateCredential(name: string, patch: Partial<Omit<Credential, "name" | "created" | "usedBy">>) {
+    let next: State = { ...state, credentials: state.credentials.map((c) => (c.name === name ? { ...c, ...patch } : c)) };
+    next = withAudit(next, "you", "edited credential", name, Object.keys(patch).join(", "));
+    set(toast(next, `${name} updated (live in every workbench using it)`));
+  },
+
+  /** Replace the stored value. Placeholders stay the same, so nothing restarts. */
+  rotateCredential(name: string, value: string) {
+    void value; // mockup: goes to the secret store only
+    let next: State = { ...state, credentials: state.credentials.map((c) => (c.name === name ? { ...c, rotated: nowIso() } : c)) };
+    next = withAudit(next, "you", "replaced credential value", name);
+    set(toast(next, `${name}: new value stored`));
+  },
+
+  deleteCredential(name: string) {
+    const users = state.workbenches.filter((w) => w.credentials.some((c) => c.name === name)).map((w) => w.name);
+    let next: State = {
+      ...state,
+      credentials: state.credentials.filter((c) => c.name !== name),
+      workbenches: state.workbenches.map((w) => ({ ...w, credentials: w.credentials.filter((c) => c.name !== name) })),
+    };
+    next = withAudit(next, "you", "deleted credential", name, users.length ? `detached from ${users.join(", ")}` : undefined);
+    set(toast(next, `${name} deleted`));
+  },
+
+  attachCredential(wb: string, cred: string, envVar: string) {
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((w) => (w.name === wb && !w.credentials.some((c) => c.name === cred)
+        ? { ...w, credentials: [...w.credentials, { name: cred, envVar, addedBy: "user" }] } : w)),
+    };
+    next = withAudit(next, "you", "attached credential", `${cred} to ${wb}`, `as ${envVar}`);
+    set(toast(next, `${cred} attached as ${envVar}`));
+  },
+
+  detachCredential(wb: string, cred: string) {
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((w) => (w.name === wb ? { ...w, credentials: w.credentials.filter((c) => c.name !== cred) } : w)),
+    };
+    next = withAudit(next, "you", "detached credential", `${cred} from ${wb}`, "gateway stops injecting immediately");
+    set(toast(next, `${cred} detached`));
+  },
+
+  renameCredentialEnv(wb: string, cred: string, envVar: string) {
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((w) => (w.name === wb
+        ? { ...w, credentials: w.credentials.map((c) => (c.name === cred ? { ...c, envVar } : c)) } : w)),
+    };
+    next = withAudit(next, "you", "renamed credential variable", `${cred} on ${wb}`, `now ${envVar}`);
+    set(next);
+  },
+
+  /** The value goes to the secret store; the UI keeps only metadata. */
+  createCredential(c: Omit<Credential, "created" | "usedBy">, value: string) {
+    void value; // mockup: a real control plane stores this and forgets it client-side
+    let next: State = {
+      ...state,
+      credentials: [...state.credentials, { ...c, created: nowIso(), usedBy: [] }],
+    };
+    next = withAudit(next, "you", "stored credential", c.name, `${c.delivery}, ${c.hosts.join(", ")}`);
+    set(toast(next, `${c.name} stored`));
+  },
+
+  setLogOnly(name: string, logOnly: boolean) {
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((w) => (w.name === name ? { ...w, logOnly } : w)),
+    };
+    next = withAudit(next, "you", logOnly ? "set gateway log-only" : "set gateway enforcing", name);
+    set(toast(next, logOnly ? "Gateway is log-only: everything allowed" : "Gateway enforcing"));
+  },
+
+  setPower(name: string, on: boolean) {
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((w) =>
+        w.name === name ? { ...w, state: on ? "idle" : "stopped", gateway: on ? "running" : "stopped" } : w),
+    };
+    next = withAudit(next, "you", on ? "started workbench" : "stopped workbench", name);
+    set(toast(next, `${name} ${on ? "started" : "stopped"}`));
+  },
+
+  destroyWorkbench(name: string) {
+    let next: State = { ...state, workbenches: state.workbenches.filter((w) => w.name !== name) };
+    next = withAudit(next, "you", "destroyed workbench", name, "logs archived");
+    set(toast(next, `${name} destroyed`));
+  },
+
+  setScheduler(planId: string, scheduler: Plan["scheduler"]) {
+    let next: State = {
+      ...state,
+      plans: state.plans.map((p) => (p.id === planId ? { ...p, scheduler, note: scheduler === "paused" ? "Paused by you." : undefined } : p)),
+    };
+    const plan = state.plans.find((p) => p.id === planId);
+    next = withAudit(next, "you", scheduler === "running" ? "resumed plan" : "paused plan", plan?.title ?? planId);
+    set(toast(next, scheduler === "running" ? "Scheduler running" : "Scheduler paused"));
+  },
+
+  completeLogin(name: string) {
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((w) => (w.name === name ? { ...w, loggedIn: true } : w)),
+    };
+    next = withAudit(next, "you", "logged in to claude.ai", name, "via login console");
+    set(toast(next, `${name} is logged in; Remote Control is starting`));
+  },
+
+  /** Append the next scripted event to the running run (live streaming demo). */
+  tick() {
+    const run = state.runs.find((r) => r.id === "r-104" && r.status === "running");
+    if (!run) return;
+    const events = state.runEvents[run.id] ?? [];
+    const scripted = events.length - (mock.runEvents["r-104"]?.length ?? 0);
+    const ev = mock.liveScript[scripted];
+    if (!ev) return;
+    const e = { ...ev, t: nowIso() } as RunEvent;
+    let next: State = {
+      ...state,
+      runEvents: { ...state.runEvents, [run.id]: [...events, e] },
+      runs: state.runs.map((r) => (r.id === run.id ? {
+        ...r, turns: (r.turns ?? 0) + 1,
+        usage: r.usage && { ...r.usage, outputTokens: r.usage.outputTokens + 1800, inputTokens: r.usage.inputTokens + 600 },
+      } : r)),
+    };
+    if (e.type === "gateway") {
+      next = { ...next, egress: [{ ts: e.t, workbench: run.workbench, action: e.action, method: "POST", host: e.host, path: e.path, secret: "github" }, ...next.egress] };
+    }
+    if (e.type === "result") {
+      const pr = e.text.replace(/^PR:\s*/, "");
+      next = {
+        ...next,
+        runs: next.runs.map((r) => (r.id === run.id ? { ...r, status: "pr-opened", pr, finished: e.t } : r)),
+        workbenches: next.workbenches.map((w) => (w.name === run.workbench ? { ...w, state: "idle", currentRunId: undefined } : w)),
+        pulls: [{
+          repo: run.repo, number: 17, title: run.issueTitle, branch: "wb/issue-14-latency",
+          author: "booper-workbench[bot]", workbench: run.workbench, runId: run.id, created: e.t,
+          checks: "pending", checkSummary: "3 checks running", additions: 142, deletions: 9, files: 5,
+          reviewState: "review-needed", closesIssue: run.issue,
+        }, ...next.pulls],
+        plans: next.plans.map((p) => ({
+          ...p,
+          issues: p.issues.map((i) => (i.runId === run.id ? { ...i, state: "done", actual: 40_000, pr } :
+            i.blockedBy.includes(run.issue) && p.id === run.planId ? { ...i, state: "ready" } : i)),
+        })),
+      };
+      next = withAudit(next, `agent:${run.workbench}`, "opened PR", `${run.repo.split("/")[1]}#17`);
+      next = toast(next, "remote opened phone-remote#17");
+    }
+    set(next);
+  },
+
+  /** Accept the current GitHub version as the approved one. */
+  approveIssue(planId: string, number: number) {
+    let next = mapIssue(state, planId, number, (i) => ({ ...i, approved: { by: "you", at: nowIso(), content: contentOf(i) } }));
+    const i = issueOf(next, planId, number);
+    next = withAudit(next, "you", "approved issue", `${i ? i.repo.split("/")[1] : ""}#${number}`, i?.lastEdit && i.lastEdit.by !== "you" ? `incl. changes by ${i.lastEdit.by}` : undefined);
+    set(toast(next, `#${number} approved`));
+  },
+
+  /** Write the approved version back to GitHub (as you). */
+  revertIssue(planId: string, number: number) {
+    let next = mapIssue(state, planId, number, (i) => (i.approved
+      ? { ...i, ...contentOf(i.approved.content), lastEdit: { by: "you", at: nowIso() } } : i));
+    next = withAudit(next, "you", "reverted issue to approved version", `#${number}`);
+    set(toast(next, `#${number} reverted on GitHub`));
+  },
+
+  /** Your edits are written to GitHub and approved in one step. */
+  editIssue(planId: string, number: number, content: IssueContent, priority?: PlanIssue["priority"]) {
+    let next = mapIssue(state, planId, number, (i) => ({
+      ...i, ...contentOf(content), priority: priority ?? i.priority,
+      lastEdit: { by: "you", at: nowIso() }, approved: { by: "you", at: nowIso(), content: contentOf(content) },
+    }));
+    next = { ...next, plans: next.plans.map((p) => (p.id === planId ? { ...p, issues: p.issues.map((i) => ({ ...i, state: readiness(i, p.issues) })) } : p)) };
+    next = withAudit(next, "you", "edited issue", `#${number}`, "saved to GitHub and approved");
+    set(toast(next, `#${number} saved and approved`));
+  },
+
+  createIssue(planId: string, repo: string, content: IssueContent, priority: PlanIssue["priority"]) {
+    const plan = state.plans.find((p) => p.id === planId);
+    if (!plan) return undefined;
+    const used = [...state.plans.flatMap((p) => p.issues), ...state.unplanned].filter((i) => i.repo === repo).map((i) => i.number);
+    const open = (mock.OPEN_ISSUES[repo] ?? []).map((i) => i.number);
+    const number = Math.max(0, ...used, ...open) + 1;
+    const issue: PlanIssue = {
+      ...contentOf(content), repo, number, state: "ready", priority,
+      origin: { by: "you", at: nowIso() }, approved: { by: "you", at: nowIso(), content: contentOf(content) },
+    };
+    issue.state = readiness(issue, plan.issues);
+    let next: State = { ...state, plans: state.plans.map((p) => (p.id === planId ? { ...p, issues: [...p.issues, issue] } : p)) };
+    next = withAudit(next, "you", "created issue", `${repo.split("/")[1]}#${number}`, `in ${plan.title}, approved`);
+    set(toast(next, `Created ${repo.split("/")[1]}#${number}`));
+    return number;
+  },
+
+  /** Unplanned → plan. Adding it approves the version you see. */
+  triageAdd(repo: string, number: number, planId: string, priority: PlanIssue["priority"], blockedBy: number[], estimate: number) {
+    const u = state.unplanned.find((x) => x.repo === repo && x.number === number);
+    const plan = state.plans.find((p) => p.id === planId);
+    if (!u || !plan) return;
+    const content: IssueContent = { title: u.title, body: u.body, blockedBy, estimate };
+    const issue: PlanIssue = {
+      ...contentOf(content), repo, number, state: "ready", priority, origin: u.origin,
+      approved: { by: "you", at: nowIso(), content: contentOf(content) },
+    };
+    issue.state = readiness(issue, plan.issues);
+    let next: State = {
+      ...state,
+      unplanned: state.unplanned.filter((x) => x !== u),
+      plans: state.plans.map((p) => (p.id === planId ? { ...p, issues: [...p.issues, issue] } : p)),
+    };
+    next = withAudit(next, "you", "added issue to plan", `${repo.split("/")[1]}#${number}`, `${plan.title}, ${priority}, approved`);
+    set(toast(next, `#${number} added to ${plan.title}`));
+  },
+
+  triageDismiss(repo: string, number: number) {
+    let next: State = { ...state, unplanned: state.unplanned.filter((x) => !(x.repo === repo && x.number === number)) };
+    next = withAudit(next, "you", "closed issue as not planned", `${repo.split("/")[1]}#${number}`);
+    set(toast(next, `#${number} closed as not planned`));
+  },
+
+  setPriority(planId: string, number: number, priority: PlanIssue["priority"]) {
+    let next = mapIssue(state, planId, number, (i) => ({ ...i, priority }));
+    next = withAudit(next, "you", "set priority", `#${number}`, priority);
+    set(next);
+  },
+
+  /** Move an issue up or down within its priority (the Project's order). */
+  move(planId: string, number: number, dir: -1 | 1) {
+    const plan = state.plans.find((p) => p.id === planId);
+    if (!plan) return;
+    const order = queueOrder(plan.issues);
+    const idx = order.findIndex((i) => i.number === number);
+    const other = order[idx + dir];
+    const me = order[idx];
+    if (!me || !other || other.priority !== me.priority) return;
+    const issues = [...plan.issues];
+    const a = issues.indexOf(me), b = issues.indexOf(other);
+    [issues[a], issues[b]] = [issues[b]!, issues[a]!];
+    let next: State = { ...state, plans: state.plans.map((p) => (p.id === planId ? { ...p, issues } : p)) };
+    next = withAudit(next, "you", "reordered issue", `#${number}`, dir < 0 ? "up" : "down");
+    set(next);
+  },
+
+  /**
+   * New plan: a parent issue (written as you), a GitHub Project, and the
+   * setup the plan's workbench runs with. Creates the workbench if needed.
+   */
+  createPlan(input: {
+    title: string; body: string; repo: string; project: string; workbench: string; newWorkbench: boolean;
+    setup: WorkbenchSpec;
+  }) {
+    const used = [...state.plans.flatMap((p) => [...p.issues, p.parent]), ...state.unplanned].filter((i) => i.repo === input.repo).map((i) => i.number);
+    const open = (mock.OPEN_ISSUES[input.repo] ?? []).map((i) => i.number);
+    const number = Math.max(0, ...used, ...open) + 1;
+    const id = `pl-${state.plans.length + 1}`;
+    const plan: Plan = {
+      id, title: input.title, body: input.body, parent: { repo: input.repo, number }, project: input.project,
+      workbench: input.workbench, scheduler: "paused", note: "New plan: add issues, then resume the scheduler.",
+      recommended: input.setup, issues: [],
+    };
+    let next: State = { ...state, plans: [...state.plans, plan] };
+    next = withAudit(next, "you", "created plan", input.title,
+      `parent ${input.repo.split("/")[1]}#${number}, project “${input.project}”, workbench ${input.workbench}`);
+    set(toast(next, `Plan created: ${input.title}`));
+    if (input.newWorkbench) {
+      actions.createWorkbench({
+        name: input.workbench, mode: "headless", grants: input.setup.grants, github: "app", allow: input.setup.hosts,
+        logOnly: !!input.setup.logOnly, credentials: input.setup.credentials, plan: id,
+      });
+    } else {
+      set({ ...state, workbenches: state.workbenches.map((w) => (w.name === input.workbench ? { ...w, plan: id } : w)) });
+      applySetup(input.workbench, input.setup);
+    }
+    return id;
+  },
+
+  updatePlan(planId: string, patch: Partial<Pick<Plan, "title" | "body" | "project" | "workbench">>) {
+    let next: State = { ...state, plans: state.plans.map((p) => (p.id === planId ? { ...p, ...patch } : p)) };
+    next = withAudit(next, "you", "edited plan", state.plans.find((p) => p.id === planId)?.title ?? planId, Object.keys(patch).join(", "));
+    set(toast(next, "Plan saved"));
+  },
+
+  /** Save the plan's setup and apply it to the plan's workbench (live). */
+  updatePlanSetup(planId: string, setup: WorkbenchSpec) {
+    const plan = state.plans.find((p) => p.id === planId);
+    if (!plan) return;
+    const linked = state.workbenches.filter((w) => w.plan === planId).map((w) => w.name);
+    let next: State = { ...state, plans: state.plans.map((p) => (p.id === planId ? { ...p, recommended: setup } : p)) };
+    next = withAudit(next, "you", "changed plan setup", plan.title, linked.length ? `applied to ${linked.join(", ")}` : "no linked workbenches");
+    set(toast(next, linked.length ? `Setup saved and applied to ${linked.join(", ")}` : "Setup saved"));
+    linked.forEach((w) => applySetup(w, setup));
+  },
+
+  /** Link a standalone workbench to a plan; its setup is replaced by the plan's. */
+  linkWorkbench(wb: string, planId: string) {
+    const plan = state.plans.find((p) => p.id === planId);
+    const w = state.workbenches.find((x) => x.name === wb);
+    if (!plan || !w) return;
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((x) => (x.name === wb ? { ...x, plan: planId } : x)),
+      plans: state.plans.map((p) => (p.id === planId && w.mode === "headless" && !p.workbench ? { ...p, workbench: wb } : p)),
+    };
+    next = withAudit(next, "you", "linked workbench to plan", `${wb} → ${plan.title}`, "setup replaced by the plan's");
+    set(toast(next, `${wb} now uses ${plan.title}'s setup`));
+    if (plan.recommended) applySetup(wb, plan.recommended);
+  },
+
+  /** Unlink: the workbench keeps its current setup as its own. */
+  unlinkWorkbench(wb: string) {
+    const w = state.workbenches.find((x) => x.name === wb);
+    const plan = state.plans.find((p) => p.id === w?.plan);
+    if (!w || !plan) return;
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((x) => (x.name === wb ? { ...x, plan: undefined, credentials: x.credentials.map((c) => ({ ...c, addedBy: "user" as const })) } : x)),
+      plans: state.plans.map((p) => (p.id === plan.id && p.workbench === wb ? { ...p, workbench: "" } : p)),
+    };
+    next = withAudit(next, "you", "unlinked workbench from plan", `${wb} ✕ ${plan.title}`,
+      plan.workbench === wb ? "plan has no headless workbench now" : undefined);
+    set(toast(next, `${wb} is standalone now`));
+  },
+
+  /** Run an issue now in its plan's workbench, with the approved version. */
+  runIssue(planId: string, number: number) {
+    const plan = state.plans.find((p) => p.id === planId);
+    const issue = plan?.issues.find((i) => i.number === number);
+    if (!plan || !issue?.approved || !plan.workbench) return undefined;
+    const id = actions.startRun(plan.workbench, issue.repo, number, issue.approved.content.title);
+    set(mapIssue(state, planId, number, (i) => ({ ...i, state: "running", runId: id })));
+    return id;
+  },
+
+  dismissToast() {
+    set({ ...state, toast: undefined });
+  },
+};
+
+/** Make a workbench match a plan setup: repos/permissions, hosts, credentials. */
+function applySetup(wb: string, setup: WorkbenchSpec): void {
+  const next: State = {
+    ...state,
+    workbenches: state.workbenches.map((w) => {
+      if (w.name !== wb) return w;
+      // Keep hosts approved by request; replace the rest with the setup's.
+      const fromRequests = w.allow.filter((a) => a.addedBy === "request" && !setup.hosts.includes(a.host));
+      return {
+        ...w,
+        grants: setup.grants, repos: setup.grants.map((g) => g.repo),
+        allow: [...setup.hosts.map((host) => ({ host, addedBy: "user" as const })), ...fromRequests],
+        credentials: setup.credentials.map((c) => ({ ...c, addedBy: "plan" as const })),
+        logOnly: !!setup.logOnly,
+      };
+    }),
+  };
+  set(next);
+}
+
+function startResume(s: State, runId: string, message: string): State {
+  const prev = s.runs.find((r) => r.id === runId);
+  if (!prev) return s;
+  const id = `r-${100 + s.runs.length + 1}`;
+  const run: Run = {
+    ...prev, id, kind: "resume", resumes: prev.id, status: "running", startedBy: "user",
+    started: nowIso(), finished: undefined, detail: undefined, pr: prev.pr, turns: 0,
+    usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  };
+  let next: State = {
+    ...s,
+    runs: [run, ...s.runs.map((r) => (r.id === runId && r.status === "blocked" ? { ...r, status: "done" as const } : r))],
+    runEvents: {
+      ...s.runEvents,
+      [id]: [
+        { t: nowIso(), type: "workbench", msg: `resuming session ${prev.sessionId ?? ""}` },
+        { t: nowIso(), type: "text", text: `User: ${message}` },
+      ],
+    },
+    workbenches: s.workbenches.map((w) => (w.name === prev.workbench ? { ...w, state: "running", currentRunId: id } : w)),
+    plans: s.plans.map((p) => (p.id === prev.planId ? {
+      ...p, scheduler: "running", note: undefined,
+      issues: p.issues.map((i) => (i.runId === runId ? { ...i, state: "running", runId: id } : i)),
+    } : p)),
+  };
+  next = withAudit(next, "you", "resumed run", `${prev.workbench} · ${prev.repo.split("/")[1]}#${prev.issue}`, message);
+  return next;
+}
+
+// Selectors ------------------------------------------------------------------
+
+export const baseHosts = (s: State): string[] => s.rules.filter((r) => r.tier === "base").map((r) => r.host);
+
+/** Workbenches whose allowlist includes a host (base hosts: all of them). */
+export function hostUsers(s: State, host: string): string[] {
+  const rule = s.rules.find((r) => r.host === host);
+  if (rule?.tier === "base") return s.workbenches.map((w) => w.name);
+  return s.workbenches.filter((w) => w.allow.some((a) => a.host === host)).map((w) => w.name);
+}
+
+export function credentialUsers(s: State, name: string): { workbench: string; envVar: string }[] {
+  return s.workbenches.flatMap((w) => w.credentials.filter((c) => c.name === name).map((c) => ({ workbench: w.name, envVar: c.envVar })));
+}
+
+export type Approval = "draft" | "approved" | "changed";
+
+export function approvalOf(i: PlanIssue): Approval {
+  if (!i.approved) return "draft";
+  return sameContent(i, i.approved.content) ? "approved" : "changed";
+}
+
+export function issueOf(s: State, planId: string, number: number): PlanIssue | undefined {
+  return s.plans.find((p) => p.id === planId)?.issues.find((i) => i.number === number);
+}
+
+/** Issues whose GitHub version differs from what you approved. */
+export function changedIssues(s: State): { plan: string; issue: PlanIssue }[] {
+  return s.plans.flatMap((p) => p.issues.filter((i) => i.state !== "done" && approvalOf(i) === "changed").map((issue) => ({ plan: p.id, issue })));
+}
+
+const PRIO = { P0: 0, P1: 1, P2: 2 } as const;
+
+/** Scheduler order: priority, then position in the plan (the Project order). */
+export function queueOrder(issues: PlanIssue[]): PlanIssue[] {
+  return issues.map((i, pos) => ({ i, pos })).sort((a, b) => PRIO[a.i.priority] - PRIO[b.i.priority] || a.pos - b.pos).map((x) => x.i);
+}
+
+/** Whether the scheduler may start an issue on its own. */
+export function schedulable(i: PlanIssue): { ok: boolean; why?: string } {
+  if (i.state !== "ready") return { ok: false, why: i.state };
+  const a = approvalOf(i);
+  if (a === "draft") return { ok: false, why: "not approved yet" };
+  if (a === "changed") return { ok: false, why: "changed since approval" };
+  return { ok: true };
+}
+
+export function inboxCount(s: State): number {
+  return s.requests.filter((r) => r.state === "pending").length
+    + changedIssues(s).length + s.unplanned.length
+    + s.pulls.filter((p) => p.reviewState === "review-needed").length
+    + s.deployments.filter((d) => d.state === "waiting").length
+    + s.runs.filter((r) => r.status === "blocked").length;
+}
+
+/** Whether the scheduler may start an issue now: quota left above the reserve. */
+export function quotaCheck(u: UsageReading): { ok: boolean; reason: string } {
+  for (const w of u.windows) {
+    const free = 100 - w.usedPct - w.reservePct;
+    if (w.nextEstimatePct > free) {
+      return { ok: false, reason: `${w.label}: next estimate ${w.nextEstimatePct}% > ${Math.max(0, free)}% free above the reserve` };
+    }
+  }
+  return { ok: true, reason: "Enough quota above the interactive reserve" };
+}
