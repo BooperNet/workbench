@@ -60,3 +60,16 @@ describe("recommendations", () => {
     expect(sameSpec(a, { ...b, hosts: ["x.com"] })).toBe(false);
   });
 });
+
+describe("grant changes", () => {
+  it("describes adds, removals and per-scope changes", async () => {
+    const { grantChanges } = await import("../src/web/components/SetupEditor");
+    const hello = { repo: "O/hello", contents: "write", pullRequests: "write", issues: "write", actions: "read", checks: "read" } as const;
+    const docs = { repo: "O/docs", contents: "none", pullRequests: "none", issues: "read", actions: "none", checks: "none" } as const;
+    expect(grantChanges([hello], [hello])).toEqual([]);
+    expect(grantChanges([hello], [{ ...hello, issues: "read" }, docs])).toEqual([
+      "hello: issues write → read", "Add docs (read: issues)",
+    ]);
+    expect(grantChanges([hello, docs], [docs])).toEqual(["Remove hello"]);
+  });
+});

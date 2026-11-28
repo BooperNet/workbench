@@ -262,6 +262,18 @@ export const actions = {
   /** Live only: keep a run's log fresh while it's open. */
   watchRun(id: string): () => void { void id; return () => {}; },
   stopRun(id: string): void { void id; },
+  /** Replace a workbench's repositories and their permissions. */
+  setGrants(name: string, grants: RepoGrant[]) {
+    const w = state.workbenches.find((x) => x.name === name);
+    if (!w) return;
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((x) => (x.name === name ? { ...x, grants, repos: grants.map((g) => g.repo) } : x)),
+    };
+    next = withAudit(next, "you", "changed repository permissions", name, grants.map((g) => `${g.repo} (${summary(g)})`).join("; "));
+    set(toast(next, `${name}: permissions saved (live)`));
+  },
+
   allowHost(name: string, host: string) {
     let next: State = {
       ...state,

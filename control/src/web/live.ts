@@ -137,6 +137,9 @@ const liveActions: Partial<typeof actions> = {
     const r = await act(`Destroying ${name}…`, () => api("DELETE", `/api/workbenches/${enc(name)}`), () => `${name} destroyed; logs archived`);
     return !!r;
   },
+  setGrants(name, grants) {
+    void setup(name, { grants }, "Saving permissions…", `${name}: permissions saved`);
+  },
   allowHost(name, host) {
     const w = wbOf(name);
     if (!w) return;

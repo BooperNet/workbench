@@ -3,6 +3,7 @@ import type { Run, Workbench } from "../../shared/types";
 import { CredentialList } from "../components/CredentialList";
 import { EgressList } from "../components/EgressList";
 import { HostChecklist } from "../components/HostChecklist";
+import { RepoGrantsEditor } from "../components/SetupEditor";
 import { RunPill, runLabel, WorkbenchPill } from "../components/status";
 import { Card, Empty, Icon, KeyVal, Pill, Section, Segmented, Sheet } from "../components/ui";
 export { NewWorkbench } from "./NewWorkbench";
@@ -252,6 +253,11 @@ function Settings({ w }: { w: Workbench }) {
       </Section>}
 
       {!plan && <>
+      <Section title="Repositories and access">
+        <RepoGrantsEditor key={JSON.stringify(w.grants)} grants={w.grants} onSave={(g) => actions.setGrants(w.name, g)}
+          note={`The gateway uses new permissions within a second (fresh tokens on the next request). Added repositories are cloned from the next ${w.mode === "headless" ? "run" : "restart"}. Only repos the GitHub App is installed on are listed.`} />
+      </Section>
+
       <Section title="Network" action={w.logOnly ? <Pill tone="warn">log-only: everything allowed</Pill> : <Pill tone="ok">enforcing</Pill>}>
         <HostChecklist selected={w.allow.map((a) => a.host)} entries={w.allow} locked={locked}
           onToggle={(h, on) => (on ? actions.allowHost(w.name, h) : actions.disallowHost(w.name, h))}
