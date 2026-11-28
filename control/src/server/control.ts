@@ -438,12 +438,18 @@ export class Control {
     if (!managed) throw new CommandError(`${repo} is not a managed repository`, 403);
     const target = `${repo.split("/")[1]}#${number}`;
     if (kind === "approve" || kind === "merge") {
-      await this.github.review(email, repo, number, "APPROVE", comment);
-      this.audit("approved PR", target, comment, "you (GitHub)");
+      // GitHub doesn't let you approve your own PR; merging it is still yours to do.
+      const me = this.github.connected(email);
+      const own = !!me && (await this.github.pullAuthor(repo, number)).toLowerCase() === me.toLowerCase();
+      if (own && kind === "approve") throw new CommandError("GitHub doesn't let you approve your own pull request; merge it instead");
+      if (!own) {
+        await this.github.review(email, repo, number, "APPROVE", comment);
+        this.audit("approved PR", target, comment, "you (GitHub)");
+      }
       if (kind === "merge") {
         await this.github.merge(email, repo, number);
         this.audit("merged PR", target, "squash", "you (GitHub)");
-        return `Approved and merged ${target}`;
+        return own ? `Merged ${target}` : `Approved and merged ${target}`;
       }
       return `Approved ${target}`;
     }

@@ -7,7 +7,7 @@ import { buildApp } from "../src/server/app.ts";
 import type { Config } from "../src/server/config.ts";
 import { Control } from "../src/server/control.ts";
 import type { Exec } from "../src/server/exec.ts";
-import { appJwt, GitHub } from "../src/server/github.ts";
+import { appJwt, GitHub, githubStatus } from "../src/server/github.ts";
 import { gatewayEvents, parseStream, toRun } from "../src/server/state.ts";
 
 const ORIGIN = "https://workbench.example";
@@ -214,5 +214,42 @@ describe("GitHub App JWT", () => {
     const payload = JSON.parse(Buffer.from(p!, "base64url").toString());
     expect(payload).toMatchObject({ iss: "123" });
     expect(payload.exp - payload.iat).toBeLessThanOrEqual(600);
+  });
+});
+
+describe("PR review", () => {
+  function withGithub(author: string, me = "me") {
+    const ctx = setup();
+    const calls: string[] = [];
+    const gh = {
+      canRead: true, canConnect: true,
+      repos: async () => [{ repo: "O/hello", private: true, description: "" }],
+      connected: () => me,
+      pullAuthor: async () => author,
+      review: async (_e: string, _r: string, _n: number, ev: string) => { calls.push(`review ${ev}`); },
+      merge: async () => { calls.push("merge"); },
+    } as unknown as GitHub;
+    const control = new Control(ctx.cfg, async () => ({ code: 0, stdout: "[]", stderr: "" }), gh);
+    return { control, calls };
+  }
+
+  it("approves then merges someone else's PR", async () => {
+    const { control, calls } = withGithub("boopernet-workbench[bot]");
+    expect(await control.reviewPr("me@x", "O/hello", 5, "merge")).toBe("Approved and merged hello#5");
+    expect(calls).toEqual(["review APPROVE", "merge"]);
+  });
+
+  it("merges your own PR without an approval GitHub would refuse", async () => {
+    const { control, calls } = withGithub("Me");
+    expect(await control.reviewPr("me@x", "O/hello", 4, "merge")).toBe("Merged hello#4");
+    expect(calls).toEqual(["merge"]);
+    await expect(control.reviewPr("me@x", "O/hello", 4, "approve")).rejects.toThrow(/own pull request/);
+  });
+
+  it("never answers 502/504 for GitHub failures (Cloudflare would hide the message)", () => {
+    expect(githubStatus(422)).toBe(422);
+    expect(githubStatus(405)).toBe(400);
+    expect(githubStatus(502)).toBe(424);
+    expect(githubStatus(503)).toBe(424);
   });
 });
