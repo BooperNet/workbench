@@ -160,6 +160,11 @@ describe("run streams", () => {
     expect(ev[5]).toMatchObject({ status: "blocked" });
   });
 
+  it("reads DONE as done", () => {
+    const ev = parseStream(['{"type":"result","subtype":"success","result":"Opened #7.\\nDONE: opened the roadmap issue"}'], "t");
+    expect(ev[0]).toMatchObject({ type: "result", status: "done" });
+  });
+
   it("keeps gateway decisions inside the run window", () => {
     const e = [
       { ts: "2026-11-28T00:00:05Z", workbench: "d", action: "deny" as const, host: "evil.example" },

@@ -88,6 +88,9 @@ export function RunDetail({ id }: { id: string }) {
           </div>
         </Card>
       )}
+      {run.status === "done" && run.detail && (
+        <Card className="outcome ok"><Untrusted label="Done">{run.detail}</Untrusted></Card>
+      )}
       {run.status === "failed" && (
         <Card className="outcome bad"><p><Icon name="alert" size={15} /> {run.detail}</p></Card>
       )}

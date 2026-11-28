@@ -44,11 +44,15 @@ issue)
     (if (.comments | length) > 0 then
       "<comments>\n" + ([.comments[] | "\(.author.login): \(.body)"] | join("\n---\n")) + "\n</comments>\n\n"
      else "" end) +
-    "Work in \(env.PWD). Steps:\n" +
+    "Work in \(env.PWD).\n\n" +
+    "If the issue needs a code change:\n" +
     "1. Create a branch named wb/issue-\(.number)-<short-slug> from the default branch.\n" +
     "2. Make the change, with tests where the repo has them, and run the checks.\n" +
     "3. Commit, `git push -u origin HEAD`, and open a pull request with `gh pr create` " +
     "whose body says what changed and how it was verified, and includes \"Closes #\(.number)\".\n" +
+    "4. End with PR.\n\n" +
+    "If it needs no code change (for example it asks you to open or update issues, or to answer a question): " +
+    "do it, comment on #\(.number) with what you did (leave it open; the user closes it), and end with DONE.\n" +
     "Other repositories cloned for this run are next to this one in \(env.PWD | sub("/[^/]+$"; "")).\n"
   ' <<<"$issue")
   note "starting claude"

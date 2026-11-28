@@ -274,9 +274,9 @@ export function parseStream(lines: string[], fallbackTs: string): RunEvent[] {
       }
     } else if (type === "result") {
       const text = String(ev.result ?? "");
-      const m = [...text.matchAll(/^(PR|BLOCKED|FAILED):\s*(.+)$/gm)].pop();
+      const m = [...text.matchAll(/^(PR|DONE|BLOCKED|FAILED):\s*(.+)$/gm)].pop();
       const status: RunStatus = ev.is_error || ev.subtype !== "success" ? "failed"
-        : m ? ({ PR: "pr-opened", BLOCKED: "blocked", FAILED: "failed" } as const)[m[1] as "PR" | "BLOCKED" | "FAILED"] : "done";
+        : m ? ({ PR: "pr-opened", DONE: "done", BLOCKED: "blocked", FAILED: "failed" } as const)[m[1] as "PR" | "DONE" | "BLOCKED" | "FAILED"] : "done";
       events.push({ t, type: "result", status, text: text.slice(-MAX_TEXT) });
     }
   }

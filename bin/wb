@@ -574,7 +574,7 @@ def parse_issue(ref: str, wb: dict) -> tuple[str, int]:
     return repo, int(m.group(2))
 
 
-FINAL_RE = re.compile(r"^(PR|BLOCKED|FAILED):\s*(.+)$", re.MULTILINE)
+FINAL_RE = re.compile(r"^(PR|DONE|BLOCKED|FAILED):\s*(.+)$", re.MULTILINE)
 
 
 def summarize_stream(lines: list[str]) -> dict:
@@ -607,7 +607,7 @@ def summarize_stream(lines: list[str]) -> dict:
         summary["detail"] = result.get("subtype")
     elif finals:
         kind, detail = finals[-1]
-        summary["status"] = {"PR": "pr-opened", "BLOCKED": "blocked", "FAILED": "failed"}[kind]
+        summary["status"] = {"PR": "pr-opened", "DONE": "done", "BLOCKED": "blocked", "FAILED": "failed"}[kind]
         summary["detail"] = detail.strip()
         if kind == "PR":
             summary["pr"] = detail.strip()

@@ -94,6 +94,12 @@ class Summaries(unittest.TestCase):
         self.assertEqual(s["session_id"], "s1")
         self.assertEqual(s["usage"]["output_tokens"], 5)
 
+    def test_done(self):
+        s = wb.summarize_stream(stream("Opened #7.\nDONE: opened the roadmap issue #7"))
+        self.assertEqual(s["status"], "done")
+        self.assertEqual(s["detail"], "opened the roadmap issue #7")
+        self.assertNotIn("pr", s)
+
     def test_blocked(self):
         s = wb.summarize_stream(stream("Tried.\nBLOCKED: need access to pypi.example.org"))
         self.assertEqual(s["status"], "blocked")
