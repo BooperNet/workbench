@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Icon, Toast } from "./components/ui";
 import { href, useRoute, type Route } from "./router";
 import { Access, CredentialDetail } from "./screens/Access";
@@ -10,7 +10,8 @@ import { NewPlan, PlanSettings } from "./screens/PlanEdit";
 import { PlanDetail, PlanList, Unplanned } from "./screens/Plans";
 import { RunDetail } from "./screens/RunDetail";
 import { NewWorkbench, WorkbenchDetail, WorkbenchList } from "./screens/Workbenches";
-import { actions, inboxCount, resetState, useStore } from "./store";
+import { boot, disconnectGithub } from "./live";
+import { actions, inboxCount, isLive, resetState, useStore } from "./store";
 
 const NAV = [
   { key: "inbox", label: "Inbox", icon: "inbox", to: { name: "inbox" } },
@@ -56,12 +57,17 @@ export function App() {
   const toast = useStore((s) => s.toast);
   const current = section(route);
   const dismiss = useCallback(() => actions.dismissToast(), []);
+  const live = useStore((s) => s.live);
+  const [booted, setBooted] = useState(false);
+
+  useEffect(() => { void boot().finally(() => setBooted(true)); }, []);
 
   // Mockup only: stream scripted events into the running run.
   useEffect(() => {
+    if (!booted || isLive()) return;
     const t = setInterval(() => actions.tick(), 2500);
     return () => clearInterval(t);
-  }, []);
+  }, [booted]);
 
   useEffect(() => { window.scrollTo({ top: 0 }); }, [route.name, (route as { id?: string }).id, (route as { wb?: string }).wb]);
 
@@ -78,17 +84,30 @@ export function App() {
           ))}
         </nav>
         <div className="sidebar-foot tiny muted">
-          <span className="mock-tag">Mockup</span> mock data ·{" "}
-          <button className="link tiny" onClick={resetState}>reset</button>
+          {live ? (
+            <>
+              <span className="live-tag">Live</span> {live.me.email}
+              <br />GitHub: {live.me.github
+                ? <>{live.me.github} · <button className="link tiny" onClick={() => void disconnectGithub()}>disconnect</button></>
+                : live.me.canConnect ? <a href="/auth/github/start">connect</a> : "not configured"}
+            </>
+          ) : (
+            <>
+              <span className="mock-tag">Mockup</span> mock data ·{" "}
+              <button className="link tiny" onClick={resetState}>reset</button>
+            </>
+          )}
         </div>
       </aside>
 
       <main className="main">
         <div className="topbar">
           <span className="brand"><span className="brand-mark"><Icon name="bench" size={16} /></span> Workbench</span>
-          <span className="mock-tag" title="Mock data; actions only change this page">Mockup</span>
+          {live
+            ? <span className="live-tag" title={`Signed in as ${live.me.email}`}>{live.busy > 0 ? "Working…" : "Live"}</span>
+            : booted && <span className="mock-tag" title="Mock data; actions only change this page">Mockup</span>}
         </div>
-        <Screen route={route} />
+        {booted ? <Screen route={route} /> : <div className="screen"><p className="muted">Loading…</p></div>}
       </main>
 
       <nav className="tabbar" aria-label="Main">

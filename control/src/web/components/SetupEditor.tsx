@@ -2,7 +2,6 @@ import { useState } from "react";
 import type { Access, ManagedRepo, RepoGrant, Scope, WorkbenchSpec } from "../../shared/types";
 import { shortRepo } from "../format";
 import { grantFor, grantWarnings, PRESETS, presetOf, SCOPE_LABEL, setAccess, summary, WRITABLE, type Preset } from "../grants";
-import { MANAGED_REPOS } from "../mock";
 import { useStore } from "../store";
 import { CredentialList } from "./CredentialList";
 import { HostChecklist } from "./HostChecklist";
@@ -88,6 +87,63 @@ export function RepoRow({ meta, grant, issueRepo, recommended, onChange }: {
   );
 }
 
+/** What a save would change, in words: "+docs (read)", "−site", "hello: issues write → read". */
+export function grantChanges(before: RepoGrant[], after: RepoGrant[]): string[] {
+  const out: string[] = [];
+  for (const g of after) {
+    const old = before.find((x) => x.repo === g.repo);
+    if (!old) { out.push(`Add ${shortRepo(g.repo)} (${summary(g)})`); continue; }
+    for (const sc of SCOPES) {
+      if (old[sc] !== g[sc]) out.push(`${shortRepo(g.repo)}: ${SCOPE_LABEL[sc].toLowerCase()} ${old[sc]} → ${g[sc]}`);
+    }
+  }
+  for (const g of before) if (!after.some((x) => x.repo === g.repo)) out.push(`Remove ${shortRepo(g.repo)}`);
+  return out;
+}
+
+/** Repositories and permissions of an existing workbench, saved explicitly. */
+export function RepoGrantsEditor({ grants, onSave, note }: {
+  grants: RepoGrant[]; onSave: (g: RepoGrant[]) => void; note?: string;
+}) {
+  const managed = useStore((s) => s.repos);
+  const [draft, setDraft] = useState<RepoGrant[]>(grants);
+  // Repos it has that the App no longer lists still show, so they can be removed.
+  const rows: ManagedRepo[] = [
+    ...managed,
+    ...grants.filter((g) => !managed.some((m) => m.repo === g.repo))
+      .map((g) => ({ repo: g.repo, private: true, description: "Not in the App installation any more" })),
+  ];
+  const order = rows.map((m) => m.repo);
+  const set = (repo: string, g: RepoGrant | undefined) => setDraft((d) => {
+    const rest = d.filter((x) => x.repo !== repo);
+    return g ? [...rest, g].sort((a, b) => order.indexOf(a.repo) - order.indexOf(b.repo)) : rest;
+  });
+  const changes = grantChanges(grants, draft);
+  return (
+    <>
+      <ul className="repos">
+        {rows.map((m) => (
+          <RepoRow key={m.repo} meta={m} grant={draft.find((g) => g.repo === m.repo)} issueRepo={false}
+            onChange={(g) => set(m.repo, g)} />
+        ))}
+      </ul>
+      {changes.length > 0 && (
+        <div className="tiny additions">
+          <strong>Will change</strong>
+          <ul className="plain">{changes.map((c) => <li key={c}>{c}</li>)}</ul>
+        </div>
+      )}
+      {draft.length === 0 && <p className="small error">A workbench needs at least one repository.</p>}
+      <div className="actions">
+        <button type="button" className="btn" disabled={changes.length === 0} onClick={() => setDraft(grants)}>Discard</button>
+        <button type="button" className="btn primary" disabled={changes.length === 0 || draft.length === 0}
+          onClick={() => onSave(draft)}>Save permissions</button>
+      </div>
+      {note && <p className="fine">{note}</p>}
+    </>
+  );
+}
+
 // --- Hosts --------------------------------------------------------------------
 
 /**
@@ -101,6 +157,7 @@ export function SetupEditor({ spec, setSpec, recommended, issueRepo }: {
   issueRepo?: string;
 }) {
   const creds = useStore((s) => s.credentials);
+  const repos = useStore((s) => s.repos);
   const [extraHosts, setExtraHosts] = useState<string[]>([]);
   const locked = new Map<string, string>();
   for (const c of creds) {
@@ -109,14 +166,15 @@ export function SetupEditor({ spec, setSpec, recommended, issueRepo }: {
   const grantOf = (repo: string) => spec.grants.find((g) => g.repo === repo);
   const setGrant = (repo: string, g: RepoGrant | undefined) => setSpec((s) => {
     const rest = s.grants.filter((x) => x.repo !== repo);
-    const order = MANAGED_REPOS.map((m) => m.repo);
+    const order = repos.map((m) => m.repo);
     return { ...s, grants: g ? [...rest, g].sort((a, b) => order.indexOf(a.repo) - order.indexOf(b.repo)) : rest };
   });
   return (
     <>
       <Section title="Repositories and access">
         <ul className="repos">
-          {MANAGED_REPOS.map((m) => (
+          {repos.length === 0 && <li className="muted small">No repositories: the GitHub App isn't installed on any yet.</li>}
+          {repos.map((m) => (
             <RepoRow key={m.repo} meta={m} grant={grantOf(m.repo)} issueRepo={issueRepo === m.repo}
               recommended={recommended?.grants.find((g) => g.repo === m.repo)}
               onChange={(g) => setGrant(m.repo, g)} />

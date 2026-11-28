@@ -1,0 +1,17 @@
+import { buildApp } from "./app.ts";
+import { makeBrowserAuthenticator } from "./auth.ts";
+import { loadConfig } from "./config.ts";
+import { Control } from "./control.ts";
+import { execCommand } from "./exec.ts";
+import { GitHub } from "./github.ts";
+
+const cfg = loadConfig();
+const github = new GitHub(cfg.github, cfg.dataDir);
+const control = new Control(cfg, execCommand, github);
+control.ensureRulesFile();
+const app = await buildApp(cfg, control, makeBrowserAuthenticator(cfg.auth));
+await app.listen({ host: cfg.host, port: cfg.port });
+
+for (const sig of ["SIGINT", "SIGTERM"] as const) {
+  process.on(sig, () => { void app.close().then(() => process.exit(0)); });
+}

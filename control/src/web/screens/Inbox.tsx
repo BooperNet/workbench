@@ -3,7 +3,7 @@ import type { AgentRequest, Deployment, Expiry, PlanIssue, PullRequest, Run } fr
 import { ChecksPill } from "../components/status";
 import { Card, Empty, Icon, Pill, Section, Segmented, Sheet, Untrusted } from "../components/ui";
 import { envValue } from "../credentials";
-import { relTime, shortRepo, validHost, withinPattern } from "../format";
+import { relTime, runRef, shortRepo, validHost, withinPattern } from "../format";
 import { href } from "../router";
 import { actions, changedIssues, EXPIRY_LABEL, useStore } from "../store";
 import { actorLabel } from "./Issue";
@@ -48,7 +48,7 @@ function RequestCard({ r }: { r: AgentRequest }) {
         <a className="chip" href={href({ name: "workbench", wb: r.workbench, tab: "overview" })}>
           <Icon name="bench" size={13} /> {r.workbench}
         </a>
-        {run && <a className="chip" href={href({ name: "run", id: run.id })}>run {run.id} · #{run.issue}</a>}
+        {run && <a className="chip" href={href({ name: "run", id: run.id })}>run {run.id} · {runRef(run)}</a>}
       </div>
       <Untrusted>{r.reason}</Untrusted>
       {warns.map((w) => <p key={w} className="warn-line"><Icon name="alert" size={14} /> {w}</p>)}
@@ -88,7 +88,7 @@ function SecretEffect({ r }: { r: Extract<AgentRequest, { kind: "secret" }> }) {
       <div className="mono box small">{cred.envVar}={envValue(cred)}</div>
       <small className="muted">
         {cred.delivery === "injected"
-          ? <>A placeholder. The gateway puts the real value in <span className="mono">{cred.header?.replace("{}", "…")}</span> on {cred.hosts.join(", ")} only.</>
+          ? <>A placeholder. The gateway puts the real value in <span className="mono">{cred.header ?? "Authorization"}</span> on {cred.hosts.join(", ")} only.</>
           : <>The real value: readable by the agent and anything it runs.</>}
         {" "}Scope: {cred.scope}. Reaches the env on the next run; the gateway binding is live.
       </small>
@@ -156,7 +156,7 @@ function BlockedCard({ run }: { run: Run }) {
     <Card className="blocked">
       <div className="row between">
         <a className="row gap-s small" href={href({ name: "run", id: run.id })}>
-          <Icon name="bench" size={14} /> {run.workbench} · {shortRepo(run.repo)}#{run.issue}
+          <Icon name="bench" size={14} /> {run.workbench} · {runRef(run)}
         </a>
         <span className="muted small">{run.finished && relTime(run.finished)}</span>
       </div>
@@ -179,6 +179,8 @@ function BlockedCard({ run }: { run: Run }) {
 }
 
 function PrCard({ pr }: { pr: PullRequest }) {
+  const live = useStore((s) => s.live);
+  const needsGithub = !!live && !live.me.github;
   const [sendBack, setSendBack] = useState(false);
   const [comment, setComment] = useState("");
   const gh = `https://github.com/${pr.repo}/pull/${pr.number}`;
@@ -207,18 +209,28 @@ function PrCard({ pr }: { pr: PullRequest }) {
             placeholder="Posted as a review comment, then the agent resumes its session." />
         </label>
       )}
+      {needsGithub ? (
+        <div className="actions">
+          <a className="btn" href={gh} target="_blank" rel="noreferrer">Diff <Icon name="external" size={13} /></a>
+          {live.me.canConnect
+            ? <a className="btn primary" href="/auth/github/start">Connect GitHub to review</a>
+            : <span className="small muted">GitHub sign-in isn't configured on the server.</span>}
+        </div>
+      ) : (
       <div className="actions">
         <a className="btn" href={gh} target="_blank" rel="noreferrer">Diff <Icon name="external" size={13} /></a>
         {pr.workbench && (sendBack
           ? <button className="btn" disabled={!comment.trim()}
               onClick={() => actions.reviewPr(pr.repo, pr.number, "send-back", comment.trim())}>Send back</button>
           : <button className="btn" onClick={() => setSendBack(true)}>Changes…</button>)}
+        {!sendBack && <button className="btn" onClick={() => actions.reviewPr(pr.repo, pr.number, "approve")}>Approve</button>}
         <button className="btn primary" disabled={pr.checks === "failure" || pr.checks === "pending"}
           title={pr.checks === "failure" ? "Checks must pass before merging" : undefined}
           onClick={() => actions.reviewPr(pr.repo, pr.number, "merge")}>
           Approve & merge
         </button>
       </div>
+      )}
       <p className="fine">Approves and merges as you through GitHub, never as the bot.</p>
     </Card>
   );
@@ -282,6 +294,7 @@ export function Inbox() {
   const decided = requests.filter((r) => r.state !== "pending");
   const total = pending.length + blocked.length + pulls.length + deployments.length + changed.length + unplanned.length;
   const [showHistory, setShowHistory] = useState(false);
+  const live = useStore((s) => s.live);
 
   return (
     <div className="screen">
@@ -289,6 +302,13 @@ export function Inbox() {
         <h1>Inbox</h1>
         <p className="muted">{total === 0 ? "Nothing waiting on you." : `${total} waiting on you`}</p>
       </header>
+      {live?.errors.map((e) => <p key={e} className="warn-line"><Icon name="alert" size={14} /> {e}</p>)}
+      {live && !live.me.github && live.me.canConnect && (
+        <Card className="callout">
+          <p className="small">Connect GitHub so approvals and merges are made as you, not as the bot.</p>
+          <a className="btn primary" href="/auth/github/start">Connect GitHub</a>
+        </Card>
+      )}
 
       {pending.length > 0 && (
         <Section title="Agent requests" count={pending.length}>

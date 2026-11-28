@@ -238,21 +238,22 @@ export function CredentialDetail({ id }: { id: string }) {
   );
 }
 
-const HEADERS = ["Authorization: Bearer {}", "Authorization: token {}", "X-API-Key: {}"];
+const DEFAULT_HEADER = "Authorization";
+const HEADER_RE = /^[A-Za-z0-9-]{1,64}$/;
 
 function CredentialEditor({ c, users }: { c: Credential; users: number }) {
   const [description, setDescription] = useState(c.description);
   const [delivery, setDelivery] = useState(c.delivery);
   const [hosts, setHosts] = useState(c.hosts.join(", "));
-  const [header, setHeader] = useState(c.header ?? HEADERS[0]!);
+  const [header, setHeader] = useState(c.header ?? DEFAULT_HEADER);
   const [scope, setScope] = useState(c.scope);
   const [envVar, setEnvVar] = useState(c.envVar);
   const hostList = hosts.split(/[\s,]+/).map((h) => h.trim().toLowerCase()).filter(Boolean);
   const bad = hostList.filter((h) => !validHost(h));
   const errors = [
-    hostList.length === 0 && "At least one host",
+    delivery === "injected" && hostList.length === 0 && "At least one host",
     bad.length > 0 && `Not valid: ${bad.join(", ")}`,
-    delivery === "injected" && !header.includes("{}") && "Header must contain {} for the value",
+    delivery === "injected" && (!HEADER_RE.test(header) || /^(host|cookie|content-length)$/i.test(header)) && "Header: a header name such as Authorization",
     envVarError(envVar, []),
     !scope.trim() && "Describe what it can do",
   ].filter(Boolean) as string[];
@@ -260,7 +261,7 @@ function CredentialEditor({ c, users }: { c: Credential; users: number }) {
     ...(description !== c.description && { description }),
     ...(delivery !== c.delivery && { delivery }),
     ...(hostList.join(",") !== c.hosts.join(",") && { hosts: hostList }),
-    ...(delivery === "injected" && header !== (c.header ?? HEADERS[0]) && { header }),
+    ...(delivery === "injected" && header !== (c.header ?? DEFAULT_HEADER) && { header }),
     ...(scope !== c.scope && { scope }),
     ...(envVar !== c.envVar && { envVar }),
   };
@@ -285,7 +286,7 @@ function CredentialEditor({ c, users }: { c: Credential; users: number }) {
         {delivery === "injected" && (
           <label className="field"><span>Header</span>
             <input className="mono" value={header} onChange={(e) => setHeader(e.target.value)} spellCheck={false} />
-            <small className="muted">{"{}"} is replaced by the value. The placeholder is <span className="mono">{placeholder(c.name)}</span>.</small></label>
+            <small className="muted">The agent sends the placeholder <span className="mono">{placeholder(c.name)}</span> in this header (any scheme: Bearer, token, Basic); the gateway swaps in the real value.</small></label>
         )}
         <label className="field"><span>What it can do</span>
           <input value={scope} onChange={(e) => setScope(e.target.value)} /></label>

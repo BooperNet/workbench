@@ -10,10 +10,14 @@ cache can serve stale content to a long-running process for several seconds.
   hosts and ports. Everything else gets a 403 from the gateway.
 - TLS to allowed hosts is passed through untouched, unless the host is bound
   to a secret. Only bound hosts are decrypted.
-- On bound hosts, a placeholder in the Authorization header is replaced with
-  the real credential. GitHub credentials are additionally limited to the
-  workbench's repositories (best effort: REST and git paths; GraphQL relies on
-  the token's own scope).
+- On bound hosts, a credential's placeholder in its header (Authorization by
+  default) is replaced with the real value. A workbench can have several
+  named credentials; each is bound to its own hosts.
+- GitHub credentials are limited to the workbench's repositories. A GitHub
+  App source can hold several permission groups (one installation token per
+  distinct permission set); the token is picked by the repository a request
+  targets: REST and git paths, and for GraphQL the owner/name variables,
+  literal ``repository(...)`` calls, or node IDs resolved through the API.
 - Every decision is appended to ``/logs/egress.jsonl``.
 
 The workbench never sees real credentials. Secret sources are files mounted
@@ -88,7 +92,7 @@ class FileSource:
         self._value: str | None = None
         self._mtime = 0.0
 
-    def get(self) -> str:
+    def get(self, repo: str | None = None) -> str:  # noqa: ARG002 - one value for all repos
         try:
             mtime = os.stat(self.path).st_mtime
             if self._value is None or mtime != self._mtime:
@@ -122,44 +126,75 @@ def github_app_jwt(app_id: str, key_pem: bytes, now: float | None = None) -> str
 
 
 class GitHubAppSource:
-    """Short-lived installation tokens limited to repositories and permissions."""
+    """Short-lived installation tokens, one per permission group.
+
+    Each group is ``{"repositories": [names], "permissions": {...}}``. A
+    request is served with the token of the group that holds its repository;
+    requests that name no repository get the first group's token.
+    """
 
     def __init__(
         self,
         app_id: str,
         installation_id: str,
         key_path: str,
-        repositories: list[str],
-        permissions: dict[str, str],
+        groups: list[dict[str, Any]],
         api: str = GITHUB_API,
     ):
+        if not groups:
+            raise ValueError("github_app source needs at least one group")
         self.app_id = str(app_id)
         self.installation_id = str(installation_id)
         self.key_path = key_path
-        self.repositories = repositories
-        self.permissions = permissions
+        self.groups = [{"repositories": [r.lower() for r in g.get("repositories", [])],
+                        "permissions": dict(g.get("permissions", {}))} for g in groups]
         self.api = api
-        self._token: str | None = None
-        self._expires = 0.0
+        self._tokens: dict[int, tuple[str, float]] = {}
         self._lock = threading.Lock()
 
-    def get(self) -> str:
-        with self._lock:
-            if self._token and time.time() < self._expires - 300:
-                return self._token
-            self._token, self._expires = self._mint()
-            log.info("minted GitHub installation token for %s", self.repositories)
-            return self._token
+    # Kept for callers and tests that think in a single group.
+    @property
+    def repositories(self) -> list[str]:
+        return [r for g in self.groups for r in g["repositories"]]
 
-    def _mint(self) -> tuple[str, float]:
+    def group_of(self, repo: str | None) -> int | None:
+        """Index of the group holding ``owner/name`` (or bare name)."""
+        if repo is None:
+            return 0
+        name = repo.lower().split("/", 1)[-1]
+        for i, g in enumerate(self.groups):
+            if name in g["repositories"]:
+                return i
+        return None
+
+    def get(self, repo: str | None = None) -> str:
+        i = self.group_of(repo)
+        if i is None:
+            raise SecretError(f"no permission group covers {repo}")
+        return self.token(i)
+
+    def token(self, i: int) -> str:
+        with self._lock:
+            cached = self._tokens.get(i)
+            if cached and time.time() < cached[1] - 300:
+                return cached[0]
+            tok = self._mint(self.groups[i])
+            self._tokens[i] = tok
+            log.info("minted GitHub installation token for %s", self.groups[i]["repositories"])
+            return tok[0]
+
+    def all_tokens(self) -> list[str]:
+        return [self.token(i) for i in range(len(self.groups))]
+
+    def _mint(self, group: dict[str, Any]) -> tuple[str, float]:
         try:
             with open(self.key_path, "rb") as f:
                 key = f.read()
         except OSError as e:
             raise SecretError(f"cannot read GitHub App key: {e}") from e
-        body = {"permissions": self.permissions}
-        if self.repositories:
-            body["repositories"] = self.repositories
+        body: dict[str, Any] = {"permissions": group["permissions"]}
+        if group["repositories"]:
+            body["repositories"] = group["repositories"]
         req = urllib.request.Request(
             f"{self.api}/app/installations/{self.installation_id}/access_tokens",
             data=json.dumps(body).encode(),
@@ -180,6 +215,39 @@ class GitHubAppSource:
         return data["token"], expires
 
 
+NODE_QUERY = (
+    "query($id: ID!) { node(id: $id) { __typename "
+    "... on Repository { nameWithOwner } "
+    "... on PullRequest { repository { nameWithOwner } } "
+    "... on Issue { repository { nameWithOwner } } "
+    "... on IssueComment { repository { nameWithOwner } } "
+    "... on PullRequestReview { repository { nameWithOwner } } "
+    "... on PullRequestReviewComment { repository { nameWithOwner } } "
+    "... on PullRequestReviewThread { repository { nameWithOwner } } "
+    "... on Commit { repository { nameWithOwner } } "
+    "... on Ref { repository { nameWithOwner } } } }"
+)
+
+
+def graphql_node_repo(token: str, node_id: str, api: str = GITHUB_API) -> str | None:
+    """owner/name of the repository a node belongs to, if this token can see it."""
+    req = urllib.request.Request(
+        f"{api}/graphql",
+        data=json.dumps({"query": NODE_QUERY, "variables": {"id": node_id}}).encode(),
+        method="POST",
+        headers={"Authorization": f"bearer {token}", "User-Agent": "boopernet-workbench-gateway",
+                 "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.load(resp)
+    except Exception:  # noqa: BLE001 - unresolvable is handled by the caller
+        return None
+    node = (data.get("data") or {}).get("node") or {}
+    name = node.get("nameWithOwner") or (node.get("repository") or {}).get("nameWithOwner")
+    return name.lower() if isinstance(name, str) else None
+
+
 @dataclass
 class Secret:
     name: str
@@ -188,6 +256,7 @@ class Secret:
     source: Any
     repos: list[str] = field(default_factory=list)  # "owner/name", lower-case
     deny: list[dict[str, str]] = field(default_factory=list)
+    header: str = "authorization"  # where the placeholder is swapped
 
     def bound_to(self, host: str) -> bool:
         return any(host_matches(host, h) for h in self.hosts)
@@ -198,12 +267,15 @@ def make_source(spec: dict[str, Any]) -> Any:
     if kind == "file":
         return FileSource(spec["path"])
     if kind == "github_app":
+        groups = spec.get("groups")
+        if groups is None:  # policy v1: one group
+            groups = [{"repositories": list(spec.get("repositories", [])),
+                       "permissions": dict(spec.get("permissions", {}))}]
         return GitHubAppSource(
             app_id=spec["app_id"],
             installation_id=spec["installation_id"],
             key_path=spec["key_path"],
-            repositories=list(spec.get("repositories", [])),
-            permissions=dict(spec.get("permissions", {})),
+            groups=groups,
         )
     raise ValueError(f"unknown secret source type: {kind!r}")
 
@@ -231,12 +303,18 @@ class Policy:
                 source=make_source(s["source"]),
                 repos=[r.lower() for r in s.get("repos", [])],
                 deny=list(s.get("deny", [])),
+                header=str(s.get("header") or "authorization").lower(),
             )
             for s in d.get("secrets", [])
         ]
         for s in secrets:
             if len(s.placeholder) < 12:
                 raise ValueError(f"placeholder for {s.name} is too short")
+            if not re.fullmatch(r"[a-z0-9-]+", s.header) or s.header in ("host", "cookie"):
+                raise ValueError(f"header for {s.name} is not allowed: {s.header!r}")
+        placeholders = [s.placeholder for s in secrets]
+        if len(set(placeholders)) != len(placeholders):
+            raise ValueError("placeholders must be unique")
         mode = d.get("mode", "enforce")
         if mode not in ("enforce", "log"):
             raise ValueError(f"unknown mode {mode!r}")
@@ -254,6 +332,9 @@ class Policy:
             if s.bound_to(host):
                 return s
         return None
+
+    def secrets_for(self, host: str) -> list[Secret]:
+        return [s for s in self.secrets if s.bound_to(host)]
 
     def host_allowed(self, host: str) -> bool:
         if self.mode == "log":
@@ -284,6 +365,59 @@ def github_repo_of(host: str, path: str) -> str | None:
     if not m:
         return None
     return f"{m.group(1)}/{m.group(2)}".lower()
+
+
+GQL_REPO_LITERAL = re.compile(
+    r'repository\s*\(\s*(?:owner\s*:\s*"([^"]+)"\s*,\s*name\s*:\s*"([^"]+)"|'
+    r'name\s*:\s*"([^"]+)"\s*,\s*owner\s*:\s*"([^"]+)")')
+# Current GitHub node IDs: an upper-case type prefix, "_", then base64url
+# starting with "k" (msgpack), e.g. PR_kwDOAbc123, R_kgDOXyz.
+NODE_ID = re.compile(r"^[A-Z]{1,6}_k[A-Za-z0-9_-]{8,}$")
+NODE_ID_LITERAL = re.compile(r'"([A-Z]{1,6}_k[A-Za-z0-9_-]{8,})"')
+
+
+def graphql_targets(body: bytes | None) -> tuple[set[str], set[str]]:
+    """Repositories named in a GraphQL request, and node IDs to resolve.
+
+    Repositories come from ``owner`` + ``name``/``repo`` variables and from
+    literal ``repository(owner: "..", name: "..")`` calls; node IDs are any
+    ID-shaped strings in the variables or the query text.
+    """
+    repos: set[str] = set()
+    nodes: set[str] = set()
+    if not body:
+        return repos, nodes
+    try:
+        doc = json.loads(body[:BODY_SCAN_LIMIT * 4])
+    except (ValueError, UnicodeDecodeError):
+        return repos, nodes
+    docs = doc if isinstance(doc, list) else [doc]
+    for d in docs:
+        if not isinstance(d, dict):
+            continue
+        query = d.get("query") if isinstance(d.get("query"), str) else ""
+        for m in GQL_REPO_LITERAL.finditer(query):
+            owner, name = (m.group(1), m.group(2)) if m.group(1) else (m.group(4), m.group(3))
+            repos.add(f"{owner}/{name}".lower())
+        nodes.update(NODE_ID_LITERAL.findall(query))
+        variables = d.get("variables")
+
+        def walk(v: Any) -> None:
+            if isinstance(v, dict):
+                owner = v.get("owner")
+                name = v.get("name", v.get("repo"))
+                if isinstance(owner, str) and isinstance(name, str) and "/" not in name:
+                    repos.add(f"{owner}/{name}".lower())
+                for x in v.values():
+                    walk(x)
+            elif isinstance(v, list):
+                for x in v:
+                    walk(x)
+            elif isinstance(v, str) and NODE_ID.match(v):
+                nodes.add(v)
+
+        walk(variables)
+    return repos, nodes
 
 
 BODY_SCAN_LIMIT = 64 * 1024
@@ -360,6 +494,8 @@ class Gateway:
         self._policy_raw: bytes | None = None
         self._policy_checked = 0.0
         self._log_lock = threading.Lock()
+        self._node_repo: dict[str, str | None] = {}
+        self.resolve_node = graphql_node_repo  # replaced in tests
 
     # options -------------------------------------------------------------
 
@@ -478,8 +614,8 @@ class Gateway:
             return
 
         # Decrypted HTTPS: only bound hosts reach here.
-        secret = self.policy.secret_for(host)
-        if secret is None:
+        bound = self.policy.secrets_for(host)
+        if not bound:
             self.record({**base, "action": "allow"})
             return
         if norm_host(req.pretty_host) != host:
@@ -489,37 +625,85 @@ class Gateway:
         body = None if req.stream else req.raw_content
         if body is not None and req.headers.get("content-encoding"):
             body = req.get_content(strict=False)
-        for rule in secret.deny:
-            if rule_denies(rule, req.method, req.path, body):
-                self.record({**base, "action": "deny", "why": "rule", "rule": rule})
-                deny(flow, 403, rule.get("why") or
-                     f"{req.method} {path_only} is blocked for {secret.name}")
-                return
+        # Every bound credential's rules apply on its hosts, used or not.
+        for s in bound:
+            for rule in s.deny:
+                if rule_denies(rule, req.method, req.path, body):
+                    self.record({**base, "action": "deny", "why": "rule", "rule": rule})
+                    deny(flow, 403, rule.get("why") or
+                         f"{req.method} {path_only} is blocked for {s.name}")
+                    return
 
-        auth = req.headers.get("authorization")
-        if not auth or not contains_placeholder(auth, secret.placeholder):
-            self.record({**base, "action": "allow", "secret": secret.name, "injected": False})
+        secret = next((s for s in bound
+                       if s.header in req.headers
+                       and contains_placeholder(req.headers[s.header], s.placeholder)), None)
+        if secret is None:
+            self.record({**base, "action": "allow", "secret": bound[0].name, "injected": False})
             return
 
         repo = github_repo_of(host, req.path)
+        group_repo = repo
         if secret.repos and repo and repo not in secret.repos:
             self.record({**base, "action": "deny", "why": "repo", "repo": repo})
             deny(flow, 403, f"the {secret.name} credential does not cover {repo}")
             return
+        if (repo is None and isinstance(secret.source, GitHubAppSource)
+                and path_only == "/graphql"):
+            try:
+                group_repo = await self.graphql_repo(secret, body)
+            except SecretError as e:
+                self.record({**base, "action": "deny", "why": "repo", "error": str(e)})
+                deny(flow, 403, str(e))
+                return
+            if group_repo:
+                repo = group_repo
 
         try:
-            real = await asyncio.to_thread(secret.source.get)
+            real = await asyncio.to_thread(secret.source.get, group_repo)
         except SecretError as e:
             self.record({**base, "action": "deny", "why": "secret-unavailable",
                          "error": str(e)})
             deny(flow, 503, f"credential {secret.name} is unavailable")
             return
-        new_auth = replace_placeholder(auth, secret.placeholder, real)
-        assert new_auth is not None
-        req.headers["authorization"] = new_auth
+        new_value = replace_placeholder(req.headers[secret.header], secret.placeholder, real)
+        assert new_value is not None
+        req.headers[secret.header] = new_value
         flow.metadata["wb_secret"] = (secret.placeholder, real)
         self.record({**base, "action": "inject", "secret": secret.name,
                      **({"repo": repo} if repo else {})})
+
+    async def graphql_repo(self, secret: Secret, body: bytes | None) -> str | None:
+        """The one repository (permission group) a GraphQL request targets.
+
+        Only needed when the source has several groups. Raises SecretError
+        when the request touches a repository outside the workbench or spans
+        groups with different permissions. None means "no repository named":
+        the first group's token is used, and its own scope still applies.
+        """
+        src = secret.source
+        assert isinstance(src, GitHubAppSource)
+        if len(src.groups) < 2 and not secret.repos:
+            return None
+        repos, nodes = graphql_targets(body)
+        if len(src.groups) >= 2:
+            for node in sorted(nodes):
+                if node not in self._node_repo:
+                    found = None
+                    for tok in await asyncio.to_thread(src.all_tokens):
+                        found = await asyncio.to_thread(self.resolve_node, tok, node)
+                        if found:
+                            break
+                    self._node_repo[node] = found
+                if self._node_repo[node]:
+                    repos.add(self._node_repo[node])  # type: ignore[arg-type]
+        outside = sorted(r for r in repos if secret.repos and r not in secret.repos)
+        if outside:
+            raise SecretError(f"the {secret.name} credential does not cover {outside[0]}")
+        groups = {src.group_of(r) for r in repos}
+        if len(groups) > 1:
+            raise SecretError("this request spans repositories with different permissions; "
+                              "send one request per repository")
+        return sorted(repos)[0] if repos else None
 
     def response(self, flow: http.HTTPFlow) -> None:
         """Never let a real credential flow back into the workbench."""

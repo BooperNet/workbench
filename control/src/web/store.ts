@@ -1,9 +1,10 @@
-// In-memory store for the mockup. Actions mutate mock state and append audit
-// entries the way the control plane would; screens subscribe with useStore.
-// Phase 3 replaces this with API calls and server-sent updates.
+// Client state. On mock data (the mockup) actions mutate state locally and
+// append audit entries the way the control plane would. When the control
+// plane answers /api/state, live.ts replaces the live slices with server data
+// and swaps in actions that call the API (see live.ts).
 import { useRef, useSyncExternalStore } from "react";
 import type {
-  AgentRequest, AllowEntry, AuditEntry, Credential, CredentialBinding, Decision, IssueContent, NetworkRule,
+  AgentRequest, AllowEntry, AuditEntry, Credential, CredentialBinding, Decision, IssueContent, ManagedRepo, NetworkRule,
   PlanIssue, UnplannedIssue, WorkbenchSpec, Deployment, EgressEntry, Plan, PullRequest,
   RepoGrant, Run, RunEvent, UsageReading, Workbench, WorkbenchMode, GithubAuth,
 } from "../shared/types";
@@ -25,7 +26,21 @@ export interface State {
   credentials: Credential[];
   rules: NetworkRule[];
   unplanned: UnplannedIssue[];
+  repos: ManagedRepo[];
+  /** Open issues per repo (loaded on demand when live). */
+  openIssues: Record<string, { number: number; title: string }[]>;
+  /** Set when the page talks to a real control plane. */
+  live?: LiveInfo;
   toast?: { id: number; text: string };
+}
+
+export interface LiveInfo {
+  me: { email: string; github?: string; canConnect: boolean };
+  errors: string[];
+  /** Last successful refresh (ms). */
+  at: number;
+  /** Requests in flight, for busy indicators. */
+  busy: number;
 }
 
 const clone = <T,>(v: T): T => structuredClone(v);
@@ -45,6 +60,8 @@ export function initialState(): State {
     credentials: clone(mock.CREDENTIALS),
     rules: clone(mock.NETWORK_RULES),
     unplanned: clone(mock.UNPLANNED),
+    repos: clone(mock.MANAGED_REPOS),
+    openIssues: clone(mock.OPEN_ISSUES),
   };
 }
 
@@ -76,6 +93,13 @@ function set(next: State): void {
   state = next;
   listeners.forEach((l) => l());
 }
+
+/** For live.ts: replace state from server data. */
+export function setState(f: (s: State) => State): void {
+  set(f(state));
+}
+
+export const isLive = (): boolean => !!state.live;
 
 export function getState(): State {
   return state;
@@ -113,7 +137,7 @@ function withAudit(s: State, actor: string, action: string, target: string, deta
   return { ...s, audit: [{ ts: nowIso(), actor, action, target, detail }, ...s.audit] };
 }
 
-function toast(s: State, text: string): State {
+export function toast(s: State, text: string): State {
   return { ...s, toast: { id: ++toastSeq, text } };
 }
 
@@ -214,57 +238,40 @@ export const actions = {
     set(toast(startResume(state, runId, message), "Resumed with your answer"));
   },
 
-  startRun(workbench: string, repo: string, issue: number, title: string) {
-    const id = `r-${100 + state.runs.length + 1}`;
-    const run: Run = {
-      id, workbench, repo, issue, issueTitle: title, kind: "issue", status: "running",
-      startedBy: "user", started: nowIso(), model: "claude-sonnet-5-5", turns: 0,
-    };
-    let next: State = {
-      ...state,
-      runs: [run, ...state.runs],
-      runEvents: { ...state.runEvents, [id]: [{ t: nowIso(), type: "workbench", msg: `cloning ${repo}` }] },
-      workbenches: state.workbenches.map((w) => (w.name === workbench ? { ...w, state: "running", currentRunId: id } : w)),
-    };
-    next = withAudit(next, "you", "started run", `${workbench} · ${repo.split("/")[1]}#${issue}`);
-    set(toast(next, `Started run for #${issue}`));
-    return id;
+  /** Start a run on an issue, from a prompt, or both. */
+  startRun(workbench: string, t: RunTarget): Promise<string | undefined> {
+    const w = state.workbenches.find((x) => x.name === workbench);
+    const firstLine = t.prompt?.trim().split("\n")[0]?.slice(0, 120) ?? "";
+    return Promise.resolve(mockStartRun(workbench, t.issue?.repo ?? w?.repos[0] ?? "", t.issue?.number, t.issue?.title ?? firstLine, t.prompt));
   },
 
-  createWorkbench(input: {
-    name: string; mode: WorkbenchMode; grants: RepoGrant[]; github: GithubAuth; allow: string[]; logOnly: boolean;
-    credentials: { name: string; envVar: string }[];
-    startIssue?: { repo: string; number: number; title: string };
-    /** Link to a plan: its setup is used, and a headless one becomes the scheduler's target. */
-    plan?: string;
-  }) {
-    const linked = input.plan ? state.plans.find((p) => p.id === input.plan) : undefined;
-    if (linked?.recommended) {
-      input = { ...input, grants: linked.recommended.grants, allow: linked.recommended.hosts,
-        credentials: linked.recommended.credentials, logOnly: !!linked.recommended.logOnly };
-    }
-    const repos = input.grants.map((g) => g.repo);
-    const wb: Workbench = {
-      name: input.name, mode: input.mode, plan: linked?.id, state: "starting", repos, grants: input.grants, github: input.github,
-      credentials: input.credentials.map((c) => ({ ...c, addedBy: linked ? "plan" as const : "user" as const })),
-      gateway: "running", memoryMb: input.mode === "interactive" ? 1536 : 1024, created: nowIso(),
-      logOnly: input.logOnly, allow: input.allow.map((host) => ({ host, addedBy: "user" })),
-      loggedIn: input.mode === "interactive" ? false : undefined,
+  createWorkbench(input: CreateInput): Promise<boolean> {
+    mockCreateWorkbench(input);
+    return Promise.resolve(true);
+  },
+
+  destroyWorkbench(name: string): Promise<boolean> {
+    let next: State = { ...state, workbenches: state.workbenches.filter((w) => w.name !== name) };
+    next = withAudit(next, "you", "destroyed workbench", name, "logs archived");
+    set(toast(next, `${name} destroyed`));
+    return Promise.resolve(true);
+  },
+
+  /** Live only: load a repo's open issues. */
+  loadIssues(repo: string): void { void repo; },
+  /** Live only: keep a run's log fresh while it's open. */
+  watchRun(id: string): () => void { void id; return () => {}; },
+  stopRun(id: string): void { void id; },
+  /** Replace a workbench's repositories and their permissions. */
+  setGrants(name: string, grants: RepoGrant[]) {
+    const w = state.workbenches.find((x) => x.name === name);
+    if (!w) return;
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((x) => (x.name === name ? { ...x, grants, repos: grants.map((g) => g.repo) } : x)),
     };
-    let next: State = { ...state, workbenches: [...state.workbenches, wb] };
-    if (linked && input.mode === "headless" && !linked.workbench) {
-      next = { ...next, plans: next.plans.map((p) => (p.id === linked.id ? { ...p, workbench: input.name } : p)) };
-    }
-    next = withAudit(next, "you", "created workbench", input.name + (linked ? ` (plan ${linked.title})` : ""),
-      `${input.mode}, ${input.grants.map((g) => `${g.repo} (${summary(g)})`).join("; ")}, github=${input.github}`
-      + `${input.credentials.length ? `, credentials: ${input.credentials.map((c) => `${c.name} as ${c.envVar}`).join(", ")}` : ""}`
-      + `${input.logOnly ? ", log-only" : ""}`);
-    set(toast(next, `Creating ${input.name}…`));
-    setTimeout(() => {
-      set({ ...state, workbenches: state.workbenches.map((w) => (w.name === input.name ? { ...w, state: "idle" } : w)) });
-      const s = input.startIssue;
-      if (s) actions.startRun(input.name, s.repo, s.number, s.title);
-    }, 1500);
+    next = withAudit(next, "you", "changed repository permissions", name, grants.map((g) => `${g.repo} (${summary(g)})`).join("; "));
+    set(toast(next, `${name}: permissions saved (live)`));
   },
 
   allowHost(name: string, host: string) {
@@ -414,11 +421,6 @@ export const actions = {
     set(toast(next, `${name} ${on ? "started" : "stopped"}`));
   },
 
-  destroyWorkbench(name: string) {
-    let next: State = { ...state, workbenches: state.workbenches.filter((w) => w.name !== name) };
-    next = withAudit(next, "you", "destroyed workbench", name, "logs archived");
-    set(toast(next, `${name} destroyed`));
-  },
 
   setScheduler(planId: string, scheduler: Plan["scheduler"]) {
     let next: State = {
@@ -474,7 +476,7 @@ export const actions = {
         plans: next.plans.map((p) => ({
           ...p,
           issues: p.issues.map((i) => (i.runId === run.id ? { ...i, state: "done", actual: 40_000, pr } :
-            i.blockedBy.includes(run.issue) && p.id === run.planId ? { ...i, state: "ready" } : i)),
+            run.issue !== undefined && i.blockedBy.includes(run.issue) && p.id === run.planId ? { ...i, state: "ready" } : i)),
         })),
       };
       next = withAudit(next, `agent:${run.workbench}`, "opened PR", `${run.repo.split("/")[1]}#17`);
@@ -598,7 +600,7 @@ export const actions = {
       `parent ${input.repo.split("/")[1]}#${number}, project “${input.project}”, workbench ${input.workbench}`);
     set(toast(next, `Plan created: ${input.title}`));
     if (input.newWorkbench) {
-      actions.createWorkbench({
+      mockCreateWorkbench({
         name: input.workbench, mode: "headless", grants: input.setup.grants, github: "app", allow: input.setup.hosts,
         logOnly: !!input.setup.logOnly, credentials: input.setup.credentials, plan: id,
       });
@@ -661,7 +663,7 @@ export const actions = {
     const plan = state.plans.find((p) => p.id === planId);
     const issue = plan?.issues.find((i) => i.number === number);
     if (!plan || !issue?.approved || !plan.workbench) return undefined;
-    const id = actions.startRun(plan.workbench, issue.repo, number, issue.approved.content.title);
+    const id = mockStartRun(plan.workbench, issue.repo, number, issue.approved.content.title);
     set(mapIssue(state, planId, number, (i) => ({ ...i, state: "running", runId: id })));
     return id;
   },
@@ -670,6 +672,67 @@ export const actions = {
     set({ ...state, toast: undefined });
   },
 };
+
+export interface CreateInput {
+  name: string; mode: WorkbenchMode; grants: RepoGrant[]; github: GithubAuth; allow: string[]; logOnly: boolean;
+  credentials: { name: string; envVar: string }[];
+  startIssue?: { repo: string; number: number; title: string };
+  startPrompt?: string;
+  /** Link to a plan: its setup is used, and a headless one becomes the scheduler's target. */
+  plan?: string;
+}
+
+export interface RunTarget { issue?: { repo: string; number: number; title: string }; prompt?: string }
+
+function mockStartRun(workbench: string, repo: string, issue: number | undefined, title: string, prompt?: string): string {
+  const id = `r-${100 + state.runs.length + 1}`;
+
+  const run: Run = {
+    id, workbench, repo, issue, issueTitle: title, prompt, kind: issue ? "issue" : "prompt", status: "running",
+    startedBy: "user", started: nowIso(), model: "claude-sonnet-5-5", turns: 0,
+  };
+  let next: State = {
+    ...state,
+    runs: [run, ...state.runs],
+    runEvents: { ...state.runEvents, [id]: [{ t: nowIso(), type: "workbench", msg: `cloning ${repo}` }] },
+    workbenches: state.workbenches.map((w) => (w.name === workbench ? { ...w, state: "running", currentRunId: id } : w)),
+  };
+  next = withAudit(next, "you", "started run", `${workbench} · ${repo.split("/")[1]}#${issue}`);
+  set(toast(next, `Started run for #${issue}`));
+  return id;
+}
+
+function mockCreateWorkbench(input: CreateInput): void {
+  const linked = input.plan ? state.plans.find((p) => p.id === input.plan) : undefined;
+  if (linked?.recommended) {
+    input = { ...input, grants: linked.recommended.grants, allow: linked.recommended.hosts,
+      credentials: linked.recommended.credentials, logOnly: !!linked.recommended.logOnly };
+  }
+  const repos = input.grants.map((g) => g.repo);
+  const wb: Workbench = {
+    name: input.name, mode: input.mode, plan: linked?.id, state: "starting", repos, grants: input.grants, github: input.github,
+    credentials: input.credentials.map((c) => ({ ...c, addedBy: linked ? "plan" as const : "user" as const })),
+    gateway: "running", memoryMb: input.mode === "interactive" ? 1536 : 1024, created: nowIso(),
+    logOnly: input.logOnly, allow: input.allow.map((host) => ({ host, addedBy: "user" })),
+    loggedIn: input.mode === "interactive" ? false : undefined,
+  };
+  let next: State = { ...state, workbenches: [...state.workbenches, wb] };
+  if (linked && input.mode === "headless" && !linked.workbench) {
+    next = { ...next, plans: next.plans.map((p) => (p.id === linked.id ? { ...p, workbench: input.name } : p)) };
+  }
+  next = withAudit(next, "you", "created workbench", input.name + (linked ? ` (plan ${linked.title})` : ""),
+      `${input.mode}, ${input.grants.map((g) => `${g.repo} (${summary(g)})`).join("; ")}, github=${input.github}`
+      + `${input.credentials.length ? `, credentials: ${input.credentials.map((c) => `${c.name} as ${c.envVar}`).join(", ")}` : ""}`
+      + `${input.logOnly ? ", log-only" : ""}`);
+  set(toast(next, `Creating ${input.name}…`));
+  setTimeout(() => {
+      set({ ...state, workbenches: state.workbenches.map((w) => (w.name === input.name ? { ...w, state: "idle" } : w)) });
+      const s = input.startIssue;
+      if (s || input.startPrompt) {
+        mockStartRun(input.name, s?.repo ?? input.grants[0]?.repo ?? "", s?.number, s?.title ?? input.startPrompt!.split("\n")[0]!.slice(0, 120), input.startPrompt);
+      }
+    }, 1500);
+}
 
 /** Make a workbench match a plan setup: repos/permissions, hosts, credentials. */
 function applySetup(wb: string, setup: WorkbenchSpec): void {
@@ -691,29 +754,26 @@ function applySetup(wb: string, setup: WorkbenchSpec): void {
   set(next);
 }
 
+/** Resuming continues the same run: a new round, appended to its log. */
 function startResume(s: State, runId: string, message: string): State {
   const prev = s.runs.find((r) => r.id === runId);
   if (!prev) return s;
-  const id = `r-${100 + s.runs.length + 1}`;
-  const run: Run = {
-    ...prev, id, kind: "resume", resumes: prev.id, status: "running", startedBy: "user",
-    started: nowIso(), finished: undefined, detail: undefined, pr: prev.pr, turns: 0,
-    usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
-  };
   let next: State = {
     ...s,
-    runs: [run, ...s.runs.map((r) => (r.id === runId && r.status === "blocked" ? { ...r, status: "done" as const } : r))],
+    runs: s.runs.map((r) => (r.id === runId
+      ? { ...r, status: "running" as const, finished: undefined, detail: undefined, rounds: (r.rounds ?? 1) + 1 } : r)),
     runEvents: {
       ...s.runEvents,
-      [id]: [
-        { t: nowIso(), type: "workbench", msg: `resuming session ${prev.sessionId ?? ""}` },
-        { t: nowIso(), type: "text", text: `User: ${message}` },
+      [runId]: [
+        ...(s.runEvents[runId] ?? []),
+        { t: nowIso(), type: "workbench", msg: "resumed" },
+        { t: nowIso(), type: "text", text: `You: ${message}` },
       ],
     },
-    workbenches: s.workbenches.map((w) => (w.name === prev.workbench ? { ...w, state: "running", currentRunId: id } : w)),
+    workbenches: s.workbenches.map((w) => (w.name === prev.workbench ? { ...w, state: "running", currentRunId: runId } : w)),
     plans: s.plans.map((p) => (p.id === prev.planId ? {
       ...p, scheduler: "running", note: undefined,
-      issues: p.issues.map((i) => (i.runId === runId ? { ...i, state: "running", runId: id } : i)),
+      issues: p.issues.map((i) => (i.runId === runId ? { ...i, state: "running" } : i)),
     } : p)),
   };
   next = withAudit(next, "you", "resumed run", `${prev.workbench} · ${prev.repo.split("/")[1]}#${prev.issue}`, message);

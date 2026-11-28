@@ -1,0 +1,40 @@
+# Control plane: Fastify API + web client, driving bin/wb through the Podman
+# API socket (podman-remote). Build from the repo root:
+#   podman build -f control/Containerfile -t localhost/boopernet-workbench-control .
+FROM docker.io/library/node:24-slim AS build
+WORKDIR /src
+COPY control/package.json control/package-lock.json ./
+RUN npm ci --ignore-scripts
+COPY control/tsconfig.json control/tsconfig.server.json control/vite.config.ts ./
+COPY control/src ./src
+RUN npm run build && npm prune --omit=dev
+
+# Debian has no podman-remote package: use the release's static binary,
+# pinned to the Podman machine's version and checked against its shasums.
+FROM docker.io/library/node:24-slim AS podman
+ARG TARGETARCH
+ARG PODMAN_VERSION=6.2.1
+ADD --checksum=sha256:297c693a58d49fc3e42756b0105ba5dbf302b7d102fc162ef29090bd675491c6 \
+    https://github.com/containers/podman/releases/download/v${PODMAN_VERSION}/podman-remote-static-linux_arm64.tar.gz /dl/arm64.tar.gz
+ADD --checksum=sha256:e2cb9cf9e3aa486cda4dea18036ee3c99af7a80a8145d49a16e6ea9c59bd4d2a \
+    https://github.com/containers/podman/releases/download/v${PODMAN_VERSION}/podman-remote-static-linux_amd64.tar.gz /dl/amd64.tar.gz
+RUN tar -xzf /dl/${TARGETARCH}.tar.gz -C /dl && install -m 0755 /dl/bin/podman-remote-static-linux_${TARGETARCH} /podman
+
+FROM docker.io/library/node:24-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=podman /podman /usr/local/bin/podman
+ENV NODE_ENV=production \
+    HOME=/tmp \
+    WEB_ROOT=/app/dist/web \
+    WB_BIN=/app/bin/wb \
+    CONTAINER_HOST=unix:///run/podman/podman.sock
+WORKDIR /app
+COPY --from=build --chown=10001:10001 /src/node_modules ./node_modules
+COPY --from=build --chown=10001:10001 /src/dist ./dist
+COPY --chown=10001:10001 control/package.json ./
+COPY --chown=10001:10001 bin/wb ./bin/wb
+USER 10001:10001
+EXPOSE 8080
+CMD ["node", "dist/server/server/main.js"]

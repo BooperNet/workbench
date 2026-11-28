@@ -5,7 +5,6 @@ import { SetupEditor } from "../components/SetupEditor";
 import { Card, Empty, Icon, Section, Segmented } from "../components/ui";
 import { shortRepo } from "../format";
 import { sameSpec, summary, tokenGroups } from "../grants";
-import { MANAGED_REPOS } from "../mock";
 import { go, href } from "../router";
 import { actions, useStore } from "../store";
 
@@ -21,7 +20,7 @@ function specOf(w?: { grants: WorkbenchSpec["grants"]; allow: { host: string }[]
 export function NewPlan() {
   const workbenches = useStore((s) => s.workbenches.filter((w) => w.mode === "headless"));
   const projects = useStore((s) => [...new Set(s.plans.map((p) => p.project))]);
-  const repos = MANAGED_REPOS.filter((m) => !m.excluded).map((m) => m.repo);
+  const repos = useStore((s) => s.repos.filter((m) => !m.excluded).map((m) => m.repo));
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [repo, setRepo] = useState(repos[0]!);

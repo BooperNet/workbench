@@ -297,6 +297,141 @@ class PlainHttp(Base):
         self.assertEqual(f.request.headers["authorization"], f"token {PH}")
 
 
+class FakeApp(gw.GitHubAppSource):
+    """Mints fake per-group tokens: tok-<first repo>."""
+
+    def _mint(self, group):
+        return f"ghs_tok_{group['repositories'][0]}", time.time() + 3000
+
+
+def multi_policy(path):
+    policy = {
+        "workbench": "t", "mode": "enforce", "allow": [],
+        "secrets": [
+            {"name": "github", "placeholder": PH, "hosts": ["github.com", "api.github.com"],
+             "source": {"type": "github_app", "app_id": "1", "installation_id": "2",
+                        "key_path": "/nonexistent",
+                        "groups": [
+                            {"repositories": ["hello"], "permissions": {"contents": "write"}},
+                            {"repositories": ["docs"], "permissions": {"issues": "read"}}]},
+             "repos": ["booper/hello", "booper/docs"], "deny": []},
+            {"name": "cloudflare-api", "placeholder": "wb-placeholder-cloudflare-api",
+             "hosts": ["api.cloudflare.com"], "header": "X-Auth-Key",
+             "source": {"type": "file", "path": path + ".cf"}},
+            {"name": "sentry", "placeholder": "wb-placeholder-sentry",
+             "hosts": ["*.sentry.io"], "source": {"type": "file", "path": path + ".sentry"}},
+        ],
+    }
+    with open(path, "w") as f:
+        json.dump(policy, f)
+    for ext, val in ((".cf", "cf-real"), (".sentry", "sentry-real")):
+        with open(path + ext, "w") as f:
+            f.write(val)
+
+
+class Multi(Base):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        multi_policy(self.policy)
+        self.addon.reload(force=True)
+        gh = self.addon.policy.secrets[0]
+        src = gh.source
+        gh.source = FakeApp(src.app_id, src.installation_id, src.key_path, src.groups)
+        self.resolved = []
+
+        def resolve(tok, node):
+            self.resolved.append((tok, node))
+            table = {"ghs_tok_docs": {"I_kwDOdocs0001": "booper/docs"},
+                     "ghs_tok_hello": {"PR_kwDOhello01": "booper/hello",
+                                       "R_kgDOinfra001": None}}
+            return table.get(tok, {}).get(node)
+
+        self.addon.resolve_node = resolve
+
+    async def test_rest_picks_group_token(self):
+        f = await self.https("api.github.com", "/repos/booper/docs/issues", "GET", f"token {PH}")
+        self.assertEqual(f.request.headers["authorization"], "token ghs_tok_docs")
+        f = await self.https("api.github.com", "/repos/booper/hello/pulls", "POST", f"token {PH}")
+        self.assertEqual(f.request.headers["authorization"], "token ghs_tok_hello")
+
+    async def test_git_picks_group_token(self):
+        auth = "Basic " + base64.b64encode(f"x-access-token:{PH}".encode()).decode()
+        f = await self.https("github.com", "/booper/docs.git/info/refs", "GET", auth)
+        decoded = base64.b64decode(f.request.headers["authorization"].split()[1]).decode()
+        self.assertEqual(decoded, "x-access-token:ghs_tok_docs")
+
+    async def test_graphql_variables_pick_group(self):
+        q = json.dumps({"query": "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}",
+                        "variables": {"owner": "booper", "name": "docs"}}).encode()
+        f = await self.https("api.github.com", "/graphql", "POST", f"bearer {PH}", q)
+        self.assertEqual(f.request.headers["authorization"], "bearer ghs_tok_docs")
+
+    async def test_graphql_literal_outside_denied(self):
+        q = json.dumps({"query": 'query{repository(owner:"booper",name:"infra"){id}}'}).encode()
+        f = await self.https("api.github.com", "/graphql", "POST", f"bearer {PH}", q)
+        self.assertEqual(f.response.status_code, 403)
+
+    async def test_graphql_node_id_resolved(self):
+        q = json.dumps({"query": "mutation($id:ID!){addComment(input:{subjectId:$id,body:\"x\"}){clientMutationId}}",
+                        "variables": {"id": "I_kwDOdocs0001"}}).encode()
+        f = await self.https("api.github.com", "/graphql", "POST", f"bearer {PH}", q)
+        self.assertEqual(f.request.headers["authorization"], "bearer ghs_tok_docs")
+        # Cached: a second request resolves nothing new.
+        n = len(self.resolved)
+        await self.https("api.github.com", "/graphql", "POST", f"bearer {PH}", q)
+        self.assertEqual(len(self.resolved), n)
+
+    async def test_graphql_spanning_groups_denied(self):
+        q = json.dumps({"query": "mutation{x}", "variables": {"a": "I_kwDOdocs0001", "b": "PR_kwDOhello01"}}).encode()
+        f = await self.https("api.github.com", "/graphql", "POST", f"bearer {PH}", q)
+        self.assertEqual(f.response.status_code, 403)
+        self.assertIn(b"different permissions", f.response.content)
+
+    async def test_graphql_unnamed_uses_first_group(self):
+        q = json.dumps({"query": "query{viewer{login}}"}).encode()
+        f = await self.https("api.github.com", "/graphql", "POST", f"bearer {PH}", q)
+        self.assertEqual(f.request.headers["authorization"], "bearer ghs_tok_hello")
+
+    async def test_custom_header_injected(self):
+        f = tflow.tflow(resp=False)
+        f.request.scheme, f.request.host, f.request.port = "https", "api.cloudflare.com", 443
+        f.request.headers["host"] = "api.cloudflare.com"
+        f.request.headers["x-auth-key"] = "wb-placeholder-cloudflare-api"
+        await self.addon.request(f)
+        self.assertEqual(f.request.headers["x-auth-key"], "cf-real")
+
+    async def test_placeholder_in_other_header_ignored(self):
+        f = await self.https("api.cloudflare.com", "/", "GET", "Bearer wb-placeholder-cloudflare-api")
+        self.assertEqual(f.request.headers["authorization"], "Bearer wb-placeholder-cloudflare-api")
+
+    async def test_wrong_host_not_injected(self):
+        # The sentry placeholder sent to GitHub: not GitHub's placeholder, so untouched.
+        f = await self.https("api.github.com", "/user", "GET", "Bearer wb-placeholder-sentry")
+        self.assertEqual(f.request.headers["authorization"], "Bearer wb-placeholder-sentry")
+
+    async def test_wildcard_credential_injected(self):
+        f = await self.https("o1.ingest.sentry.io", "/api", "POST", "Bearer wb-placeholder-sentry")
+        self.assertEqual(f.request.headers["authorization"], "Bearer sentry-real")
+
+    def test_duplicate_placeholders_rejected(self):
+        with self.assertRaises(ValueError):
+            gw.Policy.from_dict({"secrets": [
+                {"name": "a", "placeholder": "wb-placeholder-x", "hosts": ["a.com"], "source": {"type": "file", "path": "/x"}},
+                {"name": "b", "placeholder": "wb-placeholder-x", "hosts": ["b.com"], "source": {"type": "file", "path": "/x"}}]})
+
+    def test_host_header_target_rejected(self):
+        with self.assertRaises(ValueError):
+            gw.Policy.from_dict({"secrets": [{"name": "a", "placeholder": "wb-placeholder-x", "hosts": ["a.com"],
+                                              "header": "Host", "source": {"type": "file", "path": "/x"}}]})
+
+    def test_graphql_targets(self):
+        repos, nodes = gw.graphql_targets(json.dumps({
+            "query": 'query{repository(name:"b", owner:"A"){id} node(id:"PR_kwDOabcdefgh"){id}}',
+            "variables": {"input": {"repositoryId": "R_kgDOxyz12345", "title": "Fix_it_now_please"}}}).encode())
+        self.assertEqual(repos, {"a/b"})
+        self.assertEqual(nodes, {"PR_kwDOabcdefgh", "R_kgDOxyz12345"})
+
+
 class AppJwt(unittest.TestCase):
     def test_jwt_signature_verifies(self):
         from cryptography.hazmat.primitives import hashes, serialization

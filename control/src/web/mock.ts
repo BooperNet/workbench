@@ -34,19 +34,19 @@ export const CREDENTIALS: Credential[] = [
   {
     name: "cloudflare-api", description: "Cloudflare API token for Access apps",
     envVar: "CLOUDFLARE_API_TOKEN", delivery: "injected", hosts: ["api.cloudflare.com"],
-    header: "Authorization: Bearer {}", scope: "Account · Access: Apps and Policies · Edit",
+    header: "Authorization", scope: "Account · Access: Apps and Policies · Edit",
     created: ago(60 * 24 * 20), lastUsed: ago(60 * 24 * 12), usedBy: ["scratch"],
   },
   {
     name: "sentry", description: "Sentry auth token for releases and issues",
     envVar: "SENTRY_AUTH_TOKEN", delivery: "injected", hosts: ["sentry.io", "*.sentry.io"],
-    header: "Authorization: Bearer {}", scope: "project:read, event:read, project:releases",
+    header: "Authorization", scope: "project:read, event:read, project:releases",
     created: ago(60 * 24 * 8), lastUsed: ago(60 * 5), usedBy: ["remote"],
   },
   {
     name: "npm-read", description: "Read-only npm token for private @boopernet packages",
     envVar: "NPM_TOKEN", delivery: "injected", hosts: ["registry.npmjs.org"],
-    header: "Authorization: Bearer {}", scope: "Read-only, @boopernet scope",
+    header: "Authorization", scope: "Read-only, @boopernet scope",
     created: ago(60 * 24 * 30), usedBy: [],
   },
   {
@@ -58,11 +58,6 @@ export const CREDENTIALS: Credential[] = [
 ];
 
 /** Env vars the workbench sets itself; credentials can't use them. */
-export const RESERVED_ENV = [
-  "GH_TOKEN", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "NODE_USE_ENV_PROXY", "NODE_EXTRA_CA_CERTS",
-  "SSL_CERT_FILE", "GIT_SSL_CAINFO", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PIP_CERT",
-  "CLAUDE_CODE_OAUTH_TOKEN", "HOME", "PATH", "USER", "SHELL",
-];
 
 /** Network rules: the base every workbench gets, and the opt-in library. */
 export const NETWORK_RULES: NetworkRule[] = [
