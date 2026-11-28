@@ -128,6 +128,23 @@ describe("API", () => {
   });
 });
 
+describe("resumed runs", () => {
+  it("a blocked run that was resumed is no longer blocked", async () => {
+    const ctx = setup();
+    const dir = join(ctx.home, "workbenches", "demo", "runs");
+    const run = (id: string, extra: object) => {
+      mkdirSync(join(dir, id), { recursive: true });
+      writeFileSync(join(dir, id, "run.json"), JSON.stringify({ id, workbench: "demo", container: "c", started: "2026-11-28T21:00:00Z", repo: "O/hello", issue: 7, ...extra }));
+    };
+    run("20261128-210000-aaaa", { status: "blocked", detail: "which issue?" });
+    run("20261128-210500-bbbb", { status: "running", kind: "resume", resumes: "20261128-210000-aaaa" });
+    run("20261128-211000-cccc", { status: "blocked", detail: "still waiting" });
+    const runs = ctx.control.state.runs("demo");
+    expect(runs.find((r) => r.id === "20261128-210000-aaaa")!.status).toBe("done");
+    expect(runs.find((r) => r.id === "20261128-211000-cccc")!.status).toBe("blocked");
+  });
+});
+
 describe("run streams", () => {
   it("parses stream-json into run events", () => {
     const lines = [

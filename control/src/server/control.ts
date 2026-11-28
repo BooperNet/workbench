@@ -187,7 +187,7 @@ export class Control {
     } else {
       lines = existsSync(this.state.streamPath(wb, id)) ? readFileSync(this.state.streamPath(wb, id), "utf8").split("\n") : [];
     }
-    const run = toRun(raw);
+    const run = this.state.runs(wb).find((r) => r.id === id) ?? toRun(raw);
     const events: RunEvent[] = [];
     if (run.kind === "resume" && raw.message) events.push({ t: run.started, type: "text", text: `You: ${raw.message}` });
     events.push(...parseStream(lines, run.started));

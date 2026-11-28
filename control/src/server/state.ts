@@ -135,7 +135,13 @@ export class StateReader {
   }
 
   runs(name: string): Run[] {
-    return this.rawRuns(name).map(toRun);
+    const raw = this.rawRuns(name);
+    // A blocked run is answered once another run resumes it.
+    const resumed = new Set(raw.map((r) => r.resumes).filter(Boolean));
+    return raw.map((r) => {
+      const run = toRun(r);
+      return run.status === "blocked" && resumed.has(r.id) ? { ...run, status: "done" as const } : run;
+    });
   }
 
   rawRun(name: string, id: string): RawRun | undefined {
