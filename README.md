@@ -3,9 +3,11 @@
 Isolated containers where Claude Code agents work on repositories with as much
 autonomy as is safe. This repo implements Phases 1 and 2 of the
 [plan](https://github.com/BooperNet/docs/blob/main/agent-session-platform-plan.md):
-a parameterised workbench, non-interactive runs started from GitHub issues, and
-a per-workbench **egress gateway** with a default-deny allowlist and credential
-injection. The `wb` CLI stands in for the control plane (Phase 3).
+a parameterised workbench, headless runs started from GitHub issues, and a
+per-workbench **egress gateway** with a default-deny allowlist and credential
+injection (Phases 1-2), driven by the `wb` CLI and by the phone-first
+**control plane** in [`control/`](control/README.md) (Phase 3), which runs
+`wb` behind Cloudflare Access at `workbench.boopernet.dev`.
 
 ```text
               wb-<name>  (internal network: no route out, no external DNS)
@@ -22,15 +24,25 @@ injection. The `wb` CLI stands in for the control plane (Phase 3).
 - The workbench can do anything inside its container. Its only way out is the
   gateway; ignoring the proxy settings gets nowhere (`wb test` checks direct
   IP, DNS, UDP and SSH leaks).
-- The gateway decrypts only hosts bound to a secret (GitHub). There it swaps
-  the placeholder in the `Authorization` header for a real credential, only
-  for the workbench's repositories, and refuses merges, settings, secrets,
+- The gateway decrypts only hosts bound to a credential. There it swaps the
+  credential's placeholder in its header (`Authorization` by default) for the
+  real value. GitHub credentials only work for the workbench's repositories,
+  and the gateway refuses merges, settings, secrets,
   workflow runs, deployments, `DELETE`s and pushes to `main`/`master`
   (`GITHUB_DENY` in `bin/wb`). Everything else, including Anthropic traffic,
   is passed through untouched.
 - GitHub credentials are either **GitHub App** installation tokens minted by
-  the gateway (scoped to the workbench's repos, refreshed hourly) or a
-  fine-grained PAT (fallback). The workbench never holds either.
+  the gateway or a fine-grained PAT (fallback). Permissions are set per repo;
+  the gateway mints one token per distinct permission set and picks it by
+  the repo a request targets (REST and git paths; for GraphQL, owner/name
+  variables, `repository(...)` literals, or node IDs it resolves). The
+  workbench never holds a real token.
+- Other **credentials** are stored once (`wb cred`, values as Podman secrets
+  `wb_cred_<name>`) and attached per workbench as environment variables:
+  *injected* ones hold a placeholder the gateway swaps on their hosts only;
+  *exposed* ones hold the real value (for clients the gateway can't inject
+  into). **Network rules** live in `rules.json`: base hosts for every
+  workbench, and a library workbenches opt into.
 - Each workbench has its own networks, gateway, CA, volumes and allowlist.
   Host state (policy, CA key, logs, run records) is in
   `~/.local/share/boopernet-workbench` (`WB_HOME`), mode 0700; only the gateway
@@ -108,6 +120,10 @@ session id and the token usage in `runs/<id>/run.json`, next to the full
 | Effective policy | `bin/wb show demo` |
 | After `bin/wb build` | `bin/wb recreate demo` |
 | Stop / start / remove | `bin/wb stop demo`, `bin/wb start demo`, `bin/wb destroy demo [--keep-logs]` |
+| Per-repo permissions, hosts, credentials | `bin/wb create x --spec spec.json` / `bin/wb set x --spec -` ([`WorkbenchSpec`](control/src/shared/types.ts); live, the gateway restarts only when its mounted secrets change) |
+| Store a credential | `bin/wb cred add sentry --meta '{"envVar":"SENTRY_AUTH_TOKEN","hosts":["sentry.io"]}'` (value on stdin); `cred rotate`, `cred edit`, `cred rm`, `cred ls` |
+| Re-push policies (after `rules.json` changes) | `bin/wb apply [names…]` |
+| Stop one run | `bin/wb stop demo --run <id>` |
 
 **Interactive workbench** (Remote Control behind the gateway):
 

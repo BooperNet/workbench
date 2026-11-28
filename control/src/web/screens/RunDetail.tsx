@@ -4,7 +4,7 @@ import { RunPill } from "../components/status";
 import { Card, Empty, Icon, KeyVal, Meter, Section, Untrusted } from "../components/ui";
 import { clock, duration, relTime, shortRepo, tokens } from "../format";
 import { href } from "../router";
-import { actions, useStore } from "../store";
+import { actions, isLive, useStore } from "../store";
 
 function EventRow({ e }: { e: RunEvent }) {
   switch (e.type) {
@@ -38,6 +38,8 @@ export function RunDetail({ id }: { id: string }) {
   const [follow, setFollow] = useState(true);
   const [answer, setAnswer] = useState("");
   const endRef = useRef<HTMLLIElement>(null);
+  const known = !!run;
+  useEffect(() => (known ? actions.watchRun(id) : undefined), [id, known]);
 
   useEffect(() => {
     if (follow && run?.status === "running") endRef.current?.scrollIntoView({ block: "end", behavior: "smooth" });
@@ -58,6 +60,9 @@ export function RunDetail({ id }: { id: string }) {
           <h1 className="run-title">#{run.issue} {run.issueTitle}</h1>
           <RunPill status={run.status} />
         </div>
+        {isLive() && run.status === "running" && (
+          <div className="actions"><button className="btn" onClick={() => actions.stopRun(run.id)}><Icon name="stop" size={15} /> Stop run</button></div>
+        )}
         <p className="muted small">
           {shortRepo(run.repo)} · run {run.id}{run.resumes && ` · resumes ${run.resumes}`} · started by {run.startedBy} {relTime(run.started)} · {duration(run.started, run.finished)}
         </p>

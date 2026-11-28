@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { Run, Workbench } from "../../shared/types";
 import { CredentialList } from "../components/CredentialList";
 import { EgressList } from "../components/EgressList";
@@ -8,9 +8,8 @@ import { Card, Empty, Icon, KeyVal, Pill, Section, Segmented, Sheet } from "../c
 export { NewWorkbench } from "./NewWorkbench";
 import { duration, relTime, shortRepo, tokens } from "../format";
 import { summary, tokenGroups } from "../grants";
-import { OPEN_ISSUES } from "../mock";
 import { go, href, type Route } from "../router";
-import { actions, useStore } from "../store";
+import { actions, isLive, useStore } from "../store";
 
 export function WorkbenchList() {
   const wbs = useStore((s) => s.workbenches);
@@ -200,7 +199,7 @@ function Settings({ w }: { w: Workbench }) {
   const setup = plan?.recommended;
   return (
     <>
-      <Section title="Plan">
+      {!isLive() && <Section title="Plan">
         {plan ? (
           <Card className="rec">
             <div className="row between gap-s">
@@ -250,7 +249,7 @@ function Settings({ w }: { w: Workbench }) {
             {linkTo && <small className="warn-text">Linking replaces this workbench's repositories, credentials and hosts with the plan's setup.</small>}
           </div>
         )}
-      </Section>
+      </Section>}
 
       {!plan && <>
       <Section title="Network" action={w.logOnly ? <Pill tone="warn">log-only: everything allowed</Pill> : <Pill tone="ok">enforcing</Pill>}>
@@ -304,7 +303,7 @@ function Settings({ w }: { w: Workbench }) {
           <input className="grow mono" placeholder={`type ${w.name} to confirm`} value={confirm}
             onChange={(e) => setConfirm(e.target.value)} aria-label="Confirm name" autoCapitalize="off" />
           <button className="btn danger" disabled={confirm !== w.name}
-            onClick={() => { actions.destroyWorkbench(w.name); go({ name: "workbenches" }); }}>
+            onClick={() => { void actions.destroyWorkbench(w.name).then((ok) => { if (ok) go({ name: "workbenches" }); }); }}>
             <Icon name="trash" size={15} /> Destroy
           </button>
         </div>
@@ -314,8 +313,11 @@ function Settings({ w }: { w: Workbench }) {
 }
 
 function RunIssueForm({ w, onDone }: { w: Workbench; onDone: () => void }) {
-  const issues = useMemo(() => w.repos.flatMap((r) => (OPEN_ISSUES[r] ?? []).map((i) => ({ ...i, repo: r }))), [w.repos]);
+  const open = useStore((s) => s.openIssues);
+  useEffect(() => { w.repos.forEach((r) => actions.loadIssues(r)); }, [w.repos]);
+  const issues = useMemo(() => w.repos.flatMap((r) => (open[r] ?? []).map((i) => ({ ...i, repo: r }))), [w.repos, open]);
   const [pick, setPick] = useState(0);
+  const [starting, setStarting] = useState(false);
   const issue = issues[pick];
   if (!issue) return <Empty>No open issues in this workbench's repos.</Empty>;
   return (
@@ -337,11 +339,14 @@ function RunIssueForm({ w, onDone }: { w: Workbench; onDone: () => void }) {
       <p className="fine">A fresh container clones {w.repos.map(shortRepo).join(", ")}, reads the issue, and runs Claude non-interactively. It stops with PR, BLOCKED or FAILED.</p>
       <div className="actions">
         <button className="btn" onClick={onDone}>Cancel</button>
-        <button className="btn primary" onClick={() => {
-          const id = actions.startRun(w.name, issue.repo, issue.number, issue.title);
-          onDone();
-          go({ name: "run", id });
-        }}><Icon name="play" size={15} /> Start run</button>
+        <button className="btn primary" disabled={starting} onClick={() => {
+          setStarting(true);
+          void actions.startRun(w.name, issue.repo, issue.number, issue.title).then((id) => {
+            setStarting(false);
+            onDone();
+            if (id) go({ name: "run", id });
+          });
+        }}><Icon name="play" size={15} /> {starting ? "Starting…" : "Start run"}</button>
       </div>
     </div>
   );

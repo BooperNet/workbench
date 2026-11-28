@@ -1,0 +1,221 @@
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
+import fastifyStatic from "@fastify/static";
+import { existsSync } from "node:fs";
+import { z } from "zod";
+import type { BrowserAuthenticator } from "./auth.ts";
+import type { Config } from "./config.ts";
+import { Control, CRED_RE, NAME_RE, REPO_RE } from "./control.ts";
+import { CommandError } from "./exec.ts";
+
+declare module "fastify" {
+  interface FastifyRequest { userEmail: string }
+}
+
+const access = z.enum(["none", "read", "write"]);
+const readOnly = z.enum(["none", "read"]);
+const grant = z.object({
+  repo: z.string().regex(REPO_RE),
+  contents: access, pullRequests: access, issues: access, actions: readOnly, checks: readOnly,
+}).strict();
+const host = z.string().min(3).max(253);
+const binding = z.object({ name: z.string().regex(CRED_RE), envVar: z.string().regex(/^[A-Z_][A-Z0-9_]{0,63}$/) });
+const spec = z.object({
+  grants: z.array(grant).min(1).max(30),
+  hosts: z.array(host).max(100),
+  credentials: z.array(binding).max(30),
+  logOnly: z.boolean().optional(),
+});
+const credential = z.object({
+  name: z.string().regex(CRED_RE),
+  description: z.string().max(500).default(""),
+  envVar: z.string().regex(/^[A-Z_][A-Z0-9_]{0,63}$/),
+  delivery: z.enum(["injected", "exposed"]),
+  hosts: z.array(host).max(20).default([]),
+  header: z.string().regex(/^[A-Za-z0-9-]{1,64}$/).optional(),
+  scope: z.string().max(500).default(""),
+});
+
+const Bodies = {
+  create: z.object({
+    name: z.string().regex(NAME_RE),
+    spec,
+    startIssue: z.object({ repo: z.string().regex(REPO_RE), number: z.number().int().positive() }).optional(),
+  }),
+  setup: spec.partial(),
+  power: z.object({ on: z.boolean() }),
+  logOnly: z.object({ logOnly: z.boolean() }),
+  run: z.object({ repo: z.string().regex(REPO_RE), issue: z.number().int().positive() }),
+  resume: z.object({ message: z.string().min(1).max(4000) }),
+  rule: z.object({ host, tier: z.enum(["base", "library"]), note: z.string().max(300).optional() }),
+  rulePatch: z.object({ host: host.optional(), tier: z.enum(["base", "library"]).optional(), note: z.string().max(300).optional(), keepOn: z.boolean().default(false) }),
+  credCreate: z.object({ credential, value: z.string().min(1).max(8192) }),
+  credPatch: credential.omit({ name: true }).partial(),
+  credRotate: z.object({ value: z.string().min(1).max(8192) }),
+  review: z.object({ kind: z.enum(["approve", "merge", "send-back"]), comment: z.string().max(4000).optional() }),
+};
+
+// Never log request headers (they carry the Access JWT).
+const logger = {
+  level: process.env.LOG_LEVEL ?? "info",
+  serializers: { req: (req: FastifyRequest) => ({ method: req.method, url: req.url.split("?")[0] }) },
+};
+
+export async function buildApp(cfg: Config, control: Control, authenticate: BrowserAuthenticator): Promise<FastifyInstance> {
+  const app = Fastify({ logger, trustProxy: false, bodyLimit: 64 * 1024 });
+  app.decorateRequest("userEmail", "");
+
+  app.addHook("onSend", async (_req, reply) => {
+    reply.header("Content-Security-Policy",
+      "default-src 'self'; img-src 'self' data:; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    reply.header("X-Content-Type-Options", "nosniff");
+    reply.header("Referrer-Policy", "no-referrer");
+    reply.header("Cache-Control", "no-store");
+  });
+
+  app.setErrorHandler((err, req, reply) => {
+    if (err instanceof CommandError) return reply.code(err.status).send({ error: err.message });
+    if (err instanceof z.ZodError) return reply.code(400).send({ error: err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+    const status = (err as { statusCode?: number }).statusCode;
+    if (status && status < 500) return reply.code(status).send({ error: (err as Error).message });
+    req.log.error(err);
+    return reply.code(500).send({ error: "internal error" });
+  });
+
+  app.get("/healthz", async () => ({ ok: true }));
+
+  const origins = new Set([cfg.publicOrigin, ...cfg.devOrigins]);
+  app.addHook("onRequest", async (req, reply) => {
+    if (req.url === "/healthz") return;
+    const result = await authenticate(req.headers);
+    if (!result.ok) {
+      req.log.warn({ reason: result.reason }, "auth rejected");
+      return reply.code(403).send({ error: "forbidden" });
+    }
+    req.userEmail = result.email;
+    // Writes must come from our own page (the Access cookie is SameSite=Lax).
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      const origin = req.headers.origin;
+      if (typeof origin !== "string" || !origins.has(origin)) return reply.code(403).send({ error: "bad origin" });
+      const hasBody = Number(req.headers["content-length"] ?? 0) > 0 || req.headers["transfer-encoding"] !== undefined;
+      if (hasBody && !String(req.headers["content-type"] ?? "").startsWith("application/json")) {
+        return reply.code(415).send({ error: "send JSON" });
+      }
+    }
+  });
+
+  const p = <T extends z.ZodTypeAny>(schema: T, body: unknown): z.infer<T> => schema.parse(body ?? {});
+  const params = (req: FastifyRequest) => req.params as Record<string, string>;
+
+  // --- reads ------------------------------------------------------------------
+  app.get("/api/state", async (req) => control.snapshot(req.userEmail));
+  app.get("/api/workbenches/:wb/runs/:id", async (req) => control.runEvents(params(req).wb!, params(req).id!));
+  app.get("/api/repos/:owner/:repo/issues", async (req) => control.openIssues(`${params(req).owner}/${params(req).repo}`));
+
+  // --- workbenches --------------------------------------------------------------
+  app.post("/api/workbenches", async (req) => {
+    const b = p(Bodies.create, req.body);
+    return control.createWorkbench({ name: b.name, spec: { ...b.spec, logOnly: !!b.spec.logOnly }, startIssue: b.startIssue });
+  });
+  app.put("/api/workbenches/:wb/setup", async (req) => {
+    const b = p(Bodies.setup, req.body);
+    for (const h of b.hosts ?? []) await control.ensureLibraryRule(h);
+    return { applied: await control.setSetup(params(req).wb!, b) };
+  });
+  app.post("/api/workbenches/:wb/power", async (req) => {
+    await control.setPower(params(req).wb!, p(Bodies.power, req.body).on);
+    return { ok: true };
+  });
+  app.post("/api/workbenches/:wb/log-only", async (req) => {
+    await control.setLogOnly(params(req).wb!, p(Bodies.logOnly, req.body).logOnly);
+    return { ok: true };
+  });
+  app.delete("/api/workbenches/:wb", async (req) => {
+    await control.destroy(params(req).wb!);
+    return { ok: true };
+  });
+  app.post("/api/workbenches/:wb/runs", async (req) => {
+    const b = p(Bodies.run, req.body);
+    return control.startRun(params(req).wb!, b.repo, b.issue);
+  });
+  app.post("/api/workbenches/:wb/runs/:id/resume", async (req) =>
+    control.resume(params(req).wb!, params(req).id!, p(Bodies.resume, req.body).message));
+  app.post("/api/workbenches/:wb/runs/:id/stop", async (req) => {
+    await control.stopRun(params(req).wb!, params(req).id!);
+    return { ok: true };
+  });
+
+  // --- network rules ------------------------------------------------------------
+  app.post("/api/rules", async (req) => {
+    const b = p(Bodies.rule, req.body);
+    await control.addRule(b.host, b.tier, b.note);
+    return { ok: true };
+  });
+  app.patch("/api/rules/:host", async (req) => {
+    const { keepOn, ...patch } = p(Bodies.rulePatch, req.body);
+    await control.updateRule(params(req).host!, patch, keepOn);
+    return { ok: true };
+  });
+  app.delete("/api/rules/:host", async (req) => {
+    await control.deleteRule(params(req).host!);
+    return { ok: true };
+  });
+
+  // --- credentials --------------------------------------------------------------
+  app.post("/api/credentials", async (req) => {
+    const b = p(Bodies.credCreate, req.body);
+    await control.createCredential(b.credential, b.value);
+    return { ok: true };
+  });
+  app.patch("/api/credentials/:name", async (req) => {
+    await control.updateCredential(params(req).name!, p(Bodies.credPatch, req.body));
+    return { ok: true };
+  });
+  app.post("/api/credentials/:name/rotate", async (req) => {
+    await control.rotateCredential(params(req).name!, p(Bodies.credRotate, req.body).value);
+    return { ok: true };
+  });
+  app.delete("/api/credentials/:name", async (req) => {
+    await control.deleteCredential(params(req).name!);
+    return { ok: true };
+  });
+
+  // --- pull requests --------------------------------------------------------------
+  app.post("/api/pulls/:owner/:repo/:number/review", async (req) => {
+    const b = p(Bodies.review, req.body);
+    const pr = params(req);
+    return { message: await control.reviewPr(req.userEmail, `${pr.owner}/${pr.repo}`, Number(pr.number), b.kind, b.comment) };
+  });
+
+  // --- GitHub sign-in (the App's user access tokens) -----------------------------
+  const redirectUri = `${cfg.publicOrigin}/auth/github/callback`;
+  app.get("/auth/github/start", async (_req, reply) => reply.redirect(control.github.authorizeUrl(redirectUri)));
+  app.get("/auth/github/callback", async (req, reply) => {
+    const q = req.query as { code?: string; state?: string; error?: string };
+    if (q.error || !q.code || !q.state) return reply.redirect("/#/activity?github=cancelled");
+    try {
+      const login = await control.github.completeLogin(req.userEmail, q.code, q.state, redirectUri);
+      control.audit("connected GitHub", login, "user access token for reviews and merges");
+      return reply.redirect("/#/inbox");
+    } catch (e) {
+      req.log.warn({ err: (e as Error).message }, "github sign-in failed");
+      return reply.code(400).type("text/plain").send(`GitHub sign-in failed: ${(e as Error).message}`);
+    }
+  });
+  app.post("/api/github/disconnect", async () => {
+    control.github.disconnect();
+    control.audit("disconnected GitHub", "user token");
+    return { ok: true };
+  });
+
+  // --- web client ------------------------------------------------------------------
+  if (existsSync(cfg.webRoot)) {
+    await app.register(fastifyStatic, { root: cfg.webRoot, index: ["index.html"], wildcard: false });
+  }
+  app.setNotFoundHandler(async (req, reply: FastifyReply) => {
+    if (req.url.startsWith("/api/")) return reply.code(404).send({ error: "not found" });
+    if (existsSync(cfg.webRoot)) return reply.sendFile("index.html");
+    return reply.code(404).send({ error: "not found" });
+  });
+
+  return app;
+}

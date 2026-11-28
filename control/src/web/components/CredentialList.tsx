@@ -101,7 +101,8 @@ function CredentialRow({ c, binding, recommended, others, onToggle, onEnv }: {
   );
 }
 
-const HEADERS = ["Authorization: Bearer {}", "Authorization: token {}", "X-API-Key: {}"];
+const HEADERS = ["Authorization", "X-API-Key"];
+const HEADER_RE = /^[A-Za-z0-9-]{1,64}$/;
 
 export function NewCredentialForm({ onDone }: { onDone: (c?: Credential) => void }) {
   const existing = useStore((s) => s.credentials.map((c) => c.name));
@@ -122,9 +123,9 @@ export function NewCredentialForm({ onDone }: { onDone: (c?: Credential) => void
     !/^[a-z][a-z0-9-]{1,30}$/.test(name) && "Name: lower-case letters, digits and dashes",
     existing.includes(name) && "A credential with this name exists",
     envVarError(env, []),
-    hostList.length === 0 && "At least one host",
+    delivery === "injected" && hostList.length === 0 && "At least one host",
     badHosts.length > 0 && `Not valid: ${badHosts.join(", ")}`,
-    delivery === "injected" && !header.includes("{}") && "Header must contain {} for the value",
+    delivery === "injected" && (!HEADER_RE.test(header) || /^(host|cookie|content-length)$/i.test(header)) && "Header: a header name such as Authorization",
     !scope.trim() && "Describe what the credential can do",
     !value && "Paste the value",
   ].filter(Boolean) as string[];
@@ -153,15 +154,16 @@ export function NewCredentialForm({ onDone }: { onDone: (c?: Credential) => void
         <span>Hosts</span>
         <input className="mono" value={hosts} onChange={(e) => setHosts(e.target.value)} placeholder="api.example.com"
           autoCapitalize="off" spellCheck={false} />
-        <small className="muted">{delivery === "injected" ? "Injected only here; added to the allowlist of workbenches that use it." : "Added to the allowlist of workbenches that use it."}</small>
+        <small className="muted">{delivery === "injected" ? "Injected only here; reachable from workbenches that use it." : "Optional: added to the allowlist of workbenches that use it."}</small>
       </label>
       {delivery === "injected" && (
         <div className="field">
           <span>Header</span>
           <Segmented label="Header" value={HEADERS.includes(header) ? header : "custom"}
-            onChange={(v) => setHeader(v === "custom" ? "X-Custom: {}" : v)}
-            options={[...HEADERS.map((h) => ({ value: h, label: h.replace(": ", " ").replace(" {}", "").replace("Authorization ", "") })), { value: "custom", label: "Custom" }]} />
-          <input className="mono" value={header} onChange={(e) => setHeader(e.target.value)} aria-label="Header template" spellCheck={false} />
+            onChange={(v) => setHeader(v === "custom" ? "X-Custom-Key" : v)}
+            options={[...HEADERS.map((h) => ({ value: h, label: h })), { value: "custom", label: "Custom" }]} />
+          <input className="mono" value={header} onChange={(e) => setHeader(e.target.value)} aria-label="Header name" spellCheck={false} />
+          <small className="muted">The agent's tool sends the placeholder in this header, as in <span className="mono">Authorization: Bearer $VAR</span>; the gateway swaps in the real value. Bearer, token and Basic all work.</small>
         </div>
       )}
       <label className="field">

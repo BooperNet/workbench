@@ -86,6 +86,7 @@ button, input, textarea, select { font: inherit; color: inherit; }
 }
 .brand { display: flex; gap: 8px; align-items: center; font-weight: 650; }
 .brand-mark { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 8px; background: var(--text); color: var(--bg); }
+.live-tag { font-size: 11px; padding: 2px 7px; border-radius: 99px; border: 1px solid var(--ok); color: var(--ok); }
 .mock-tag { font-size: 11px; padding: 2px 7px; border-radius: 99px; border: 1px dashed var(--muted); color: var(--muted); }
 
 .tabbar {

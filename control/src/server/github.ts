@@ -1,0 +1,294 @@
+// GitHub: reads use a read-only App installation token; reviews and merges use
+// the user's own token from the App's OAuth flow, so approvals are the
+// user's, never the bot's.
+import { createPrivateKey, createSign, randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { CheckState, ManagedRepo, PullRequest } from "../shared/types.ts";
+import type { GithubConfig } from "./config.ts";
+import { CommandError } from "./exec.ts";
+
+const API = "https://api.github.com";
+const UA = "boopernet-workbench-control";
+
+export type Fetch = typeof fetch;
+
+const b64url = (b: Buffer | string) => Buffer.from(b).toString("base64url");
+
+export function appJwt(appId: string, keyPem: string, now = Date.now()): string {
+  const iat = Math.floor(now / 1000) - 60;
+  const header = b64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+  const payload = b64url(JSON.stringify({ iat, exp: iat + 540, iss: appId }));
+  const sign = createSign("RSA-SHA256");
+  sign.update(`${header}.${payload}`);
+  return `${header}.${payload}.${b64url(sign.sign(createPrivateKey(keyPem)))}`;
+}
+
+interface UserSession {
+  email: string;
+  login: string;
+  token: string;
+  expires: number; // ms
+  refresh?: string;
+  refreshExpires?: number;
+}
+
+export interface OpenIssue { number: number; title: string; labels: string[] }
+
+/** Workbench/run that opened a PR, from run records (PR URL match). */
+export type PrOrigin = (url: string) => { workbench: string; runId: string } | undefined;
+
+export class GitHub {
+  private appToken?: { token: string; expires: number };
+  private owner?: string;
+  private states = new Map<string, number>(); // OAuth state -> expiry
+  private cache = new Map<string, { at: number; value: unknown }>();
+  private sessionPath: string;
+
+  private cfg: GithubConfig;
+  private fetchImpl: Fetch;
+
+  constructor(cfg: GithubConfig, dataDir: string, fetchImpl: Fetch = fetch) {
+    this.cfg = cfg;
+    this.fetchImpl = fetchImpl;
+    this.sessionPath = join(dataDir, "github-user.json");
+  }
+
+  get canRead(): boolean { return !!(this.cfg.devToken || (this.cfg.appId && this.cfg.installationId && this.cfg.appKeyFile)); }
+  get canConnect(): boolean { return !!(this.cfg.devToken || (this.cfg.clientId && this.cfg.clientSecret && this.cfg.allowedLogin)); }
+
+  private async call<T>(path: string, token: string, init: RequestInit = {}): Promise<T> {
+    const res = await this.fetchImpl(path.startsWith("http") ? path : `${API}${path}`, {
+      ...init,
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${token}`,
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": UA,
+        ...(init.body ? { "Content-Type": "application/json" } : {}),
+        ...init.headers,
+      },
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      let msg = text.slice(0, 300);
+      try { msg = (JSON.parse(text) as { message?: string }).message ?? msg; } catch { /* keep */ }
+      throw new CommandError(`GitHub ${res.status}: ${msg}`, res.status === 404 ? 404 : 502);
+    }
+    return (text ? JSON.parse(text) : {}) as T;
+  }
+
+  private async cached<T>(key: string, ttlMs: number, f: () => Promise<T>): Promise<T> {
+    const hit = this.cache.get(key);
+    if (hit && Date.now() - hit.at < ttlMs) return hit.value as T;
+    const value = await f();
+    this.cache.set(key, { at: Date.now(), value });
+    return value;
+  }
+
+  invalidate(prefix = ""): void {
+    for (const k of this.cache.keys()) if (k.startsWith(prefix)) this.cache.delete(k);
+  }
+
+  /** Read-only installation token (no write permissions at all). */
+  async readToken(): Promise<string> {
+    if (this.cfg.devToken) return this.cfg.devToken;
+    const { appId, installationId, appKeyFile } = this.cfg;
+    if (!appId || !installationId || !appKeyFile) throw new CommandError("GitHub App is not configured", 503);
+    if (this.appToken && Date.now() < this.appToken.expires - 300_000) return this.appToken.token;
+    const jwt = appJwt(appId, readFileSync(appKeyFile, "utf8"));
+    const data = await this.call<{ token: string; expires_at: string }>(
+      `/app/installations/${installationId}/access_tokens`, jwt, {
+        method: "POST",
+        body: JSON.stringify({ permissions: { metadata: "read", contents: "read", pull_requests: "read", issues: "read", checks: "read" } }),
+      });
+    this.appToken = { token: data.token, expires: Date.parse(data.expires_at) };
+    return data.token;
+  }
+
+  async installationOwner(): Promise<string> {
+    if (this.owner) return this.owner;
+    const repos = await this.repos();
+    this.owner = repos[0]?.repo.split("/")[0] ?? "";
+    return this.owner;
+  }
+
+  async repos(): Promise<ManagedRepo[]> {
+    return this.cached("repos", 60_000, async () => {
+      const tok = await this.readToken();
+      const path = this.cfg.devToken ? "/user/repos?per_page=100&affiliation=owner,organization_member" : "/installation/repositories?per_page=100";
+      const data = await this.call<{ repositories?: RepoJson[] } | RepoJson[]>(path, tok);
+      const list = Array.isArray(data) ? data : data.repositories ?? [];
+      return list.filter((r) => !r.archived).map((r) => ({
+        repo: r.full_name,
+        private: r.private,
+        description: r.description ?? "",
+      })).sort((a, b) => a.repo.localeCompare(b.repo));
+    });
+  }
+
+  async openIssues(repo: string): Promise<OpenIssue[]> {
+    return this.cached(`issues:${repo}`, 30_000, async () => {
+      const data = await this.call<IssueJson[]>(`/repos/${repo}/issues?state=open&per_page=50`, await this.readToken());
+      return data.filter((i) => !i.pull_request).map((i) => ({
+        number: i.number, title: i.title, labels: i.labels.map((l) => (typeof l === "string" ? l : l.name ?? "")),
+      }));
+    });
+  }
+
+  async issueTitle(repo: string, number: number): Promise<string | undefined> {
+    try {
+      const i = await this.call<IssueJson>(`/repos/${repo}/issues/${number}`, await this.readToken());
+      return i.title;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async pulls(repos: string[], origin: PrOrigin): Promise<PullRequest[]> {
+    return this.cached(`pulls:${repos.join(",")}`, 20_000, async () => {
+      const tok = await this.readToken();
+      const out: PullRequest[] = [];
+      for (const repo of repos) {
+        const list = await this.call<PullJson[]>(`/repos/${repo}/pulls?state=open&per_page=30`, tok);
+        for (const p of list) {
+          const [full, checks, reviews] = await Promise.all([
+            this.call<PullJson>(`/repos/${repo}/pulls/${p.number}`, tok),
+            this.call<{ check_runs: { status: string; conclusion: string | null }[] }>(`/repos/${repo}/commits/${p.head.sha}/check-runs?per_page=50`, tok)
+              .catch(() => ({ check_runs: [] })),
+            this.call<{ state: string; user: { login: string } }[]>(`/repos/${repo}/pulls/${p.number}/reviews?per_page=50`, tok)
+              .catch(() => []),
+          ]);
+          const runs = checks.check_runs;
+          const failed = runs.filter((c) => c.status === "completed" && !["success", "neutral", "skipped"].includes(c.conclusion ?? "")).length;
+          const pending = runs.filter((c) => c.status !== "completed").length;
+          const state: CheckState = runs.length === 0 ? "none" : failed ? "failure" : pending ? "pending" : "success";
+          const latest = new Map<string, string>();
+          for (const r of reviews) if (r.state !== "COMMENTED") latest.set(r.user.login, r.state);
+          const states = [...latest.values()];
+          const m = /\b(?:closes|fixes|resolves)\s+#(\d+)/i.exec(full.body ?? "");
+          const o = origin(p.html_url);
+          out.push({
+            repo, number: p.number, title: p.title, branch: p.head.ref, author: p.user.login,
+            workbench: o?.workbench, runId: o?.runId, created: p.created_at,
+            checks: state,
+            checkSummary: runs.length === 0 ? "No checks" : failed ? `${failed} of ${runs.length} failed` : pending ? `${pending} of ${runs.length} running` : `${runs.length} passed`,
+            additions: full.additions ?? 0, deletions: full.deletions ?? 0, files: full.changed_files ?? 0,
+            reviewState: states.includes("CHANGES_REQUESTED") ? "changes-requested" : states.includes("APPROVED") ? "approved" : "review-needed",
+            closesIssue: m ? Number(m[1]) : undefined,
+          });
+        }
+      }
+      return out.sort((a, b) => b.created.localeCompare(a.created));
+    });
+  }
+
+  // --- The user's own token (GitHub App user access token) ------------------
+
+  private loadSession(): UserSession | undefined {
+    if (!existsSync(this.sessionPath)) return undefined;
+    try { return JSON.parse(readFileSync(this.sessionPath, "utf8")) as UserSession; } catch { return undefined; }
+  }
+
+  private saveSession(s: UserSession): void {
+    mkdirSync(join(this.sessionPath, ".."), { recursive: true, mode: 0o700 });
+    const tmp = `${this.sessionPath}.tmp`;
+    writeFileSync(tmp, JSON.stringify(s), { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, this.sessionPath);
+  }
+
+  /** Login connected for this Access identity, if any. */
+  connected(email: string): string | undefined {
+    if (this.cfg.devToken) return "dev-token";
+    const s = this.loadSession();
+    if (!s || s.email !== email) return undefined;
+    if (s.expires < Date.now() && (!s.refresh || (s.refreshExpires ?? 0) < Date.now())) return undefined;
+    return s.login;
+  }
+
+  authorizeUrl(redirectUri: string): string {
+    if (!this.cfg.clientId) throw new CommandError("GitHub OAuth is not configured", 503);
+    const state = randomBytes(18).toString("base64url");
+    const now = Date.now();
+    for (const [k, exp] of this.states) if (exp < now) this.states.delete(k);
+    this.states.set(state, now + 600_000);
+    const u = new URL("https://github.com/login/oauth/authorize");
+    u.searchParams.set("client_id", this.cfg.clientId);
+    u.searchParams.set("redirect_uri", redirectUri);
+    u.searchParams.set("state", state);
+    return u.toString();
+  }
+
+  private async tokenRequest(params: Record<string, string>): Promise<{ access_token: string; expires_in?: number; refresh_token?: string; refresh_token_expires_in?: number }> {
+    const res = await this.fetchImpl("https://github.com/login/oauth/access_token", {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json", "User-Agent": UA },
+      body: JSON.stringify({ client_id: this.cfg.clientId, client_secret: this.cfg.clientSecret, ...params }),
+    });
+    const data = await res.json() as { access_token?: string; error?: string; error_description?: string; expires_in?: number; refresh_token?: string; refresh_token_expires_in?: number };
+    if (!res.ok || !data.access_token) throw new CommandError(`GitHub sign-in failed: ${data.error_description ?? data.error ?? res.status}`, 400);
+    return data as { access_token: string };
+  }
+
+  async completeLogin(email: string, code: string, state: string, redirectUri: string): Promise<string> {
+    const exp = this.states.get(state);
+    this.states.delete(state);
+    if (!exp || exp < Date.now()) throw new CommandError("sign-in expired or was not started here; try again", 400);
+    if (!this.cfg.clientSecret || !this.cfg.allowedLogin) throw new CommandError("GitHub OAuth is not configured", 503);
+    const t = await this.tokenRequest({ code, redirect_uri: redirectUri });
+    const user = await this.call<{ login: string }>("/user", t.access_token);
+    if (user.login.toLowerCase() !== this.cfg.allowedLogin) {
+      throw new CommandError(`${user.login} is not the GitHub account this control plane acts for`, 403);
+    }
+    const now = Date.now();
+    this.saveSession({
+      email, login: user.login, token: t.access_token,
+      expires: now + (t.expires_in ?? 8 * 3600) * 1000,
+      refresh: t.refresh_token, refreshExpires: t.refresh_token_expires_in ? now + t.refresh_token_expires_in * 1000 : undefined,
+    });
+    return user.login;
+  }
+
+  disconnect(): void {
+    rmSync(this.sessionPath, { force: true });
+  }
+
+  private async userToken(email: string): Promise<string> {
+    if (this.cfg.devToken) return this.cfg.devToken;
+    const s = this.loadSession();
+    if (!s || s.email !== email) throw new CommandError("Connect GitHub first (Activity → GitHub)", 401);
+    if (s.expires - 60_000 > Date.now()) return s.token;
+    if (!s.refresh || (s.refreshExpires ?? 0) < Date.now()) throw new CommandError("GitHub session expired; connect again", 401);
+    const t = await this.tokenRequest({ grant_type: "refresh_token", refresh_token: s.refresh });
+    const now = Date.now();
+    this.saveSession({
+      ...s, token: t.access_token, expires: now + (t.expires_in ?? 8 * 3600) * 1000,
+      refresh: t.refresh_token ?? s.refresh,
+      refreshExpires: t.refresh_token_expires_in ? now + t.refresh_token_expires_in * 1000 : s.refreshExpires,
+    });
+    return t.access_token;
+  }
+
+  async review(email: string, repo: string, number: number, event: "APPROVE" | "REQUEST_CHANGES", body?: string): Promise<void> {
+    await this.call(`/repos/${repo}/pulls/${number}/reviews`, await this.userToken(email), {
+      method: "POST", body: JSON.stringify({ event, ...(body ? { body } : {}) }),
+    });
+    this.invalidate("pulls:");
+  }
+
+  async merge(email: string, repo: string, number: number): Promise<void> {
+    await this.call(`/repos/${repo}/pulls/${number}/merge`, await this.userToken(email), {
+      method: "PUT", body: JSON.stringify({ merge_method: "squash" }),
+    });
+    this.invalidate("pulls:");
+  }
+}
+
+interface RepoJson { full_name: string; private: boolean; description: string | null; archived?: boolean }
+interface IssueJson { number: number; title: string; labels: (string | { name?: string })[]; pull_request?: unknown }
+interface PullJson {
+  number: number; title: string; html_url: string; body?: string | null; created_at: string;
+  head: { ref: string; sha: string }; user: { login: string };
+  additions?: number; deletions?: number; changed_files?: number;
+}

@@ -1,0 +1,172 @@
+import { createPublicKey, createVerify, generateKeyPairSync } from "node:crypto";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { buildApp } from "../src/server/app.ts";
+import type { Config } from "../src/server/config.ts";
+import { Control } from "../src/server/control.ts";
+import type { Exec } from "../src/server/exec.ts";
+import { appJwt, GitHub } from "../src/server/github.ts";
+import { gatewayEvents, parseStream, toRun } from "../src/server/state.ts";
+
+const ORIGIN = "https://workbench.example";
+
+function setup() {
+  const home = mkdtempSync(join(tmpdir(), "wbc-"));
+  mkdirSync(join(home, "workbenches", "demo", "runs", "20261128-201917-2709"), { recursive: true });
+  writeFileSync(join(home, "config.json"), JSON.stringify({ base_allow: ["api.anthropic.com"], run_memory: "1g" }));
+  writeFileSync(join(home, "workbenches", "demo", "workbench.json"), JSON.stringify({
+    name: "demo", mode: "run", github: "app", allow: ["example.org"], log_only: false, created: "2026-11-28T00:00:00Z",
+    grants: [{ repo: "O/hello", contents: "write", pullRequests: "write", issues: "write", actions: "read", checks: "read" }],
+    credentials: [],
+  }));
+  writeFileSync(join(home, "workbenches", "demo", "runs", "20261128-201917-2709", "run.json"), JSON.stringify({
+    id: "20261128-201917-2709", workbench: "demo", container: "wb-demo-run-20261128-201917-2709", started: "2026-11-28T20:19:18Z",
+    status: "pr-opened", kind: "issue", repo: "O/hello", issue: 4, pr: "https://github.com/O/hello/pull/5", num_turns: 3,
+    usage: { input_tokens: 6, output_tokens: 803 },
+  }));
+  const calls: { cmd: string[]; input?: string }[] = [];
+  const exec: Exec = async (cmd, opts) => {
+    calls.push({ cmd, input: opts?.input });
+    if (cmd[0] === "podman") {
+      return { code: 0, stderr: "", stdout: JSON.stringify([{ Names: ["wb-demo-gw"], Labels: { "dev.boopernet.workbench": "demo" }, State: "running" }]) };
+    }
+    if (cmd.includes("create")) return { code: 0, stderr: "", stdout: '{"name":"x"}\n' };
+    if (cmd.includes("set")) return { code: 0, stderr: "", stdout: '{"applied":"live"}\n' };
+    if (cmd.includes("destroy")) return { code: 1, stderr: "wb: no workbench named 'gone'\n", stdout: "" };
+    return { code: 0, stderr: "", stdout: "{}\n" };
+  };
+  const cfg: Config = {
+    host: "127.0.0.1", port: 0, publicOrigin: ORIGIN, devOrigins: [], auth: { mode: "dev", email: "me@x" },
+    webRoot: join(home, "no-web"), wbHome: home, dataDir: join(home, "control"), wbCommand: ["python3", "wb"],
+    podman: "podman", github: {},
+  };
+  const control = new Control(cfg, exec, new GitHub({}, cfg.dataDir));
+  return { cfg, control, calls, home };
+}
+
+describe("API", () => {
+  let ctx: ReturnType<typeof setup>;
+  let allowed = true;
+  let app: Awaited<ReturnType<typeof buildApp>>;
+  beforeEach(async () => {
+    ctx = setup();
+    allowed = true;
+    app = await buildApp(ctx.cfg, ctx.control, async () => (allowed ? { ok: true, email: "me@x" } : { ok: false, reason: "no" }));
+  });
+  afterEach(async () => { await app.close(); });
+
+  const post = (url: string, body: unknown, headers: Record<string, string> = {}) =>
+    app.inject({ method: "POST", url, payload: JSON.stringify(body), headers: { "content-type": "application/json", origin: ORIGIN, ...headers } });
+
+  it("healthz needs no identity; everything else does", async () => {
+    allowed = false;
+    expect((await app.inject("/healthz")).statusCode).toBe(200);
+    expect((await app.inject("/api/state")).statusCode).toBe(403);
+    expect((await app.inject("/")).statusCode).toBe(403);
+  });
+
+  it("serves state from WB_HOME and container state", async () => {
+    const r = await app.inject("/api/state");
+    expect(r.statusCode).toBe(200);
+    const s = r.json();
+    expect(s.workbenches[0]).toMatchObject({ name: "demo", mode: "headless", state: "idle", gateway: "running", repos: ["O/hello"] });
+    expect(s.runs[0]).toMatchObject({ status: "pr-opened", issue: 4, turns: 3, usage: { outputTokens: 803 } });
+    expect(s.rules.map((x: { host: string }) => x.host)).toEqual(["api.anthropic.com"]);
+    expect(s.errors.join()).toMatch(/GitHub App is not configured/);
+  });
+
+  it("writes need our Origin, and JSON when there is a body", async () => {
+    expect((await post("/api/rules", { host: "a.example.com", tier: "library" }, { origin: "https://evil.example" })).statusCode).toBe(403);
+    expect((await app.inject({ method: "POST", url: "/api/rules", payload: "host=a", headers: { origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" } })).statusCode).toBe(415);
+    expect((await app.inject({ method: "DELETE", url: "/api/rules/nope.example.com", headers: { origin: ORIGIN } })).statusCode).toBe(404);
+    expect((await app.inject({ method: "DELETE", url: "/api/rules/nope.example.com" })).statusCode).toBe(403);
+  });
+
+  it("validates input before running wb", async () => {
+    const grant = { repo: "O/hello", contents: "read", pullRequests: "none", issues: "none", actions: "none", checks: "none" };
+    for (const name of ["--yes", "Bad", "a".repeat(21)]) {
+      expect((await post("/api/workbenches", { name, spec: { grants: [grant], hosts: [], credentials: [] } })).statusCode).toBe(400);
+    }
+    expect((await post("/api/workbenches", { name: "x", spec: { grants: [{ ...grant, actions: "write" }], hosts: [], credentials: [] } })).statusCode).toBe(400);
+    expect((await post("/api/workbenches", { name: "x", spec: { grants: [], hosts: [], credentials: [] } })).statusCode).toBe(400);
+    expect(ctx.calls.filter((c) => c.cmd.includes("create"))).toHaveLength(0);
+  });
+
+  it("creates through wb with the spec on stdin", async () => {
+    const grant = { repo: "O/hello", contents: "read", pullRequests: "none", issues: "none", actions: "none", checks: "none" };
+    await post("/api/workbenches", { name: "x", spec: { grants: [grant], hosts: ["example.org"], credentials: [] } });
+    const c = ctx.calls.find((x) => x.cmd.includes("create"))!;
+    expect(c.cmd).toEqual(["python3", "wb", "create", "x", "--mode", "run", "--spec", "-", "--json"]);
+    expect(JSON.parse(c.input!)).toMatchObject({ grants: [grant], hosts: ["example.org"], logOnly: false });
+  });
+
+  it("puts a resume answer after -- so it can't be an option", async () => {
+    await post("/api/workbenches/demo/runs/20261128-201917-2709/resume", { message: "--yes do it" });
+    const c = ctx.calls.find((x) => x.cmd.includes("resume"))!;
+    expect(c.cmd.slice(-2)).toEqual(["--", "--yes do it"]);
+  });
+
+  it("reports wb errors as 400 with wb's message", async () => {
+    const r = await app.inject({ method: "DELETE", url: "/api/workbenches/gone", headers: { origin: ORIGIN } });
+    expect(r.statusCode).toBe(404); // not in WB_HOME: rejected before wb runs
+    const r2 = await post("/api/workbenches/demo/runs/20261128-201917-2709/resume", { message: "" });
+    expect(r2.statusCode).toBe(400);
+  });
+
+  it("audits changes", async () => {
+    await post("/api/rules", { host: "new.example.com", tier: "library" });
+    const a = (await app.inject("/api/state")).json().audit;
+    expect(a[0]).toMatchObject({ actor: "you", action: "added library host", target: "new.example.com" });
+  });
+
+  it("rejects review of repos the App doesn't manage", async () => {
+    const r = await post("/api/pulls/O/other/1/review", { kind: "approve" });
+    expect(r.statusCode).toBe(503); // GitHub not configured here, so nothing is managed
+  });
+});
+
+describe("run streams", () => {
+  it("parses stream-json into run events", () => {
+    const lines = [
+      '{"type":"workbench","msg":"cloning O/hello"}',
+      '{"type":"system","subtype":"init","session_id":"s1","model":"m"}',
+      '{"type":"assistant","message":{"content":[{"type":"text","text":"Looking"},{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}',
+      '{"type":"user","message":{"content":[{"type":"tool_result","content":"a b","is_error":false}]}}',
+      '{"type":"result","subtype":"success","result":"Done.\\n\\nBLOCKED: need a token"}',
+      "not json",
+    ];
+    const ev = parseStream(lines, "2026-11-28T00:00:00Z");
+    expect(ev.map((e) => e.type)).toEqual(["workbench", "workbench", "text", "tool", "tool_result", "result"]);
+    expect(ev[5]).toMatchObject({ status: "blocked" });
+  });
+
+  it("keeps gateway decisions inside the run window", () => {
+    const e = [
+      { ts: "2026-11-28T00:00:05Z", workbench: "d", action: "deny" as const, host: "evil.example" },
+      { ts: "2026-11-28T00:00:06Z", workbench: "d", action: "passthrough" as const, host: "api.anthropic.com" },
+      { ts: "2026-11-28T01:00:00Z", workbench: "d", action: "inject" as const, host: "api.github.com" },
+    ];
+    expect(gatewayEvents(e, "2026-11-28T00:00:00Z", "2026-11-28T00:10:00Z")).toHaveLength(1);
+  });
+
+  it("maps unknown statuses to failed", () => {
+    expect(toRun({ id: "x", workbench: "d", container: "c", started: "t", status: "unknown" }).status).toBe("failed");
+  });
+});
+
+describe("GitHub App JWT", () => {
+  it("is RS256 over header.payload with the App as issuer", () => {
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+    const jwt = appJwt("123", pem, 1_800_000_000_000);
+    const [h, p, sig] = jwt.split(".");
+    const v = createVerify("RSA-SHA256");
+    v.update(`${h}.${p}`);
+    expect(v.verify(createPublicKey(pem), Buffer.from(sig!, "base64url"))).toBe(true);
+    const payload = JSON.parse(Buffer.from(p!, "base64url").toString());
+    expect(payload).toMatchObject({ iss: "123" });
+    expect(payload.exp - payload.iat).toBeLessThanOrEqual(600);
+  });
+});

@@ -1,0 +1,72 @@
+# Workbench control plane at https://workbench.boopernet.dev (Tunnel + Access).
+#
+# It drives workbenches through the rootless Podman API socket inside the
+# Podman machine, which gives it control of the whole VM (accepted in the
+# plan's trust zones). It never runs agent-written code.
+#
+# WB_HOME is mounted at the same path as on the Mac, because bin/wb passes
+# host paths (CA, policy, logs) to `podman run -v`, and the machine serves
+# /Users at the same path. keep-id maps the VM user (core, which owns the
+# socket and the files) to the container's uid 10001.
+services:
+  workbench-control:
+    build:
+      context: ..
+      dockerfile: control/Containerfile
+    image: localhost/boopernet-workbench-control:latest
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      # The Podman socket can't be relabeled for SELinux.
+      - label=disable
+    userns_mode: keep-id:uid=10001,gid=10001
+    tmpfs:
+      - /tmp:size=64m
+    environment:
+      PUBLIC_ORIGIN: https://workbench.boopernet.dev
+      CF_ACCESS_TEAM_DOMAIN: boopernet-auth.cloudflareaccess.com
+      CF_ACCESS_AUD_FILE: /run/secrets/workbench_access_aud
+      ALLOWED_EMAILS_FILE: /run/secrets/allowed_emails
+      WB_HOME: ${HOME}/.local/share/boopernet-workbench
+      GITHUB_APP_KEY_FILE: /run/secrets/wb_github_app_key
+      GITHUB_CLIENT_ID: Iv23liKB6aig4hdNmera
+      GITHUB_CLIENT_SECRET_FILE: /run/secrets/wb_github_client_secret
+      GITHUB_ALLOWED_LOGIN: bjornarfl
+    secrets:
+      - workbench_access_aud
+      - allowed_emails
+      - wb_github_app_key
+      - wb_github_client_secret
+    volumes:
+      # Rootless socket of the machine's user (uid 501, same as the Mac user).
+      - /run/user/501/podman/podman.sock:/run/podman/podman.sock
+      - ${HOME}/.local/share/boopernet-workbench:${HOME}/.local/share/boopernet-workbench
+    # Not published: the Tunnel reaches it as http://workbench-control:8080.
+    networks:
+      tunnel:
+        aliases:
+          - workbench-control
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+    restart: unless-stopped
+
+networks:
+  tunnel:
+    external: true
+    name: boopernet-tunnel
+
+secrets:
+  workbench_access_aud:
+    external: true
+  # Same allowlist as phone-remote (the user's GitHub email).
+  allowed_emails:
+    external: true
+    name: phone_remote_allowed_emails
+  wb_github_app_key:
+    external: true
+  wb_github_client_secret:
+    external: true

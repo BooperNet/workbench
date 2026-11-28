@@ -11,8 +11,13 @@ A workbench is:
 
 Host state (policy, CA, logs, run records) lives in $WB_HOME, default
 ~/.local/share/boopernet-workbench. Only the gateway mounts it; a workbench
-only gets the gateway's CA certificate. This CLI stands in for the control
-plane (Phase 3), which will do the same through the Podman API.
+only gets the gateway's CA certificate. The control plane (control/) drives
+workbenches through this CLI and shares $WB_HOME with it:
+
+  config.json        App IDs, commit identity, resources
+  rules.json         network rules (base: every workbench; library: opt-in)
+  credentials.json   stored credentials' metadata (values: Podman secrets)
+  workbenches/<name>/workbench.json, gateway/policy.json, ca/, logs/, runs/
 """
 
 from __future__ import annotations
@@ -39,6 +44,16 @@ LABEL = "dev.boopernet.workbench"
 
 PLACEHOLDER = "wb-placeholder-github"
 GITHUB_HOSTS = ["github.com", "api.github.com", "uploads.github.com"]
+RULES_PATH = WB_HOME / "rules.json"
+CREDS_PATH = WB_HOME / "credentials.json"
+CRED_SECRET_PREFIX = "wb_cred_"
+GW_SECRETS_LABEL = "dev.boopernet.workbench.gw-secrets"
+
+# Per-repo permission scopes (control/src/shared/types.ts RepoGrant) and the
+# GitHub App permission each maps to. Metadata read is always included.
+SCOPES = {"contents": "contents", "pullRequests": "pull_requests", "issues": "issues",
+          "actions": "actions", "checks": "checks"}
+READ_ONLY_SCOPES = {"actions", "checks"}
 
 # Podman secret names (created with `wb secret`, never read by this tool).
 SECRET_CLAUDE = "wb_claude_token"
@@ -113,6 +128,13 @@ GITHUB_DENY = [
 ]
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,19}$")
+CRED_RE = re.compile(r"^[a-z][a-z0-9-]{1,39}$")
+ENV_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
+HEADER_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+# Env vars a credential may not take: set by the workbench, or too dangerous.
+RESERVED_ENV = {"PATH", "HOME", "USER", "SHELL", "LD_PRELOAD", "LD_LIBRARY_PATH", "NODE_OPTIONS",
+                "PYTHONPATH", "GH_TOKEN", "GITHUB_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+                "ANTHROPIC_API_KEY", "GIT_ASKPASS", "BASH_ENV", "ENV"}
 REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
 HOST_RE = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 
@@ -173,11 +195,136 @@ def load_wb(name: str) -> dict:
     p = wb_dir(name) / "workbench.json"
     if not p.exists():
         raise WbError(f"no workbench named {name!r} (see `wb ls`)")
-    return read_json(p)
+    return normalize_wb(read_json(p), load_config())
+
+
+def default_grant(cfg: dict, repo: str) -> dict:
+    """A grant from the config's installation-wide permissions (wb v1)."""
+    perms = cfg["github"]["permissions"]
+    return {"repo": repo, **{k: perms.get(v, "none") for k, v in SCOPES.items()}}
+
+
+def normalize_wb(wb: dict, cfg: dict) -> dict:
+    wb.setdefault("grants", [default_grant(cfg, r) for r in wb.get("repos", [])])
+    wb["repos"] = [g["repo"] for g in wb["grants"]]
+    wb.setdefault("credentials", [])
+    wb.setdefault("allow", [])
+    return wb
 
 
 def save_wb(wb: dict) -> None:
     write_json(wb_dir(wb["name"]) / "workbench.json", wb)
+
+
+def validate_grant(g: dict) -> dict:
+    repo = str(g.get("repo", ""))
+    if not REPO_RE.match(repo):
+        raise WbError(f"repo must be OWNER/NAME: {repo!r}")
+    out = {"repo": repo}
+    for k in SCOPES:
+        v = g.get(k, "none")
+        allowed = ("none", "read") if k in READ_ONLY_SCOPES else ("none", "read", "write")
+        if v not in allowed:
+            raise WbError(f"{repo}: {k} must be one of {', '.join(allowed)}")
+        out[k] = v
+    return out
+
+
+def token_groups(grants: list[dict]) -> list[dict]:
+    """One installation token per distinct permission set, in grant order."""
+    groups: dict[tuple, dict] = {}
+    for g in grants:
+        perms = {"metadata": "read"}
+        for k, gh in SCOPES.items():
+            if g[k] != "none":
+                perms[gh] = g[k]
+        key = tuple(sorted(perms.items()))
+        groups.setdefault(key, {"repositories": [], "permissions": perms})
+        groups[key]["repositories"].append(g["repo"].split("/", 1)[1])
+    return list(groups.values())
+
+
+# --------------------------------------------------------------------------
+# network rules and credentials (shared with the control plane)
+
+
+def load_rules(cfg: dict) -> list[dict]:
+    if RULES_PATH.exists():
+        return read_json(RULES_PATH).get("rules", [])
+    return [{"host": h, "tier": "base", "source": "default", "created": None}
+            for h in cfg["base_allow"]]
+
+
+def base_hosts(cfg: dict) -> list[str]:
+    return [r["host"] for r in load_rules(cfg) if r.get("tier") == "base"]
+
+
+def load_creds() -> dict[str, dict]:
+    return read_json(CREDS_PATH).get("credentials", {}) if CREDS_PATH.exists() else {}
+
+
+def save_creds(creds: dict[str, dict]) -> None:
+    write_json(CREDS_PATH, {"credentials": creds})
+    CREDS_PATH.chmod(0o600)
+
+
+def cred_secret(name: str) -> str:
+    return CRED_SECRET_PREFIX + name
+
+
+def validate_env(env: str) -> str:
+    if not ENV_RE.match(env):
+        raise WbError(f"env var must be UPPER_SNAKE_CASE: {env!r}")
+    if env in RESERVED_ENV or env.startswith(("WB_", "WORKBENCH_", "GIT_", "SSL_", "NODE_")) \
+            or env.lower().endswith("_proxy") or env in ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"):
+        raise WbError(f"{env} is set by the workbench itself or is not allowed")
+    return env
+
+
+def validate_bindings(bindings: list[dict], creds: dict[str, dict]) -> list[dict]:
+    out, envs = [], set()
+    for b in bindings:
+        name = str(b.get("name", ""))
+        if name not in creds:
+            raise WbError(f"no stored credential named {name!r} (see `wb cred ls`)")
+        env = validate_env(str(b.get("envVar") or creds[name]["envVar"]))
+        if env in envs:
+            raise WbError(f"two credentials use {env}")
+        envs.add(env)
+        out.append({"name": name, "envVar": env})
+    return out
+
+
+def bound_creds(wb: dict, delivery: str | None = None) -> list[tuple[dict, dict]]:
+    """(binding, credential) pairs for a workbench, skipping deleted ones."""
+    creds = load_creds()
+    out = []
+    for b in wb.get("credentials", []):
+        c = creds.get(b["name"])
+        if c and (delivery is None or c["delivery"] == delivery):
+            out.append((b, c))
+    return out
+
+
+def gateway_mounts(cname: str, wb: dict) -> str:
+    """The secret set an existing gateway container was created with."""
+    have = podman("inspect", cname, "--format",
+                  f'{{{{index .Config.Labels "{GW_SECRETS_LABEL}"}}}}').stdout.strip()
+    if have in ("", "<no value>"):  # created before the label: GitHub only
+        auth = wb.get("github", "none")
+        return f"github-{auth}" if auth in ("pat", "app") else ""
+    return have
+
+
+def gateway_secret_set(wb: dict) -> str:
+    """What the gateway container must mount: changes force a recreate."""
+    parts = []
+    auth = wb.get("github", "none")
+    if auth in ("pat", "app"):
+        parts.append(f"github-{auth}")
+    for b, c in bound_creds(wb, "injected"):
+        parts.append(f"{b['name']}@{c.get('rotated') or c.get('created')}")
+    return ",".join(sorted(parts))
 
 
 def validate_host(h: str) -> str:
@@ -192,7 +339,10 @@ def validate_host(h: str) -> str:
 
 
 def build_policy(cfg: dict, wb: dict) -> dict:
-    allow = sorted(set(cfg["base_allow"]) | set(wb.get("allow", [])))
+    # Exposed credentials' hosts are allowed too (injected ones are bound,
+    # which allows them in the gateway).
+    exposed = {h for _, c in bound_creds(wb, "exposed") for h in c.get("hosts", [])}
+    allow = sorted(set(base_hosts(cfg)) | set(wb.get("allow", [])) | exposed)
     policy: dict = {
         "workbench": wb["name"],
         "mode": "log" if wb.get("log_only") else "enforce",
@@ -213,8 +363,7 @@ def build_policy(cfg: dict, wb: dict) -> dict:
                 "app_id": str(gh["app_id"]),
                 "installation_id": str(gh["installation_id"]),
                 "key_path": "/run/secrets/github_app_key",
-                "repositories": [r.split("/", 1)[1] for r in wb["repos"]],
-                "permissions": gh["permissions"],
+                "groups": token_groups(wb["grants"]),
             }
         policy["secrets"].append({
             "name": "github",
@@ -223,6 +372,14 @@ def build_policy(cfg: dict, wb: dict) -> dict:
             "source": source,
             "repos": [r.lower() for r in wb["repos"]],
             "deny": GITHUB_DENY,
+        })
+    for b, c in bound_creds(wb, "injected"):
+        policy["secrets"].append({
+            "name": b["name"],
+            "placeholder": f"wb-placeholder-{b['name']}",
+            "hosts": c["hosts"],
+            "header": c.get("header") or "authorization",
+            "source": {"type": "file", "path": f"/run/secrets/cred_{b['name']}"},
         })
     return policy
 
@@ -280,6 +437,8 @@ def workbench_env(cfg: dict, wb: dict, mode: str) -> list[str]:
     }
     if wb.get("github", "none") != "none":
         env["GH_TOKEN"] = PLACEHOLDER
+    for b, _ in bound_creds(wb, "injected"):
+        env[b["envVar"]] = f"wb-placeholder-{b['name']}"
     if mode == "run":
         env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
     if mode == "rc" and wb["repos"]:
@@ -288,6 +447,10 @@ def workbench_env(cfg: dict, wb: dict, mode: str) -> list[str]:
     out: list[str] = []
     for k, v in env.items():
         out += ["-e", f"{k}={v}"]
+    # Exposed credentials: the real value, as an env var (readable by the agent).
+    for b, _ in bound_creds(wb, "exposed"):
+        need_secret(cred_secret(b["name"]))
+        out += ["--secret", f"{cred_secret(b['name'])},type=env,target={b['envVar']}"]
     return out
 
 
@@ -315,11 +478,18 @@ def start_gateway(cfg: dict, wb: dict) -> None:
     for sub in ("gateway", "ca", "logs"):
         (d / sub).mkdir(parents=True, exist_ok=True)
     cname = f"wb-{n}-gw"
+    want = gateway_secret_set(wb)
     if exists("container", cname):
-        podman("start", cname)
-        wait_gateway(cname)
-        return
+        if gateway_mounts(cname, wb) == want:
+            podman("start", cname)
+            wait_gateway(cname)
+            return
+        if any(c.get("State") == "running" for c in run_containers(n)):
+            raise WbError(f"{n}'s gateway needs a restart for changed credentials, "
+                          "but a run is in progress; try again when it ends")
+        podman("rm", "-f", cname)
     args = ["run", "-d", "--name", cname, "--label", f"{LABEL}={n}",
+            "--label", f"{GW_SECRETS_LABEL}={want}",
             "--restart", "unless-stopped", *hardening(),
             "--memory", cfg["gateway_memory"],
             "--network", f"wb-{n}:alias=gateway",
@@ -336,6 +506,9 @@ def start_gateway(cfg: dict, wb: dict) -> None:
     elif auth == "app":
         need_secret(SECRET_GITHUB_APP_KEY)
         args += ["--secret", f"{SECRET_GITHUB_APP_KEY},target=github_app_key,uid=1000,mode=0400"]
+    for b, _ in bound_creds(wb, "injected"):
+        need_secret(cred_secret(b["name"]))
+        args += ["--secret", f"{cred_secret(b['name'])},target=cred_{b['name']},uid=1000,mode=0400"]
     podman(*args, GATEWAY_IMAGE)
     wait_gateway(cname)
     ca = d / "ca" / "mitmproxy-ca-cert.pem"
@@ -603,6 +776,42 @@ def cmd_secret(args: argparse.Namespace) -> None:
     print(f"stored Podman secret {name}")
 
 
+def read_spec(arg: str | None) -> dict:
+    """A WorkbenchSpec (control/src/shared/types.ts) from a file or stdin."""
+    if not arg:
+        return {}
+    raw = sys.stdin.read() if arg == "-" else Path(arg).read_text()
+    try:
+        spec = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise WbError(f"spec is not JSON: {e}") from e
+    if not isinstance(spec, dict):
+        raise WbError("spec must be a JSON object")
+    return spec
+
+
+def apply_spec(cfg: dict, wb: dict, spec: dict) -> dict:
+    """Validate a spec and apply it to a workbench dict (not saved)."""
+    if "grants" in spec:
+        grants = [validate_grant(g) for g in spec["grants"]]
+        if not grants:
+            raise WbError("a workbench needs at least one repository")
+        if len({g["repo"].lower() for g in grants}) != len(grants):
+            raise WbError("a repository is listed twice")
+        wb["grants"] = grants
+        wb["repos"] = [g["repo"] for g in grants]
+    if "hosts" in spec:
+        wb["allow"] = sorted({validate_host(h) for h in spec["hosts"]})
+    if "credentials" in spec:
+        wb["credentials"] = validate_bindings(spec["credentials"], load_creds())
+    if "logOnly" in spec:
+        wb["log_only"] = bool(spec["logOnly"])
+    if wb.get("github") == "app" and len({r.split("/")[0].lower() for r in wb["repos"]}) > 1:
+        raise WbError("with a GitHub App, all repos must belong to the App installation's owner")
+    build_policy(cfg, wb)  # validates the result
+    return wb
+
+
 def cmd_create(args: argparse.Namespace) -> None:
     cfg = load_config()
     name = args.name
@@ -610,34 +819,33 @@ def cmd_create(args: argparse.Namespace) -> None:
         raise WbError("name: lower-case letters, digits and dashes, max 20 chars")
     if (wb_dir(name) / "workbench.json").exists():
         raise WbError(f"workbench {name} already exists")
-    for r in args.repo:
-        if not REPO_RE.match(r):
-            raise WbError(f"repo must be OWNER/NAME: {r!r}")
+    spec = read_spec(args.spec)
+    if args.repo:
+        spec.setdefault("grants", [default_grant(cfg, r) for r in args.repo])
+    if args.allow:
+        spec.setdefault("hosts", args.allow)
+    if args.log_only:
+        spec["logOnly"] = True
+    if not spec.get("grants"):
+        raise WbError("give at least one --repo, or grants in --spec")
     auth = args.github or cfg["github"]["auth"]
-    if auth == "app" and len({r.split("/")[0].lower() for r in args.repo}) > 1:
-        raise WbError("with a GitHub App, all repos must belong to the App installation's owner")
-    wb = {
-        "name": name,
-        "mode": args.mode,
-        "repos": args.repo,
-        "allow": sorted({validate_host(h) for h in args.allow}),
-        "github": auth,
-        "log_only": args.log_only,
-        "model": args.model,
-        "created": now_iso(),
-    }
-    build_policy(cfg, wb)  # validate before touching Podman
+    wb = {"name": name, "mode": args.mode, "github": auth, "model": args.model,
+          "created": now_iso(), "allow": [], "credentials": [], "log_only": False}
+    apply_spec(cfg, wb, spec)
     save_wb(wb)
     write_policy(cfg, wb)
     ensure_networks(name)
     start_gateway(cfg, wb)
     if args.mode == "rc":
         start_rc(cfg, wb)
+    if args.json:
+        print(json.dumps(wb))
+        return
     print(f"created workbench {name} ({args.mode}, github={auth}, "
-          f"{'log-only' if args.log_only else 'enforcing'})")
-    print(f"  next: wb test {name}" + (f"; wb run {name} --issue {args.repo[0]}#N"
+          f"{'log-only' if wb['log_only'] else 'enforcing'})")
+    print(f"  next: wb test {name}" + (f"; wb run {name} --issue {wb['repos'][0]}#N"
                                        if args.mode == "run" else
-                                       f"; podman exec -it -w /workspace/{args.repo[0].split('/', 1)[1]} wb-{name}-rc claude"
+                                       f"; podman exec -it -w /workspace/{wb['repos'][0].split('/', 1)[1]} wb-{name}-rc claude"
                                        "  (/login, trust the folder, /exit), then "
                                        f"podman exec -it wb-{name}-rc tmux attach -t rc"))
 
@@ -690,13 +898,143 @@ def cmd_mode(args: argparse.Namespace) -> None:
     print(f"{args.name}: gateway now {'log-only (allows everything)' if wb['log_only'] else 'enforcing'}")
 
 
+def apply_live(cfg: dict, wb: dict) -> str:
+    """Push the policy, and recreate the gateway if its mounts must change.
+
+    Returns "live", "restarted", "pending" (gateway stopped; applies on start)
+    or "next-run" (a run is in progress; mounts change after it).
+    """
+    live = write_policy(cfg, wb)
+    cname = f"wb-{wb['name']}-gw"
+    if not exists("container", cname):
+        return "pending"
+    if gateway_mounts(cname, wb) == gateway_secret_set(wb):
+        return "live" if live else "pending"
+    if any(c.get("State") == "running" for c in run_containers(wb["name"])):
+        return "next-run"
+    if not live:
+        return "pending"
+    start_gateway(cfg, wb)
+    return "restarted"
+
+
+def cmd_set(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    wb = load_wb(args.name)
+    apply_spec(cfg, wb, read_spec(args.spec))
+    save_wb(wb)
+    status = apply_live(cfg, wb)
+    print(json.dumps({"workbench": wb, "applied": status}) if args.json else
+          f"{args.name}: setup saved ({status})")
+
+
+def cmd_apply(args: argparse.Namespace) -> None:
+    """Re-push policies, e.g. after rules.json or a credential changed."""
+    cfg = load_config()
+    root = WB_HOME / "workbenches"
+    names = args.names or (sorted(p.name for p in root.iterdir() if (p / "workbench.json").exists())
+                           if root.exists() else [])
+    out = {}
+    for n in names:
+        try:
+            out[n] = apply_live(cfg, load_wb(n))
+        except WbError as e:
+            out[n] = f"error: {e}"
+    print(json.dumps(out) if args.json else "\n".join(f"{k}: {v}" for k, v in out.items()))
+
+
+def cmd_cred(args: argparse.Namespace) -> None:
+    creds = load_creds()
+    if args.action == "ls":
+        print(json.dumps(creds, indent=2))
+        return
+    name = args.name or ""
+    if not CRED_RE.match(name) or name == "github":
+        raise WbError("credential name: lower-case letters, digits and dashes (2-40), not 'github'")
+    meta = json.loads(args.meta) if args.meta else {}
+    if args.action in ("add", "rotate"):
+        if args.action == "add" and name in creds:
+            raise WbError(f"credential {name} exists; use rotate or edit")
+        if args.action == "rotate" and name not in creds:
+            raise WbError(f"no credential named {name}")
+        if sys.stdin.isatty():
+            print(f"Paste the value for {name}, then Ctrl-D:", file=sys.stderr)
+        value = sys.stdin.read().strip()
+        if not value:
+            raise WbError("empty value; nothing stored")
+        if "\n" in value or len(value) > 8192:
+            raise WbError("a credential value is one line, at most 8 KiB")
+    if args.action == "add":
+        meta.setdefault("delivery", "injected")
+        meta.setdefault("envVar", name.upper().replace("-", "_"))
+        meta = validate_cred_meta(meta)
+        podman("secret", "create", "--replace", cred_secret(name), "-", input=value)
+        creds[name] = {**meta, "created": now_iso()}
+    elif args.action == "rotate":
+        podman("secret", "create", "--replace", cred_secret(name), "-", input=value)
+        creds[name]["rotated"] = now_iso()
+    elif args.action == "edit":
+        if name not in creds:
+            raise WbError(f"no credential named {name}")
+        creds[name] = {**creds[name], **validate_cred_meta({**creds[name], **meta})}
+    elif args.action == "rm":
+        if name not in creds:
+            raise WbError(f"no credential named {name}")
+        del creds[name]
+        podman("secret", "rm", cred_secret(name), check=False)
+    save_creds(creds)
+    # Detach a deleted credential everywhere; re-apply wherever it is used.
+    cfg = load_config()
+    root = WB_HOME / "workbenches"
+    users = []
+    for d in (sorted(root.iterdir()) if root.exists() else []):
+        if not (d / "workbench.json").exists():
+            continue
+        w = load_wb(d.name)
+        if not any(b["name"] == name for b in w["credentials"]):
+            continue
+        if args.action == "rm":
+            w["credentials"] = [b for b in w["credentials"] if b["name"] != name]
+            save_wb(w)
+        users.append(d.name)
+        try:
+            apply_live(cfg, w)
+        except WbError as e:
+            print(f"wb: {d.name}: {e}", file=sys.stderr)
+    print(json.dumps({"credential": creds.get(name), "workbenches": users}))
+
+
+def validate_cred_meta(meta: dict) -> dict:
+    out = {
+        "description": str(meta.get("description", ""))[:500],
+        "scope": str(meta.get("scope", ""))[:500],
+        "delivery": meta.get("delivery", "injected"),
+        "envVar": validate_env(str(meta.get("envVar", ""))),
+        "hosts": sorted({validate_host(h) for h in meta.get("hosts", [])}),
+    }
+    if out["delivery"] not in ("injected", "exposed"):
+        raise WbError("delivery must be injected or exposed")
+    if out["delivery"] == "injected":
+        if not out["hosts"]:
+            raise WbError("an injected credential needs at least one host")
+        header = str(meta.get("header") or "Authorization")
+        if not HEADER_RE.match(header) or header.lower() in ("host", "cookie", "content-length"):
+            raise WbError(f"header not allowed: {header!r}")
+        out["header"] = header
+    return out
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     cfg = load_config()
     wb = load_wb(args.name)
     repo, number = parse_issue(args.issue, wb)
     run_id = new_run_id()
+    extra = {k: v for k, v in (("issue_title", args.title), ("started_by", args.by)) if v}
     meta = start_run(cfg, wb, run_id, ["run-issue.sh", "issue", repo, str(number)],
-                     {"kind": "issue", "repo": repo, "issue": number})
+                     {"kind": "issue", "repo": repo, "issue": number, **extra})
+    if args.json:
+        print(json.dumps(meta))
+        return
     print(f"started run {run_id} for {repo}#{number} in wb-{wb['name']}-run-{run_id}")
     if not args.detach:
         sys.exit(follow(wb["name"], meta["id"]))
@@ -713,7 +1051,12 @@ def cmd_resume(args: argparse.Namespace) -> None:
     meta = start_run(cfg, wb, run_id,
                      ["run-issue.sh", "resume", prev["repo"], prev["session_id"], message],
                      {"kind": "resume", "repo": prev["repo"], "issue": prev.get("issue"),
+                      "issue_title": prev.get("issue_title"), "started_by": "user",
+                      "message": message[:2000],
                       "resumes": prev["id"], "workdir_run": prev.get("workdir_run", prev["id"])})
+    if args.json:
+        print(json.dumps(meta))
+        return
     print(f"resuming {args.run} as run {run_id}")
     if not args.detach:
         sys.exit(follow(wb["name"], meta["id"]))
@@ -802,6 +1145,15 @@ def cmd_test(args: argparse.Namespace) -> None:
 
 
 def cmd_stop(args: argparse.Namespace) -> None:
+    if args.run:
+        meta = read_json(run_dir(args.name, args.run) / "run.json")
+        podman("stop", "-t", "10", meta["container"], check=False)
+        meta = collect_run(args.name, args.run)
+        if meta.get("status") in ("failed", "unknown") and meta.get("exit_code") in (137, 143):
+            meta["status"] = "stopped"
+            write_json(run_dir(args.name, args.run) / "run.json", meta)
+        print(f"stopped run {args.run}")
+        return
     for c in containers_of(args.name):
         if c.get("State") == "running":
             podman("stop", "-t", "10", c["Names"][0])
@@ -880,7 +1232,10 @@ def main(argv: list[str] | None = None) -> None:
 
     s = sub.add_parser("create", help="create a workbench")
     s.add_argument("name")
-    s.add_argument("--repo", action="append", required=True, help="OWNER/NAME (repeatable)")
+    s.add_argument("--repo", action="append", default=[], help="OWNER/NAME (repeatable)")
+    s.add_argument("--spec", help="WorkbenchSpec JSON file, or - for stdin (grants, hosts, "
+                   "credentials, logOnly)")
+    s.add_argument("--json", action="store_true", help="print the workbench as JSON")
     s.add_argument("--allow", action="append", default=[], help="extra host or *.domain")
     s.add_argument("--github", choices=["app", "pat", "none"], help="default: config github.auth")
     s.add_argument("--mode", choices=["run", "rc"], default="run")
@@ -901,6 +1256,24 @@ def main(argv: list[str] | None = None) -> None:
         s.add_argument("hosts", nargs="+")
         s.set_defaults(func=cmd_allow, remove=remove)
 
+    s = sub.add_parser("set", help="replace a workbench's setup from a spec (live)")
+    s.add_argument("name")
+    s.add_argument("--spec", required=True, help="WorkbenchSpec JSON file, or -")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_set)
+
+    s = sub.add_parser("apply", help="re-push policies (after rules or credentials change)")
+    s.add_argument("names", nargs="*", help="default: every workbench")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_apply)
+
+    s = sub.add_parser("cred", help="manage stored credentials (values: Podman secrets)")
+    s.add_argument("action", choices=["ls", "add", "rotate", "edit", "rm"])
+    s.add_argument("name", nargs="?")
+    s.add_argument("--meta", help='JSON: {"envVar", "delivery", "hosts", "header", '
+                   '"description", "scope"}')
+    s.set_defaults(func=cmd_cred)
+
     s = sub.add_parser("policy", help="switch the gateway between enforce and log-only")
     s.add_argument("name")
     s.add_argument("policy", choices=["enforce", "log"])
@@ -910,6 +1283,9 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("name")
     s.add_argument("--issue", required=True, help="OWNER/REPO#N or #N")
     s.add_argument("-d", "--detach", action="store_true")
+    s.add_argument("--title", help="issue title, recorded in run.json")
+    s.add_argument("--by", choices=["user", "scheduler"], help="recorded in run.json")
+    s.add_argument("--json", action="store_true", help="print the run as JSON (implies -d)")
     s.set_defaults(func=cmd_run)
 
     s = sub.add_parser("resume", help="resume a blocked run with an answer")
@@ -917,6 +1293,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("run")
     s.add_argument("message", nargs="*")
     s.add_argument("-d", "--detach", action="store_true")
+    s.add_argument("--json", action="store_true", help="print the run as JSON (implies -d)")
     s.set_defaults(func=cmd_resume)
 
     s = sub.add_parser("runs", help="list runs and their outcomes")
@@ -944,6 +1321,8 @@ def main(argv: list[str] | None = None) -> None:
     for verb, fn in (("stop", cmd_stop), ("start", cmd_start)):
         s = sub.add_parser(verb, help=f"{verb} a workbench's containers")
         s.add_argument("name")
+        if verb == "stop":
+            s.add_argument("--run", help="stop only this run")
         s.set_defaults(func=fn)
 
     s = sub.add_parser("recreate", help="replace containers with the current images")

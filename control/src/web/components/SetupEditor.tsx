@@ -2,7 +2,6 @@ import { useState } from "react";
 import type { Access, ManagedRepo, RepoGrant, Scope, WorkbenchSpec } from "../../shared/types";
 import { shortRepo } from "../format";
 import { grantFor, grantWarnings, PRESETS, presetOf, SCOPE_LABEL, setAccess, summary, WRITABLE, type Preset } from "../grants";
-import { MANAGED_REPOS } from "../mock";
 import { useStore } from "../store";
 import { CredentialList } from "./CredentialList";
 import { HostChecklist } from "./HostChecklist";
@@ -101,6 +100,7 @@ export function SetupEditor({ spec, setSpec, recommended, issueRepo }: {
   issueRepo?: string;
 }) {
   const creds = useStore((s) => s.credentials);
+  const repos = useStore((s) => s.repos);
   const [extraHosts, setExtraHosts] = useState<string[]>([]);
   const locked = new Map<string, string>();
   for (const c of creds) {
@@ -109,14 +109,15 @@ export function SetupEditor({ spec, setSpec, recommended, issueRepo }: {
   const grantOf = (repo: string) => spec.grants.find((g) => g.repo === repo);
   const setGrant = (repo: string, g: RepoGrant | undefined) => setSpec((s) => {
     const rest = s.grants.filter((x) => x.repo !== repo);
-    const order = MANAGED_REPOS.map((m) => m.repo);
+    const order = repos.map((m) => m.repo);
     return { ...s, grants: g ? [...rest, g].sort((a, b) => order.indexOf(a.repo) - order.indexOf(b.repo)) : rest };
   });
   return (
     <>
       <Section title="Repositories and access">
         <ul className="repos">
-          {MANAGED_REPOS.map((m) => (
+          {repos.length === 0 && <li className="muted small">No repositories: the GitHub App isn't installed on any yet.</li>}
+          {repos.map((m) => (
             <RepoRow key={m.repo} meta={m} grant={grantOf(m.repo)} issueRepo={issueRepo === m.repo}
               recommended={recommended?.grants.find((g) => g.repo === m.repo)}
               onChange={(g) => setGrant(m.repo, g)} />

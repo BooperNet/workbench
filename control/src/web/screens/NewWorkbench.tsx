@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { Plan, WorkbenchMode, WorkbenchSpec } from "../../shared/types";
 import { SetupEditor } from "../components/SetupEditor";
 import { IssuePill } from "../components/status";
@@ -6,9 +6,8 @@ import { credentialHosts } from "../credentials";
 import { Card, Icon, Pill, Segmented } from "../components/ui";
 import { shortRepo } from "../format";
 import { recommendation, summary, tokenGroups } from "../grants";
-import { MANAGED_REPOS, OPEN_ISSUES } from "../mock";
 import { go, href } from "../router";
-import { actions, baseHosts, useStore } from "../store";
+import { actions, baseHosts, isLive, useStore } from "../store";
 
 interface IssueRef { repo: string; number: number; title: string }
 
@@ -19,12 +18,15 @@ const EMPTY: WorkbenchSpec = { grants: [], hosts: [], credentials: [], logOnly: 
 function IssuePicker({ plans, value, onPick }: { plans: Plan[]; value?: IssueRef; onPick: (i: IssueRef) => void }) {
   const [q, setQ] = useState("");
   const [open, setOpen] = useState(!value);
-  const all = useMemo(() => MANAGED_REPOS.filter((r) => !r.excluded).flatMap((r) =>
-    (OPEN_ISSUES[r.repo] ?? []).map((i) => {
+  const repos = useStore((s) => s.repos);
+  const openIssues = useStore((s) => s.openIssues);
+  useEffect(() => { repos.filter((r) => !r.excluded).forEach((r) => actions.loadIssues(r.repo)); }, [repos]);
+  const all = useMemo(() => repos.filter((r) => !r.excluded).flatMap((r) =>
+    (openIssues[r.repo] ?? []).map((i) => {
       const plan = plans.find((p) => p.issues.some((pi) => pi.repo === r.repo && pi.number === i.number));
       const pi = plan?.issues.find((x) => x.repo === r.repo && x.number === i.number);
       return { ...i, repo: r.repo, plan, pi };
-    })), [plans]);
+    })), [plans, repos, openIssues]);
   const needle = q.trim().toLowerCase();
   const shown = all.filter((i) => !needle || `${i.title} ${i.repo} #${i.number}`.toLowerCase().includes(needle));
 
@@ -89,6 +91,8 @@ export function NewWorkbench() {
   const [name, setName] = useState("");
   const [nameEdited, setNameEdited] = useState(false);
   const [startNow, setStartNow] = useState(true);
+  const [creating, setCreating] = useState(false);
+  const live = isLive();
 
   const plan = plans.find((p) => p.id === planId);
   const linkedSetup = plan?.recommended ?? EMPTY;
@@ -116,6 +120,7 @@ export function NewWorkbench() {
   const nameError = !name ? "" : !/^[a-z][a-z0-9-]{0,19}$/.test(name) ? "Lower-case letters, digits and dashes; max 20"
     : existing.includes(name) ? "Already exists" : "";
   const problems = [
+    live && mode === "interactive" && "Interactive workbenches come in Phase 6; create headless ones for now",
     !name && "Give it a name",
     nameError,
     !plan && spec.grants.length === 0 && "Pick at least one repository",
@@ -134,13 +139,16 @@ export function NewWorkbench() {
 
       <form className="form" onSubmit={(e) => {
         e.preventDefault();
-        if (problems.length) return;
-        actions.createWorkbench({
+        if (problems.length || creating) return;
+        setCreating(true);
+        void actions.createWorkbench({
           name, mode, grants: spec.grants, github: "app", allow: spec.hosts, logOnly: !!spec.logOnly,
           credentials: spec.credentials, plan: planId || undefined,
           startIssue: !plan && mode === "headless" && startNow ? issue : undefined,
+        }).then((ok) => {
+          setCreating(false);
+          if (ok) go({ name: "workbench", wb: name, tab: "overview" });
         });
-        go({ name: "workbench", wb: name, tab: "overview" });
       }}>
         <div className="field">
           <span>Mode</span>
@@ -152,7 +160,7 @@ export function NewWorkbench() {
             : "A Remote Control session you drive from the Claude app. Needs a claude.ai login."}</small>
         </div>
 
-        <label className="field">
+        {!live && <label className="field">
           <span>Plan</span>
           <select value={planId} onChange={(e) => (e.target.value ? choosePlan(e.target.value) : setPlanId(""))}>
             <option value="">Standalone: its own setup</option>
@@ -168,7 +176,7 @@ export function NewWorkbench() {
             : mode === "headless"
               ? "You start runs on issues yourself. A plan has one headless workbench; plans that have one can't be picked."
               : "A general-purpose session with its own setup."}</small>
-        </label>
+        </label>}
 
         {!plan && mode === "headless" && (
           <div className="field">
@@ -239,8 +247,8 @@ export function NewWorkbench() {
         {problems.length > 0 && <p className="small muted">{problems[0]}.</p>}
         <div className="actions">
           <a className="btn" href={href({ name: "workbenches" })}>Cancel</a>
-          <button className="btn primary" disabled={problems.length > 0}>
-            {!plan && mode === "headless" && issue && startNow ? <><Icon name="play" size={15} /> Create and run</> : "Create"}
+          <button className="btn primary" disabled={problems.length > 0 || creating}>
+            {creating ? "Creating…" : !plan && mode === "headless" && issue && startNow ? <><Icon name="play" size={15} /> Create and run</> : "Create"}
           </button>
         </div>
       </form>

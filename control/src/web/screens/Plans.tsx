@@ -56,6 +56,22 @@ function progress(p: Plan) {
 }
 
 export function PlanList() {
+  const live = useStore((s) => !!s.live);
+  if (live) {
+    return (
+      <div className="screen">
+        <header className="screen-head"><h1>Plans</h1></header>
+        <Card className="callout">
+          <p className="small">Plans and the scheduler arrive in Phase 5. Until then, start runs on issues from a workbench.</p>
+          <a className="btn" href="?mock#/plans">See the design (mock data)</a>
+        </Card>
+      </div>
+    );
+  }
+  return <PlanListMock />;
+}
+
+function PlanListMock() {
   const plans = useStore((s) => s.plans);
   const usage = useStore((s) => s.usage);
   const unplanned = useStore((s) => s.unplanned.length);

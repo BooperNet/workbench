@@ -22,8 +22,8 @@ except ImportError:  # pragma: no cover - running on the host
     gateway = None
 
 CFG = json.loads(json.dumps(wb.DEFAULT_CONFIG))
-WB = {"name": "t", "mode": "run", "repos": ["BooperNet/hello", "BooperNet/docs"],
-      "allow": ["example.com"], "github": "none", "log_only": False}
+WB = wb.normalize_wb({"name": "t", "mode": "run", "repos": ["BooperNet/hello", "BooperNet/docs"],
+                     "allow": ["example.com"], "github": "none", "log_only": False}, CFG)
 
 
 class Policy(unittest.TestCase):
@@ -48,10 +48,11 @@ class Policy(unittest.TestCase):
     def test_app(self):
         cfg = json.loads(json.dumps(CFG))
         cfg["github"].update(app_id=1, installation_id=2)
-        s = wb.build_policy(cfg, {**WB, "github": "app"})["secrets"][0]
-        self.assertEqual(s["source"]["repositories"], ["hello", "docs"])
-        self.assertNotIn("workflows", s["source"]["permissions"])
-        self.assertNotIn("administration", s["source"]["permissions"])
+        s = wb.build_policy(cfg, wb.normalize_wb({**WB, "github": "app"}, cfg))["secrets"][0]
+        [group] = s["source"]["groups"]
+        self.assertEqual(group["repositories"], ["hello", "docs"])
+        self.assertNotIn("workflows", group["permissions"])
+        self.assertNotIn("administration", group["permissions"])
 
     def test_log_only(self):
         self.assertEqual(wb.build_policy(CFG, {**WB, "log_only": True})["mode"], "log")
@@ -171,3 +172,144 @@ class DefaultGithubRules(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+import os  # noqa: E402
+import tempfile  # noqa: E402
+
+
+def grant(repo, **kw):
+    g = {"repo": repo, "contents": "none", "pullRequests": "none", "issues": "none",
+         "actions": "none", "checks": "none"}
+    g.update(kw)
+    return g
+
+
+class Grants(unittest.TestCase):
+    def test_groups_by_permission_set(self):
+        groups = wb.token_groups([
+            grant("O/hello", contents="write", pullRequests="write", issues="write"),
+            grant("O/docs", issues="read"),
+            grant("O/site", contents="write", pullRequests="write", issues="write"),
+        ])
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(groups[0]["repositories"], ["hello", "site"])
+        self.assertEqual(groups[0]["permissions"],
+                         {"metadata": "read", "contents": "write", "pull_requests": "write",
+                          "issues": "write"})
+        self.assertEqual(groups[1], {"repositories": ["docs"],
+                                     "permissions": {"metadata": "read", "issues": "read"}})
+
+    def test_actions_cannot_be_write(self):
+        with self.assertRaises(wb.WbError):
+            wb.validate_grant(grant("O/x", actions="write"))
+
+    def test_bad_value(self):
+        with self.assertRaises(wb.WbError):
+            wb.validate_grant(grant("O/x", contents="admin"))
+
+    def test_v1_workbench_gets_config_grants(self):
+        w = wb.normalize_wb({"name": "x", "repos": ["O/a"]}, CFG)
+        self.assertEqual(w["grants"][0]["pullRequests"], "write")
+        self.assertEqual(w["grants"][0]["checks"], "read")
+
+
+class WithState(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old = (wb.CREDS_PATH, wb.RULES_PATH)
+        wb.CREDS_PATH = wb.Path(self.tmp.name) / "credentials.json"
+        wb.RULES_PATH = wb.Path(self.tmp.name) / "rules.json"
+        wb.save_creds({
+            "cloudflare-api": {"delivery": "injected", "envVar": "CLOUDFLARE_API_TOKEN",
+                               "hosts": ["api.cloudflare.com"], "header": "Authorization",
+                               "created": "2026-11-28T00:00:00Z"},
+            "db-url": {"delivery": "exposed", "envVar": "DATABASE_URL", "hosts": ["db.example.net"],
+                       "created": "2026-11-28T00:00:00Z"},
+        })
+
+    def tearDown(self):
+        wb.CREDS_PATH, wb.RULES_PATH = self.old
+        self.tmp.cleanup()
+
+    def test_injected_credential_in_policy_and_env(self):
+        w = {**WB, "credentials": [{"name": "cloudflare-api", "envVar": "CF_TOKEN"}]}
+        s = wb.build_policy(CFG, w)["secrets"][-1]
+        self.assertEqual(s["placeholder"], "wb-placeholder-cloudflare-api")
+        self.assertEqual(s["hosts"], ["api.cloudflare.com"])
+        self.assertEqual(s["source"]["path"], "/run/secrets/cred_cloudflare-api")
+        orig = wb.need_secret
+        wb.need_secret = lambda name: None
+        try:
+            env = wb.workbench_env(CFG, w, "run")
+        finally:
+            wb.need_secret = orig
+        self.assertIn("CF_TOKEN=wb-placeholder-cloudflare-api", env)
+        self.assertFalse(any("cloudflare" in a and "--secret" == env[i - 1] for i, a in enumerate(env)))
+
+    def test_exposed_credential_is_env_secret(self):
+        w = {**WB, "credentials": [{"name": "db-url", "envVar": "DATABASE_URL"}]}
+        policy = wb.build_policy(CFG, w)
+        self.assertEqual(len(policy["secrets"]), 0)
+        self.assertIn("db.example.net", policy["allow"])
+        orig = wb.need_secret
+        wb.need_secret = lambda name: None
+        try:
+            env = wb.workbench_env(CFG, w, "run")
+        finally:
+            wb.need_secret = orig
+        i = env.index("--secret")
+        self.assertEqual(env[i + 1], "wb_cred_db-url,type=env,target=DATABASE_URL")
+
+    def test_secret_set_changes_on_rotate(self):
+        w = {**WB, "credentials": [{"name": "cloudflare-api", "envVar": "CF"}]}
+        before = wb.gateway_secret_set(w)
+        creds = wb.load_creds()
+        creds["cloudflare-api"]["rotated"] = "2026-11-29T00:00:00Z"
+        wb.save_creds(creds)
+        self.assertNotEqual(before, wb.gateway_secret_set(w))
+        # Exposed credentials never touch the gateway.
+        self.assertEqual(wb.gateway_secret_set({**WB, "credentials": [{"name": "db-url", "envVar": "X"}]}), "")
+
+    def test_spec_validation(self):
+        w = dict(WB)
+        wb.apply_spec(CFG, w, {"grants": [grant("O/a", contents="read")], "hosts": ["Example.org"],
+                               "credentials": [{"name": "db-url", "envVar": "DATABASE_URL"}]})
+        self.assertEqual(w["repos"], ["O/a"])
+        self.assertEqual(w["allow"], ["example.org"])
+        for bad in ({"grants": []},
+                    {"credentials": [{"name": "nope", "envVar": "X"}]},
+                    {"credentials": [{"name": "db-url", "envVar": "GH_TOKEN"}]},
+                    {"credentials": [{"name": "db-url", "envVar": "HTTPS_PROXY"}]},
+                    {"credentials": [{"name": "db-url", "envVar": "A"}, {"name": "cloudflare-api", "envVar": "A"}]},
+                    {"grants": [grant("O/a"), grant("O/a")]},
+                    {"hosts": ["not a host"]}):
+            with self.subTest(bad=bad), self.assertRaises(wb.WbError):
+                wb.apply_spec(CFG, dict(WB), bad)
+
+    def test_cred_meta(self):
+        m = wb.validate_cred_meta({"envVar": "SENTRY_TOKEN", "hosts": ["*.sentry.io"]})
+        self.assertEqual(m["header"], "Authorization")
+        with self.assertRaises(wb.WbError):
+            wb.validate_cred_meta({"envVar": "X", "hosts": []})  # injected needs hosts
+        with self.assertRaises(wb.WbError):
+            wb.validate_cred_meta({"envVar": "X", "hosts": ["a.com"], "header": "Host"})
+        self.assertNotIn("header", wb.validate_cred_meta({"envVar": "X", "delivery": "exposed"}))
+
+    def test_rules_file_is_the_base(self):
+        wb.write_json(wb.RULES_PATH, {"rules": [{"host": "only.example", "tier": "base"},
+                                                {"host": "lib.example", "tier": "library"}]})
+        allow = wb.build_policy(CFG, WB)["allow"]
+        self.assertIn("only.example", allow)
+        self.assertNotIn("lib.example", allow)
+        self.assertNotIn("api.anthropic.com", allow)
+
+    @unittest.skipIf(gateway is None, "needs mitmproxy")
+    def test_policy_loads_in_gateway(self):
+        cfg = json.loads(json.dumps(CFG))
+        cfg["github"].update(app_id=1, installation_id=2)
+        w = {**WB, "github": "app", "grants": [grant("O/a", contents="write"), grant("O/b", issues="read")],
+             "repos": ["O/a", "O/b"], "credentials": [{"name": "cloudflare-api", "envVar": "CF"}]}
+        p = gateway.Policy.from_dict(wb.build_policy(cfg, w))
+        self.assertEqual(len(p.secrets[0].source.groups), 2)
+        self.assertEqual(p.secrets[1].header, "authorization")
