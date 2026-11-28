@@ -1,7 +1,7 @@
 // Mock data for the UI mockup. Timestamps are relative to page load so the
 // screens always look current.
 import type {
-  AgentRequest, AuditEntry, Credential, Deployment, EgressEntry, KnownHost, ManagedRepo, Plan, PullRequest,
+  AgentRequest, AuditEntry, Credential, Deployment, EgressEntry, ManagedRepo, NetworkRule, Plan, PullRequest,
   RepoGrant, Run, RunEvent, UsageReading, Workbench,
 } from "../shared/types";
 
@@ -64,13 +64,19 @@ export const RESERVED_ENV = [
   "CLAUDE_CODE_OAUTH_TOKEN", "HOME", "PATH", "USER", "SHELL",
 ];
 
-/** Hosts used before by any workbench (approved requests, added by hand, plans). */
-export const KNOWN_HOSTS: KnownHost[] = [
-  { host: "cdn.jsdelivr.net", lastUsed: ago(60 * 4), usedBy: ["remote"], source: "approved request" },
-  { host: "boopernet-auth.cloudflareaccess.com", lastUsed: ago(60 * 20), usedBy: ["cp"], source: "plan" },
-  { host: "playwright.azureedge.net", lastUsed: ago(60 * 24 * 3), usedBy: ["remote"], source: "approved request" },
-  { host: "proxy.golang.org", lastUsed: ago(60 * 24 * 9), usedBy: ["scratch"], source: "added by you" },
-  { host: "api.cloudflare.com", lastUsed: ago(60 * 24 * 12), usedBy: ["scratch"], source: "added by you" },
+/** Network rules: the base every workbench gets, and the opt-in library. */
+export const NETWORK_RULES: NetworkRule[] = [
+  ...BASE_ALLOW.map((host): NetworkRule => ({
+    host, tier: "base", source: "default", created: ago(60 * 24 * 40),
+    note: host.includes("anthropic") || host.includes("claude") ? "Claude Code and Remote Control"
+      : host.includes("github") ? "Git, gh and release downloads"
+      : host.includes("npm") ? "npm packages" : "Python packages",
+  })),
+  { host: "cdn.jsdelivr.net", tier: "library", source: "approved request", created: ago(60 * 4), lastUsed: ago(60 * 4), note: "Playwright postinstall" },
+  { host: "boopernet-auth.cloudflareaccess.com", tier: "library", source: "plan", created: ago(60 * 24 * 2), lastUsed: ago(60 * 20), note: "Access JWKS for JWT tests" },
+  { host: "playwright.azureedge.net", tier: "library", source: "approved request", created: ago(60 * 24 * 3), lastUsed: ago(60 * 24 * 3), note: "Playwright browser downloads" },
+  { host: "proxy.golang.org", tier: "library", source: "added by you", created: ago(60 * 24 * 9), lastUsed: ago(60 * 24 * 9) },
+  { host: "api.cloudflare.com", tier: "library", source: "added by you", created: ago(60 * 24 * 12), lastUsed: ago(60 * 24 * 12), note: "Cloudflare API (credential cloudflare-api)" },
 ];
 
 export const OPEN_ISSUES: Record<string, { number: number; title: string }[]> = {

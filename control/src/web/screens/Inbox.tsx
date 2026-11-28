@@ -77,7 +77,7 @@ function SecretEffect({ r }: { r: Extract<AgentRequest, { kind: "secret" }> }) {
     return (
       <div className="field">
         <span>Not stored yet</span>
-        <small className="warn-text">No credential named {r.name} exists. Store a narrowly scoped one under Workbenches → {r.workbench} → Credentials, then approve.</small>
+        <small className="warn-text">No credential named {r.name} exists. Store a narrowly scoped one in <a href={href({ name: "access", tab: "credentials" })}>Access → Credentials</a>, then approve.</small>
       </div>
     );
   }

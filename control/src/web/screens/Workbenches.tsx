@@ -2,12 +2,13 @@ import { useMemo, useState } from "react";
 import type { Run, Workbench } from "../../shared/types";
 import { CredentialList } from "../components/CredentialList";
 import { EgressList } from "../components/EgressList";
+import { HostChecklist } from "../components/HostChecklist";
 import { RunPill, runLabel, WorkbenchPill } from "../components/status";
 import { Card, Empty, Icon, KeyVal, Pill, Section, Segmented, Sheet } from "../components/ui";
 export { NewWorkbench } from "./NewWorkbench";
-import { duration, relTime, shortRepo, tokens, validHost } from "../format";
+import { duration, relTime, shortRepo, tokens } from "../format";
 import { summary, tokenGroups } from "../grants";
-import { BASE_ALLOW, OPEN_ISSUES } from "../mock";
+import { OPEN_ISSUES } from "../mock";
 import { go, href, type Route } from "../router";
 import { actions, useStore } from "../store";
 
@@ -61,7 +62,7 @@ export function WorkbenchList() {
 }
 
 function Tabs({ wb, tab }: { wb: string; tab: Extract<Route, { name: "workbench" }>["tab"] }) {
-  const tabs = [["overview", "Overview"], ["runs", "Runs"], ["network", "Network"], ["credentials", "Credentials"], ["settings", "Settings"]] as const;
+  const tabs = [["overview", "Overview"], ["runs", "Runs"], ["settings", "Settings"]] as const;
   return (
     <nav className="tabs" aria-label="Workbench sections">
       {tabs.map(([t, label]) => (
@@ -101,8 +102,6 @@ export function WorkbenchDetail({ name, tab }: { name: string; tab: Extract<Rout
       <Tabs wb={w.name} tab={tab} />
       {tab === "overview" && <Overview w={w} runs={runs} current={current} />}
       {tab === "runs" && <RunList runs={runs} />}
-      {tab === "network" && <Network w={w} />}
-      {tab === "credentials" && <Credentials w={w} />}
       {tab === "settings" && <Settings w={w} />}
       <Sheet open={runSheet} title={`Run an issue in ${w.name}`} onClose={() => setRunSheet(false)}>
         <RunIssueForm w={w} onDone={() => setRunSheet(false)} />
@@ -174,65 +173,37 @@ function RunList({ runs }: { runs: Run[] }) {
   );
 }
 
-function Network({ w }: { w: Workbench }) {
-  const egress = useStore((s) => s.egress.filter((e) => e.workbench === w.name));
-  const [host, setHost] = useState("");
-  const [showBase, setShowBase] = useState(false);
-  const h = host.trim().toLowerCase();
-  const valid = validHost(h);
-  return (
-    <>
-      <Section title="Allowlist" action={w.logOnly ? <Pill tone="warn">log-only: everything allowed</Pill> : <Pill tone="ok">enforcing</Pill>}>
-        <form className="row gap-s" onSubmit={(e) => { e.preventDefault(); if (valid) { actions.allowHost(w.name, h); setHost(""); } }}>
-          <input className="mono grow" placeholder="host.example.com or *.example.com" value={host}
-            onChange={(e) => setHost(e.target.value)} autoCapitalize="off" autoCorrect="off" spellCheck={false}
-            aria-label="Host to allow" />
-          <button className="btn primary" disabled={!valid}>Allow</button>
-        </form>
-        <ul className="list">
-          {w.allow.length === 0 && <li className="list-row muted small">No extra hosts beyond the shared base.</li>}
-          {w.allow.map((a) => (
-            <li key={a.host} className="list-row">
-              <Icon name="globe" size={15} />
-              <span className="mono grow ellipsis">{a.host}</span>
-              <span className="muted tiny nowrap">{a.addedBy === "request" ? "by request" : "by you"}{a.expires && ` · ${relTime(a.expires)}`}</span>
-              <button className="icon-btn" aria-label={`Remove ${a.host}`} onClick={() => actions.removeHost(w.name, a.host)}>
-                <Icon name="x" size={15} />
-              </button>
-            </li>
-          ))}
-        </ul>
-        <button className="link small" onClick={() => setShowBase(!showBase)}>
-          {showBase ? "Hide" : "Show"} shared base ({BASE_ALLOW.length} hosts)
-        </button>
-        {showBase && <div className="base-hosts mono tiny">{BASE_ALLOW.join(" · ")}</div>}
-        <p className="fine">Changes reach the gateway within a second, without restarting the workbench. GitHub hosts are decrypted for credential injection; everything else passes through.</p>
-      </Section>
-      <Section title="Egress" action={<a className="link" href={href({ name: "activity", tab: "egress" })}>All workbenches</a>}>
-        <EgressList entries={egress} />
-      </Section>
-    </>
-  );
-}
-
-function Credentials({ w }: { w: Workbench }) {
-  return (
-    <Section title="Credentials">
-      <CredentialList selected={w.credentials} github={w.github !== "none"}
-        onToggle={(c, on) => (on ? actions.attachCredential(w.name, c.name, c.envVar) : actions.detachCredential(w.name, c.name))}
-        onEnv={(n, v) => actions.renameCredentialEnv(w.name, n, v)} />
-      <p className="fine">
-        The gateway's injection changes immediately. Environment variables reach {w.mode === "run" ? "the next run" : "the workbench after a restart (Settings → Stop, then Start)"}.
-        Detaching an injected credential makes its placeholder worthless at once.
-      </p>
-    </Section>
-  );
-}
-
 function Settings({ w }: { w: Workbench }) {
+  const egress = useStore((s) => s.egress.filter((e) => e.workbench === w.name));
+  const creds = useStore((s) => s.credentials);
   const [confirm, setConfirm] = useState("");
+  const locked = new Map<string, string>();
+  for (const c of creds) {
+    if (w.credentials.some((b) => b.name === c.name)) c.hosts.forEach((h) => { if (!locked.has(h)) locked.set(h, c.name); });
+  }
   return (
     <>
+      <Section title="Network" action={w.logOnly ? <Pill tone="warn">log-only: everything allowed</Pill> : <Pill tone="ok">enforcing</Pill>}>
+        <HostChecklist selected={w.allow.map((a) => a.host)} entries={w.allow} locked={locked}
+          onToggle={(h, on) => (on ? actions.allowHost(w.name, h) : actions.disallowHost(w.name, h))}
+          onAdd={(h) => actions.allowHost(w.name, h)} />
+        <p className="fine">Changes reach the gateway within a second, without restarting the workbench.</p>
+      </Section>
+
+      <Section title="Recent egress" action={<a className="link" href={href({ name: "activity", tab: "egress" })}>All</a>}>
+        <EgressList entries={egress.slice(0, 5)} />
+      </Section>
+
+      <Section title="Credentials">
+        <CredentialList selected={w.credentials} github={w.github !== "none"}
+          onToggle={(c, on) => (on ? actions.attachCredential(w.name, c.name, c.envVar) : actions.detachCredential(w.name, c.name))}
+          onEnv={(n, v) => actions.renameCredentialEnv(w.name, n, v)} />
+        <p className="fine">
+          Injection changes immediately. Environment variables reach {w.mode === "run" ? "the next run" : "the workbench after a restart (Stop, then Start below)"}.
+          Detaching an injected credential makes its placeholder worthless at once.
+        </p>
+      </Section>
+
       <Section title="Gateway">
         <div className="setting">
           <div><strong>Log-only mode</strong><p className="muted small">Allow everything and record it, to measure what a workload needs. Turn off before real work.</p></div>
@@ -241,6 +212,7 @@ function Settings({ w }: { w: Workbench }) {
             options={[{ value: "enforce", label: "Enforce" }, { value: "log", label: "Log only" }]} />
         </div>
       </Section>
+
       <Section title="Resources">
         <KeyVal items={[
           ["Memory", `${w.memoryMb} MB per ${w.mode === "rc" ? "container" : "run"}`],
@@ -254,6 +226,7 @@ function Settings({ w }: { w: Workbench }) {
             : <button className="btn" onClick={() => actions.setPower(w.name, false)}><Icon name="stop" size={15} /> Stop</button>}
         </div>
       </Section>
+
       <Section title="Destroy">
         <p className="muted small">Removes containers, volumes and networks. Run logs and the egress log are archived.</p>
         <div className="row gap-s">

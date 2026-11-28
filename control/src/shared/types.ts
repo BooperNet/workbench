@@ -46,6 +46,7 @@ export interface Credential {
   /** What the credential itself can do (set where it was created). */
   scope: string;
   created: Iso;
+  rotated?: Iso;
   lastUsed?: Iso;
   usedBy: string[];
 }
@@ -76,11 +77,18 @@ export interface ManagedRepo {
   excluded?: string;
 }
 
-export interface KnownHost {
-  host: string;
-  lastUsed: Iso;
-  usedBy: string[]; // workbench names
-  source: "approved request" | "added by you" | "plan";
+/**
+ * A network rule. Base rules apply to every workbench; library rules are
+ * hosts a workbench can opt into (and that the create form offers).
+ * Which workbenches use a library rule is derived from their allowlists.
+ */
+export interface NetworkRule {
+  host: string; // "example.com" or "*.example.com"
+  tier: "base" | "library";
+  note?: string;
+  source: "default" | "approved request" | "added by you" | "plan";
+  created: Iso;
+  lastUsed?: Iso;
 }
 
 export interface Workbench {

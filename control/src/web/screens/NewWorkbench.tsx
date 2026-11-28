@@ -1,17 +1,18 @@
 import { useMemo, useState } from "react";
 import type { Access, ManagedRepo, Plan, RepoGrant, Scope, WorkbenchMode, WorkbenchSpec } from "../../shared/types";
 import { CredentialList } from "../components/CredentialList";
+import { HostChecklist } from "../components/HostChecklist";
 import { IssuePill } from "../components/status";
 import { credentialHosts } from "../credentials";
 import { Card, Icon, Pill, Section, Segmented } from "../components/ui";
-import { relTime, shortRepo, validHost } from "../format";
+import { shortRepo } from "../format";
 import {
   grantFor, grantWarnings, PRESETS, presetOf, recommendation, SCOPE_LABEL, sameSpec, setAccess, summary,
   tokenGroups, WRITABLE, type Preset,
 } from "../grants";
-import { BASE_ALLOW, KNOWN_HOSTS, MANAGED_REPOS, OPEN_ISSUES } from "../mock";
+import { MANAGED_REPOS, OPEN_ISSUES } from "../mock";
 import { go, href } from "../router";
-import { actions, useStore } from "../store";
+import { actions, baseHosts, useStore } from "../store";
 
 interface IssueRef { repo: string; number: number; title: string }
 
@@ -157,60 +158,6 @@ function RepoRow({ meta, grant, issueRepo, recommended, onChange }: {
 
 // --- Hosts --------------------------------------------------------------------
 
-function HostList({ selected, recommended, extra, locked, onToggle, onAdd }: {
-  selected: string[]; recommended: string[]; extra: string[];
-  /** host -> credential name, for hosts a credential brings with it */
-  locked: Map<string, string>;
-  onToggle: (h: string, on: boolean) => void; onAdd: (h: string) => void;
-}) {
-  const [input, setInput] = useState("");
-  const [showBase, setShowBase] = useState(false);
-  const h = input.trim().toLowerCase();
-  const valid = validHost(h) && !BASE_ALLOW.includes(h);
-  const add = () => { if (valid) { onAdd(h); setInput(""); } };
-  const known = new Map(KNOWN_HOSTS.map((k) => [k.host, k]));
-  const rows = [...new Set([...locked.keys(), ...recommended, ...selected, ...extra, ...KNOWN_HOSTS.map((k) => k.host)])];
-  return (
-    <>
-      <ul className="list hosts">
-        {rows.map((host) => {
-          const k = known.get(host);
-          const via = locked.get(host);
-          const on = !!via || selected.includes(host);
-          return (
-            <li key={host}>
-              <label className="list-row">
-                <input type="checkbox" checked={on} disabled={!!via} onChange={(e) => onToggle(host, e.target.checked)} />
-                <span className="grow">
-                  <span className="mono host">{host}</span>
-                  <span className="tiny muted">
-                    {via && <span className="accent-text">via credential {via} · </span>}
-                    {recommended.includes(host) && <span className="accent-text">recommended by plan · </span>}
-                    {k ? <>{k.source} · {k.usedBy.join(", ")} · {relTime(k.lastUsed)}</> : extra.includes(host) ? "new" : ""}
-                  </span>
-                </span>
-              </label>
-            </li>
-          );
-        })}
-      </ul>
-      {/* Not a <form>: this sits inside the create form. */}
-      <div className="row gap-s">
-        <input className="mono grow" placeholder="add host or *.domain" value={input} onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); add(); } }}
-          autoCapitalize="off" autoCorrect="off" spellCheck={false} aria-label="New host" enterKeyHint="done" />
-        <button type="button" className="btn" disabled={!valid} onClick={add}><Icon name="plus" size={15} /> Add</button>
-      </div>
-      {h && !validHost(h) && <small className="error">Not a host name or *.domain pattern.</small>}
-      {h && BASE_ALLOW.includes(h) && <small className="muted">Already in the shared base.</small>}
-      <button type="button" className="link small" onClick={() => setShowBase(!showBase)}>
-        {showBase ? "Hide" : "Always on:"} shared base of {BASE_ALLOW.length} hosts (Anthropic, GitHub, npm, PyPI)
-      </button>
-      {showBase && <div className="base-hosts mono tiny">{BASE_ALLOW.join(" · ")}</div>}
-    </>
-  );
-}
-
 // --- Screen ---------------------------------------------------------------------
 
 export function NewWorkbench() {
@@ -266,6 +213,7 @@ export function NewWorkbench() {
     issueRepoMissing && "Include the issue's repository",
   ].filter(Boolean) as string[];
   const tokens = tokenGroups(spec.grants);
+  const base = useStore(baseHosts);
   const allCreds = useStore((s) => s.credentials);
   const locked = new Map<string, string>();
   for (const c of allCreds) {
@@ -363,7 +311,7 @@ export function NewWorkbench() {
         </Section>
 
         <Section title="Network">
-          <HostList selected={spec.hosts} recommended={rec?.spec.hosts ?? []} extra={extraHosts} locked={locked}
+          <HostChecklist selected={spec.hosts} recommended={rec?.spec.hosts ?? []} extra={extraHosts} locked={locked}
             onToggle={(h, on) => setSpec({ ...spec, hosts: on ? [...spec.hosts, h] : spec.hosts.filter((x) => x !== h) })}
             onAdd={(h) => { setExtraHosts((x) => (x.includes(h) ? x : [...x, h])); if (!spec.hosts.includes(h)) setSpec({ ...spec, hosts: [...spec.hosts, h] }); }} />
           <label className="setting">
@@ -382,7 +330,7 @@ export function NewWorkbench() {
         <Card className="summary">
           <p className="small muted">Will create</p>
           <ul className="tiny plain summary-list">
-            <li><span className="mono">wb-{name || "…"}</span> internal network, gateway {spec.logOnly ? "log-only" : "enforcing"}, {BASE_ALLOW.length + spec.hosts.length + credHostCount} hosts</li>
+            <li><span className="mono">wb-{name || "…"}</span> internal network, gateway {spec.logOnly ? "log-only" : "enforcing"}, {base.length + spec.hosts.length + credHostCount} hosts</li>
             {tokens.map((t) => (
               <li key={t.key}>Token: {t.repos.map(shortRepo).join(", ")} — {summary({ repo: "", ...t.grant })}</li>
             ))}

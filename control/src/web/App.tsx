@@ -1,6 +1,7 @@
 import { useCallback, useEffect } from "react";
 import { Icon, Toast } from "./components/ui";
 import { href, useRoute, type Route } from "./router";
+import { Access, CredentialDetail } from "./screens/Access";
 import { Activity } from "./screens/Activity";
 import { Inbox } from "./screens/Inbox";
 import { LoginConsole } from "./screens/LoginConsole";
@@ -13,6 +14,7 @@ const NAV = [
   { key: "inbox", label: "Inbox", icon: "inbox", to: { name: "inbox" } },
   { key: "workbenches", label: "Workbenches", icon: "bench", to: { name: "workbenches" } },
   { key: "plans", label: "Plans", icon: "plan", to: { name: "plans" } },
+  { key: "access", label: "Access", icon: "shield", to: { name: "access", tab: "network" } },
   { key: "activity", label: "Activity", icon: "activity", to: { name: "activity", tab: "audit" } },
 ] as const satisfies readonly { key: string; label: string; icon: string; to: Route }[];
 
@@ -21,6 +23,7 @@ function section(r: Route): (typeof NAV)[number]["key"] {
     case "inbox": return "inbox";
     case "plans": case "plan": return "plans";
     case "activity": return "activity";
+    case "access": case "credential": return "access";
     default: return "workbenches";
   }
 }
@@ -36,6 +39,8 @@ function Screen({ route }: { route: Route }) {
     case "plan": return <PlanDetail id={route.id} />;
     case "activity": return <Activity tab={route.tab} />;
     case "console": return <LoginConsole wb={route.wb} />;
+    case "access": return <Access tab={route.tab} />;
+    case "credential": return <CredentialDetail id={route.id} />;
   }
 }
 

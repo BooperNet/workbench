@@ -19,10 +19,12 @@ npm run build      # dist/web
 | `#/inbox` | Everything waiting on you: agent requests (egress, credential, repo), blocked runs to answer, pending deployments, PRs to approve and merge |
 | `#/workbenches` | Workbench list |
 | `#/workbenches/new` | Create form: pick the issue (run mode), repos with per-repo permissions, extra hosts from a checklist of previously used ones, log-only. A plan's recommended setup fills the form and can be changed or reset |
-| `#/workbenches/<name>[/runs\|/network\|/credentials\|/settings]` | Overview, runs, live allowlist and egress, attached credentials, gateway mode, stop/start/destroy |
+| `#/workbenches/<name>[/runs\|/settings]` | Overview, runs; settings holds what this workbench uses (host checklist, recent egress, credential checklist), gateway mode, stop/start/destroy |
 | `#/runs/<id>` | Live run log (agent text, tool calls, gateway decisions), outcome, usage against the estimate, resume |
 | `#/plans`, `#/plans/<id>` | Plans from GitHub issues: dependency order, estimates and actuals, scheduler pause/resume, quota and interactive reserve |
 | `#/activity/audit`, `#/activity/egress` | Append-only audit log; egress across workbenches (denied, credential used) |
+| `#/access/network` | Network rules: the base hosts every workbench gets, and the opt-in library. Add, edit (host, note, tier), delete; renames and deletes apply to every workbench using the rule |
+| `#/access/credentials[/<name>]` | Stored credentials: who uses them under which variable; edit hosts, header, scope, delivery and default variable; replace the value (write-only); detach; delete |
 | `#/console/<name>` | Login console for interactive workbenches: runs only `claude auth login` and the Remote Control prompt |
 
 Below 900 px there's a bottom tab bar; above it, a sidebar.

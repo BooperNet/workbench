@@ -5,12 +5,14 @@ export type Route =
   | { name: "inbox" }
   | { name: "workbenches" }
   | { name: "new-workbench" }
-  | { name: "workbench"; wb: string; tab: "overview" | "runs" | "network" | "credentials" | "settings" }
+  | { name: "workbench"; wb: string; tab: "overview" | "runs" | "settings" }
   | { name: "run"; id: string }
   | { name: "plans" }
   | { name: "plan"; id: string }
   | { name: "activity"; tab: "audit" | "egress" }
-  | { name: "console"; wb: string };
+  | { name: "console"; wb: string }
+  | { name: "access"; tab: "network" | "credentials" }
+  | { name: "credential"; id: string };
 
 export function parse(hash: string): Route {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
@@ -19,7 +21,8 @@ export function parse(hash: string): Route {
     case "workbenches":
       if (b === "new") return { name: "new-workbench" };
       if (b) {
-        const tab = c === "runs" || c === "network" || c === "credentials" || c === "settings" ? c : "overview";
+        // network/credentials were tabs once; they live in settings now.
+        const tab = c === "runs" ? "runs" : c === "settings" || c === "network" || c === "credentials" ? "settings" : "overview";
         return { name: "workbench", wb: b, tab };
       }
       return { name: "workbenches" };
@@ -31,6 +34,9 @@ export function parse(hash: string): Route {
       return { name: "activity", tab: b === "egress" ? "egress" : "audit" };
     case "console":
       return b ? { name: "console", wb: b } : { name: "workbenches" };
+    case "access":
+      if (b === "credentials" && c) return { name: "credential", id: c };
+      return { name: "access", tab: b === "credentials" ? "credentials" : "network" };
     default:
       return { name: "inbox" };
   }
@@ -47,6 +53,8 @@ export function href(r: Route): string {
     case "plan": return `#/plans/${encodeURIComponent(r.id)}`;
     case "activity": return `#/activity/${r.tab}`;
     case "console": return `#/console/${encodeURIComponent(r.wb)}`;
+    case "access": return `#/access/${r.tab}`;
+    case "credential": return `#/access/credentials/${encodeURIComponent(r.id)}`;
   }
 }
 

@@ -72,13 +72,15 @@ describe("router", () => {
   it("round-trips routes", () => {
     for (const r of [
       { name: "inbox" }, { name: "workbenches" }, { name: "new-workbench" },
-      { name: "workbench", wb: "cp", tab: "network" }, { name: "workbench", wb: "cp", tab: "overview" },
+      { name: "workbench", wb: "cp", tab: "settings" }, { name: "workbench", wb: "cp", tab: "overview" },
+      { name: "access", tab: "network" }, { name: "access", tab: "credentials" }, { name: "credential", id: "sentry" },
       { name: "run", id: "r-104" }, { name: "plan", id: "pl-1" }, { name: "activity", tab: "egress" },
       { name: "console", wb: "pair" },
     ] as const) {
       expect(parse(href(r))).toEqual(r);
     }
     expect(parse("#/nonsense")).toEqual({ name: "inbox" });
+    expect(parse("#/workbenches/cp/network")).toEqual({ name: "workbench", wb: "cp", tab: "settings" });
   });
 });
 

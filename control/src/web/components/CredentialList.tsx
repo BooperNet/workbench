@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { Credential, CredentialBinding } from "../../shared/types";
 import { envValue, envVarError, placeholder } from "../credentials";
 import { relTime, validHost } from "../format";
+import { href } from "../router";
 import { actions, useStore } from "../store";
 import { Icon, Pill, Segmented, Sheet } from "./ui";
 
@@ -42,7 +43,10 @@ export function CredentialList({ selected, recommended = [], onToggle, onEnv, gi
           );
         })}
       </ul>
-      <button type="button" className="btn" onClick={() => setSheet(true)}><Icon name="plus" size={15} /> New credential</button>
+      <div className="row between gap-s wrap">
+        <button type="button" className="btn" onClick={() => setSheet(true)}><Icon name="plus" size={15} /> New credential</button>
+        <a className="small" href={href({ name: "access", tab: "credentials" })}>Manage credentials</a>
+      </div>
       <Sheet open={sheet} title="New credential" onClose={() => setSheet(false)}>
         <NewCredentialForm onDone={(c) => { setSheet(false); if (c) onToggle(c, true); }} />
       </Sheet>
