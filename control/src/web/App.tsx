@@ -5,7 +5,9 @@ import { Access, CredentialDetail } from "./screens/Access";
 import { Activity } from "./screens/Activity";
 import { Inbox } from "./screens/Inbox";
 import { LoginConsole } from "./screens/LoginConsole";
-import { PlanDetail, PlanList } from "./screens/Plans";
+import { IssueDetail } from "./screens/Issue";
+import { NewPlan, PlanSettings } from "./screens/PlanEdit";
+import { PlanDetail, PlanList, Unplanned } from "./screens/Plans";
 import { RunDetail } from "./screens/RunDetail";
 import { NewWorkbench, WorkbenchDetail, WorkbenchList } from "./screens/Workbenches";
 import { actions, inboxCount, resetState, useStore } from "./store";
@@ -21,7 +23,7 @@ const NAV = [
 function section(r: Route): (typeof NAV)[number]["key"] {
   switch (r.name) {
     case "inbox": return "inbox";
-    case "plans": case "plan": return "plans";
+    case "plans": case "plan": case "issue": case "unplanned": case "new-plan": case "plan-settings": return "plans";
     case "activity": return "activity";
     case "access": case "credential": return "access";
     default: return "workbenches";
@@ -33,14 +35,18 @@ function Screen({ route }: { route: Route }) {
     case "inbox": return <Inbox />;
     case "workbenches": return <WorkbenchList />;
     case "new-workbench": return <NewWorkbench />;
-    case "workbench": return <WorkbenchDetail name={route.wb} tab={route.tab} />;
-    case "run": return <RunDetail id={route.id} />;
+    case "workbench": return <WorkbenchDetail key={route.wb} name={route.wb} tab={route.tab} />;
+    case "run": return <RunDetail key={route.id} id={route.id} />;
     case "plans": return <PlanList />;
-    case "plan": return <PlanDetail id={route.id} />;
+    case "plan": return <PlanDetail key={route.id} id={route.id} />;
+    case "issue": return <IssueDetail key={`${route.plan}#${route.number}`} planId={route.plan} number={route.number} />;
+    case "unplanned": return <Unplanned />;
+    case "new-plan": return <NewPlan />;
+    case "plan-settings": return <PlanSettings key={route.id} id={route.id} />;
     case "activity": return <Activity tab={route.tab} />;
-    case "console": return <LoginConsole wb={route.wb} />;
+    case "console": return <LoginConsole key={route.wb} wb={route.wb} />;
     case "access": return <Access tab={route.tab} />;
-    case "credential": return <CredentialDetail id={route.id} />;
+    case "credential": return <CredentialDetail key={route.id} id={route.id} />;
   }
 }
 

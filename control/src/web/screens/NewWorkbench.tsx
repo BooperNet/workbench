@@ -1,22 +1,17 @@
 import { useMemo, useState } from "react";
-import type { Access, ManagedRepo, Plan, RepoGrant, Scope, WorkbenchMode, WorkbenchSpec } from "../../shared/types";
-import { CredentialList } from "../components/CredentialList";
-import { HostChecklist } from "../components/HostChecklist";
+import type { Plan, WorkbenchMode, WorkbenchSpec } from "../../shared/types";
+import { SetupEditor } from "../components/SetupEditor";
 import { IssuePill } from "../components/status";
 import { credentialHosts } from "../credentials";
-import { Card, Icon, Pill, Section, Segmented } from "../components/ui";
+import { Card, Icon, Pill, Segmented } from "../components/ui";
 import { shortRepo } from "../format";
-import {
-  grantFor, grantWarnings, PRESETS, presetOf, recommendation, SCOPE_LABEL, sameSpec, setAccess, summary,
-  tokenGroups, WRITABLE, type Preset,
-} from "../grants";
+import { recommendation, sameSpec, summary, tokenGroups } from "../grants";
 import { MANAGED_REPOS, OPEN_ISSUES } from "../mock";
 import { go, href } from "../router";
 import { actions, baseHosts, useStore } from "../store";
 
 interface IssueRef { repo: string; number: number; title: string }
 
-const SCOPES: Scope[] = ["contents", "pullRequests", "issues", "actions", "checks"];
 const EMPTY: WorkbenchSpec = { grants: [], hosts: [], credentials: [], logOnly: false };
 
 // --- Issue picker ----------------------------------------------------------------
@@ -76,88 +71,6 @@ function IssuePicker({ plans, value, onPick }: { plans: Plan[]; value?: IssueRef
   );
 }
 
-// --- Repo + permission rows ---------------------------------------------------------
-
-function AccessControl({ scope, value, onChange }: { scope: Scope; value: Access; onChange: (a: Access) => void }) {
-  const opts: { value: Access; label: string }[] = [{ value: "none", label: "None" }, { value: "read", label: "Read" }];
-  if (WRITABLE[scope]) opts.push({ value: "write", label: "Write" });
-  return (
-    <div className="scope-row">
-      <span className="small">{SCOPE_LABEL[scope]}</span>
-      <Segmented label={`${SCOPE_LABEL[scope]} access`} value={value} onChange={onChange} options={opts} />
-    </div>
-  );
-}
-
-function RepoRow({ meta, grant, issueRepo, recommended, onChange }: {
-  meta: ManagedRepo; grant?: RepoGrant; issueRepo: boolean; recommended?: RepoGrant;
-  onChange: (g: RepoGrant | undefined) => void;
-}) {
-  const [details, setDetails] = useState(false);
-  const on = !!grant;
-  const preset = grant ? presetOf(grant) : "work";
-  const showDetails = on && (details || preset === "custom");
-  const warns = grant ? grantWarnings(grant, meta) : [];
-  if (issueRepo && !on) warns.push("This is the issue's repo; the run needs it.");
-
-  if (meta.excluded) {
-    return (
-      <li className="repo-row disabled">
-        <div className="repo-head">
-          <input type="checkbox" disabled aria-label={`${meta.repo} (excluded)`} />
-          <div className="grow"><span className="mono">{shortRepo(meta.repo)}</span>
-            <div className="tiny muted">{meta.excluded}</div></div>
-        </div>
-      </li>
-    );
-  }
-  return (
-    <li className={`repo-row${on ? " on" : ""}`}>
-      <label className="repo-head">
-        <input type="checkbox" checked={on}
-          onChange={(e) => onChange(e.target.checked ? (recommended ?? grantFor(meta.repo)) : undefined)} />
-        <div className="grow">
-          <div className="row gap-s wrap">
-            <span className="mono repo-name">{shortRepo(meta.repo)}</span>
-            {meta.private ? <Pill>private</Pill> : <Pill>public</Pill>}
-            {issueRepo && <Pill tone="accent">issue</Pill>}
-          </div>
-          <div className="tiny muted">{on ? summary(grant!) : meta.description}</div>
-        </div>
-      </label>
-      {on && (
-        <div className="repo-body">
-          <Segmented<Preset> label={`${meta.repo} access`} value={preset}
-            onChange={(p) => {
-              if (p === "custom") { setDetails(true); return; }
-              onChange(grantFor(meta.repo, p));
-              setDetails(false);
-            }}
-            options={[
-              { value: "read", label: "Read" },
-              { value: "work", label: "Read & write" },
-              { value: "custom", label: "Custom" },
-            ]} />
-          {preset !== "custom" && !details && <p className="tiny muted">{PRESETS[preset].hint}.</p>}
-          {showDetails && (
-            <div className="scopes">
-              {SCOPES.map((s) => (
-                <AccessControl key={s} scope={s} value={grant![s]} onChange={(a) => onChange(setAccess(grant!, s, a))} />
-              ))}
-              <p className="tiny muted">Actions and checks are read-only: re-running workflows is yours.</p>
-            </div>
-          )}
-          {!showDetails && <button type="button" className="link tiny" onClick={() => setDetails(true)}>Show each permission</button>}
-          {warns.map((w) => <p key={w} className="warn-line"><Icon name="alert" size={13} /> {w}</p>)}
-        </div>
-      )}
-      {!on && issueRepo && <p className="warn-line repo-warn"><Icon name="alert" size={13} /> {warns[0]}</p>}
-    </li>
-  );
-}
-
-// --- Hosts --------------------------------------------------------------------
-
 // --- Screen ---------------------------------------------------------------------
 
 export function NewWorkbench() {
@@ -169,7 +82,6 @@ export function NewWorkbench() {
   const [spec, setSpec] = useState<WorkbenchSpec>(EMPTY);
   const [name, setName] = useState("");
   const [nameEdited, setNameEdited] = useState(false);
-  const [extraHosts, setExtraHosts] = useState<string[]>([]);
   const [startNow, setStartNow] = useState(true);
 
   // What the plan (or the issue alone) recommends.
@@ -195,12 +107,6 @@ export function NewWorkbench() {
 
   const changed = rec ? !sameSpec(spec, rec.spec) : false;
   const grantOf = (repo: string) => spec.grants.find((g) => g.repo === repo);
-  const setGrant = (repo: string, g: RepoGrant | undefined) => {
-    const rest = spec.grants.filter((x) => x.repo !== repo);
-    const order = MANAGED_REPOS.map((m) => m.repo);
-    const grants = g ? [...rest, g].sort((a, b) => order.indexOf(a.repo) - order.indexOf(b.repo)) : rest;
-    setSpec({ ...spec, grants });
-  };
 
   const nameError = !name ? "" : !/^[a-z][a-z0-9-]{0,19}$/.test(name) ? "Lower-case letters, digits and dashes; max 20"
     : existing.includes(name) ? "Already exists" : "";
@@ -274,7 +180,7 @@ export function NewWorkbench() {
               {changed && <button type="button" className="link small" onClick={() => apply(rec.spec)}>Reset</button>}
             </div>
             <p className="tiny muted">
-              From the plan's <span className="mono">workbench</span> block in GitHub{rec.source.issue?.recommended ? `, plus #${rec.source.issue.number}'s additions` : ""}. Everything below can be changed.
+              The plan's setup, stored in the control plane{rec.source.issue?.recommended ? `, plus #${rec.source.issue.number}'s additions` : ""}. Everything below can be changed.
             </p>
           </Card>
         )}
@@ -286,39 +192,8 @@ export function NewWorkbench() {
           {nameError && <small className="error">{nameError}</small>}
         </label>
 
-        <Section title="Repositories and access">
-          <ul className="repos">
-            {MANAGED_REPOS.map((m) => (
-              <RepoRow key={m.repo} meta={m} grant={grantOf(m.repo)} issueRepo={mode === "run" && issue?.repo === m.repo}
-                recommended={rec?.spec.grants.find((g) => g.repo === m.repo)}
-                onChange={(g) => setGrant(m.repo, g)} />
-            ))}
-          </ul>
-          <p className="fine">Only repos the GitHub App is installed on. Merging, settings, secrets, workflow runs, deployments and pushes to main are never allowed, whatever is picked here.</p>
-        </Section>
-
-        <Section title="Credentials">
-          <CredentialList selected={spec.credentials} recommended={rec?.spec.credentials.map((c) => c.name) ?? []}
-            onToggle={(c, on) => setSpec((s) => ({
-              ...s,
-              credentials: on
-                ? [...s.credentials.filter((x) => x.name !== c.name),
-                   rec?.spec.credentials.find((x) => x.name === c.name) ?? { name: c.name, envVar: c.envVar }]
-                : s.credentials.filter((x) => x.name !== c.name),
-            }))}
-            onEnv={(n, envVar) => setSpec((s) => ({ ...s, credentials: s.credentials.map((x) => (x.name === n ? { ...x, envVar } : x)) }))} />
-          <p className="fine">Each one becomes an environment variable. Injected credentials hold a placeholder; the gateway adds the real value on their hosts only.</p>
-        </Section>
-
-        <Section title="Network">
-          <HostChecklist selected={spec.hosts} recommended={rec?.spec.hosts ?? []} extra={extraHosts} locked={locked}
-            onToggle={(h, on) => setSpec({ ...spec, hosts: on ? [...spec.hosts, h] : spec.hosts.filter((x) => x !== h) })}
-            onAdd={(h) => { setExtraHosts((x) => (x.includes(h) ? x : [...x, h])); if (!spec.hosts.includes(h)) setSpec({ ...spec, hosts: [...spec.hosts, h] }); }} />
-          <label className="setting">
-            <div><strong>Log-only mode</strong><p className="muted small">Allow everything and record it, to learn what a new workload needs.</p></div>
-            <input type="checkbox" className="switch" checked={!!spec.logOnly} onChange={(e) => setSpec({ ...spec, logOnly: e.target.checked })} />
-          </label>
-        </Section>
+        <SetupEditor spec={spec} setSpec={setSpec} recommended={rec?.spec}
+          issueRepo={mode === "run" ? issue?.repo : undefined} />
 
         {mode === "run" && issue && (
           <label className="setting">

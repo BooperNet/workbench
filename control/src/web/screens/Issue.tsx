@@ -1,0 +1,229 @@
+import { useState } from "react";
+import type { IssueContent, Plan, PlanIssue } from "../../shared/types";
+import { TextDiff } from "../components/Diff";
+import { Markdown, MarkdownEditor } from "../components/Markdown";
+import { IssuePill } from "../components/status";
+import { Card, Empty, Icon, Pill, Section, Segmented, Untrusted, type Tone } from "../components/ui";
+import { relTime, shortRepo, tokens } from "../format";
+import { go, href } from "../router";
+import { actions, approvalOf, schedulable, useStore, type Approval } from "../store";
+
+const APPROVAL: Record<Approval, [Tone, string]> = {
+  draft: ["neutral", "Not approved"], approved: ["ok", "Approved"], changed: ["warn", "Changed since approval"],
+};
+
+export function ApprovalPill({ issue }: { issue: PlanIssue }) {
+  const [tone, label] = APPROVAL[approvalOf(issue)];
+  return <Pill tone={tone}>{label}</Pill>;
+}
+
+export const actorLabel = (by: string) => (by === "you" ? "you" : by.startsWith("agent:") ? `agent ${by.slice(6)}` : by.replace("github:", "@"));
+
+export function IssueDetail({ planId, number }: { planId: string; number: number }) {
+  const plan = useStore((s) => s.plans.find((p) => p.id === planId));
+  const issue = plan?.issues.find((i) => i.number === number);
+  const [view, setView] = useState<"changes" | "current">("changes");
+  const [editing, setEditing] = useState(false);
+  if (!plan || !issue) return <div className="screen"><Empty>Issue not found.</Empty></div>;
+
+  const approval = approvalOf(issue);
+  const sched = schedulable(issue);
+  const a = issue.approved?.content;
+  const editedByAgent = !!issue.lastEdit && issue.lastEdit.by !== "you";
+
+  return (
+    <div className="screen">
+      <header className="screen-head">
+        <a className="back" href={href({ name: "plan", id: plan.id })}><Icon name="back" size={16} /> {plan.title}</a>
+        <h1 className="run-title">{issue.title}</h1>
+        <div className="row gap-s wrap">
+          <span className="mono small muted">{shortRepo(issue.repo)}#{issue.number}</span>
+          <IssuePill state={issue.state} /><ApprovalPill issue={issue} /><span className="prio">{issue.priority}</span>
+        </div>
+        <p className="muted tiny">
+          Created by {actorLabel(issue.origin.by)} {relTime(issue.origin.at)}
+          {issue.lastEdit && <> · edited by {actorLabel(issue.lastEdit.by)}{issue.lastEdit.runId && ` (run ${issue.lastEdit.runId})`} {relTime(issue.lastEdit.at)}</>}
+          {issue.approved && <> · approved {relTime(issue.approved.at)}</>}
+        </p>
+      </header>
+
+      {approval === "changed" && a && !editing && (
+        <Card className="outcome warn">
+          <p className="small"><Icon name="alert" size={14} /> Changed on GitHub since you approved it{issue.lastEdit && <>, by <strong>{actorLabel(issue.lastEdit.by)}</strong>{issue.lastEdit.runId && <> in <a href={href({ name: "run", id: issue.lastEdit.runId })}>run {issue.lastEdit.runId}</a></>}</>}. Runs keep using the approved version until you decide.</p>
+          <div className="actions">
+            <button className="btn" onClick={() => actions.revertIssue(plan.id, issue.number)}>Revert on GitHub</button>
+            <button className="btn" onClick={() => setEditing(true)}>Edit…</button>
+            <button className="btn primary" onClick={() => actions.approveIssue(plan.id, issue.number)}><Icon name="check" size={15} /> Approve changes</button>
+          </div>
+        </Card>
+      )}
+      {approval === "draft" && !editing && (
+        <Card className="callout">
+          <p className="small">Not approved yet, so nothing runs it. Check it reads right, then approve this version.</p>
+          <Readiness issue={issue} />
+          <div className="actions">
+            <button className="btn" onClick={() => setEditing(true)}>Edit…</button>
+            <button className="btn primary" onClick={() => actions.approveIssue(plan.id, issue.number)}><Icon name="check" size={15} /> Approve</button>
+          </div>
+        </Card>
+      )}
+
+      {editing ? (
+        <IssueForm plan={plan} initial={issue} self={issue.number} submitLabel="Save to GitHub and approve"
+          onCancel={() => setEditing(false)}
+          onSubmit={(c, prio) => { actions.editIssue(plan.id, issue.number, c, prio); setEditing(false); }} />
+      ) : (
+        <>
+          {approval === "changed" && a && (
+            <Segmented label="View" value={view} onChange={setView}
+              options={[{ value: "changes", label: "Changes" }, { value: "current", label: "Current version" }]} />
+          )}
+          {approval === "changed" && a && view === "changes" ? (
+            <ChangesView approved={a} current={issue} plan={plan} />
+          ) : (
+            <ContentView issue={issue} plan={plan} untrusted={editedByAgent && approval !== "approved"} />
+          )}
+          {approval !== "draft" && approval !== "changed" && (
+            <div className="actions"><button className="btn" onClick={() => setEditing(true)}>Edit…</button></div>
+          )}
+        </>
+      )}
+
+      <Section title="Run">
+        <Card>
+          <p className="small">Runs in workbench <a href={href({ name: "workbench", wb: plan.workbench, tab: "overview" })}>{plan.workbench}</a> with the <strong>approved</strong> version of this issue{issue.recommended ? ", plus this issue's setup additions for that run only" : ""}.</p>
+          <p className="small muted">
+            Scheduler: {sched.ok ? "will pick it up when its turn comes and quota allows." : `won't start it (${sched.why}).`}
+          </p>
+          <div className="actions">
+            <button className="btn primary" disabled={!issue.approved || issue.state === "running" || issue.state === "done"}
+              onClick={() => { const id = actions.runIssue(plan.id, issue.number); if (id) go({ name: "run", id }); }}>
+              <Icon name="play" size={15} /> Run now
+            </button>
+          </div>
+          {issue.runId && <p className="tiny muted">Last run: <a href={href({ name: "run", id: issue.runId })}>{issue.runId}</a>{issue.pr && <> · <a href={issue.pr} target="_blank" rel="noreferrer">PR</a></>}</p>}
+        </Card>
+      </Section>
+    </div>
+  );
+}
+
+function Readiness({ issue }: { issue: PlanIssue }) {
+  const checks: [boolean, string][] = [
+    [!!issue.body.trim(), "Description"],
+    [issue.estimate > 0, "Usage estimate"],
+  ];
+  return (
+    <ul className="readiness small">
+      {checks.map(([ok, label]) => <li key={label} className={ok ? "ok" : "missing"}><Icon name={ok ? "check" : "x"} size={13} /> {label}</li>)}
+    </ul>
+  );
+}
+
+function deps(nums: number[], plan: Plan) {
+  if (!nums.length) return <span className="muted">none</span>;
+  return nums.map((n) => <span key={n} className={`dep${plan.issues.find((x) => x.number === n)?.state === "done" ? " met" : ""}`}>#{n}</span>);
+}
+
+function ContentView({ issue, plan, untrusted }: { issue: PlanIssue; plan: Plan; untrusted: boolean }) {
+  return (
+    <Card className="issue-content">
+      {untrusted ? <Untrusted md label="Description (edited by an agent)">{issue.body}</Untrusted> : <Markdown source={issue.body} />}
+      <div className="row gap-s wrap small"><span className="muted">After</span>{deps(issue.blockedBy, plan)}</div>
+      <div className="small muted">Estimate {tokens(issue.estimate)}{issue.actual !== undefined && ` · actual ${tokens(issue.actual)}`}</div>
+    </Card>
+  );
+}
+
+function ChangesView({ approved, current, plan }: { approved: IssueContent; current: PlanIssue; plan: Plan }) {
+  const rows: { label: string; changed: boolean; node: React.ReactNode }[] = [
+    { label: "Title", changed: approved.title !== current.title, node: <TextDiff before={approved.title} after={current.title} /> },
+    { label: "Description", changed: approved.body !== current.body,
+      node: <div className="diff-source"><TextDiff before={approved.body} after={current.body} /></div> },
+    { label: "Depends on", changed: JSON.stringify([...approved.blockedBy].sort()) !== JSON.stringify([...current.blockedBy].sort()),
+      node: <div className="row gap-s wrap small"><del className="row gap-s">{deps(approved.blockedBy, plan)}</del> → {deps(current.blockedBy, plan)}</div> },
+    { label: "Estimate", changed: approved.estimate !== current.estimate,
+      node: <p className="small"><del>{tokens(approved.estimate)}</del> → <ins>{tokens(current.estimate)}</ins></p> },
+  ];
+  return (
+    <Card className="changes">
+      <p className="tiny muted">Approved version → current GitHub version, on the Markdown source. Additions are <ins>marked</ins>, removals <del>struck</del>.</p>
+      {rows.filter((r) => r.changed).map((r) => (
+        <div key={r.label} className="change-block"><h2>{r.label}</h2>{r.node}</div>
+      ))}
+      <p className="tiny muted">Unchanged: {rows.filter((r) => !r.changed).map((r) => r.label.toLowerCase()).join(", ") || "nothing"}.</p>
+    </Card>
+  );
+}
+
+/** Edit or create an issue. Dependencies are picked from the plan; cycles are refused. */
+export function IssueForm({ plan, initial, self, submitLabel, onSubmit, onCancel, repoPicker }: {
+  plan: Plan; initial?: Partial<PlanIssue>; self?: number; submitLabel: string;
+  onSubmit: (c: IssueContent, priority: PlanIssue["priority"], repo?: string) => void; onCancel: () => void;
+  repoPicker?: string[];
+}) {
+  const [title, setTitle] = useState(initial?.title ?? "");
+  const [body, setBody] = useState(initial?.body ?? "");
+  const [estimate, setEstimate] = useState(String((initial?.estimate ?? 50_000) / 1000));
+  const [blockedBy, setBlockedBy] = useState<number[]>(initial?.blockedBy ?? []);
+  const [priority, setPriority] = useState<PlanIssue["priority"]>(initial?.priority ?? "P1");
+  const [repo, setRepo] = useState(repoPicker?.[0] ?? "");
+  const est = Number(estimate) * 1000;
+
+  // A dependency on X is a cycle if X (transitively) depends on this issue.
+  const dependsOnSelf = (n: number, seen = new Set<number>()): boolean => {
+    if (self === undefined) return false;
+    if (n === self) return true;
+    if (seen.has(n)) return false;
+    seen.add(n);
+    return (plan.issues.find((i) => i.number === n)?.blockedBy ?? []).some((m) => dependsOnSelf(m, seen));
+  };
+  const candidates = plan.issues.filter((i) => i.number !== self);
+  const errors = [!title.trim() && "Title", !(est > 0) && "Estimate"].filter(Boolean) as string[];
+
+  return (
+    <div className="form">
+      {repoPicker && (
+        <label className="field"><span>Repository</span>
+          <select value={repo} onChange={(e) => setRepo(e.target.value)}>{repoPicker.map((r) => <option key={r}>{r}</option>)}</select></label>
+      )}
+      <label className="field"><span>Title</span><input value={title} onChange={(e) => setTitle(e.target.value)} /></label>
+      <div className="field"><span>Description</span>
+        <MarkdownEditor value={body} onChange={setBody} label="Description" /></div>
+      <div className="field">
+        <span>Priority</span>
+        <Segmented label="Priority" value={priority} onChange={setPriority}
+          options={[{ value: "P0", label: "P0" }, { value: "P1", label: "P1" }, { value: "P2", label: "P2" }]} />
+      </div>
+      <p className="tiny muted">Priority and estimate are fields on the GitHub Project; dependencies are GitHub “blocked by” links.</p>
+      <label className="field"><span>Estimate (thousand output tokens)</span>
+        <input inputMode="numeric" value={estimate} onChange={(e) => setEstimate(e.target.value.replace(/[^0-9.]/g, ""))} /></label>
+      <div className="field">
+        <span>Depends on</span>
+        <div className="chips">
+          {candidates.map((i) => {
+            const on = blockedBy.includes(i.number);
+            const cycle = !on && dependsOnSelf(i.number);
+            return (
+              <button type="button" key={i.number} className={`chip toggle${on ? " on" : ""}`} aria-pressed={on} disabled={cycle}
+                title={cycle ? "Would create a cycle" : i.title}
+                onClick={() => setBlockedBy(on ? blockedBy.filter((n) => n !== i.number) : [...blockedBy, i.number])}>
+                {on && <Icon name="check" size={13} />} #{i.number}
+              </button>
+            );
+          })}
+        </div>
+        <small className="muted">Greyed out: would create a dependency cycle.</small>
+      </div>
+      {errors.length > 0 && <p className="small muted">Needs: {errors.join(", ").toLowerCase()}.</p>}
+      <div className="actions">
+        <button type="button" className="btn" onClick={onCancel}>Cancel</button>
+        <button type="button" className="btn primary" disabled={errors.length > 0}
+          onClick={() => onSubmit({ title: title.trim(), body: body.trim(), blockedBy, estimate: est }, priority, repo || undefined)}>
+          {submitLabel}
+        </button>
+      </div>
+      <p className="fine">Written to GitHub as you. Your own edits count as approved.</p>
+    </div>
+  );
+}

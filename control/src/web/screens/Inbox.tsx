@@ -1,11 +1,12 @@
 import { useState } from "react";
-import type { AgentRequest, Deployment, Expiry, PullRequest, Run } from "../../shared/types";
+import type { AgentRequest, Deployment, Expiry, PlanIssue, PullRequest, Run } from "../../shared/types";
 import { ChecksPill } from "../components/status";
 import { Card, Empty, Icon, Pill, Section, Segmented, Sheet, Untrusted } from "../components/ui";
 import { envValue } from "../credentials";
 import { relTime, shortRepo, validHost, withinPattern } from "../format";
 import { href } from "../router";
-import { actions, EXPIRY_LABEL, useStore } from "../store";
+import { actions, changedIssues, EXPIRY_LABEL, useStore } from "../store";
+import { actorLabel } from "./Issue";
 
 /** Requests that touch something the plan keeps out of scope get a warning. */
 function warnings(r: AgentRequest): string[] {
@@ -245,14 +246,41 @@ function DeploymentCard({ d }: { d: Deployment }) {
   );
 }
 
+function ChangedIssueCard({ plan, issue }: { plan: string; issue: PlanIssue }) {
+  const planTitle = useStore((s) => s.plans.find((p) => p.id === plan)?.title ?? plan);
+  const a = issue.approved!.content;
+  const changedParts = [
+    a.title !== issue.title && "title", a.body !== issue.body && "description",
+    JSON.stringify(a.blockedBy) !== JSON.stringify(issue.blockedBy) && "dependencies",
+    a.estimate !== issue.estimate && "estimate",
+  ].filter(Boolean).join(", ");
+  return (
+    <Card className="changed-issue">
+      <div className="row between gap-s">
+        <span className="small muted"><Icon name="plan" size={14} /> {planTitle} · <span className="mono">{shortRepo(issue.repo)}#{issue.number}</span></span>
+        {issue.lastEdit && <span className="muted small">{relTime(issue.lastEdit.at)}</span>}
+      </div>
+      <p className="title">{issue.title}</p>
+      <p className="small">
+        Changed since your approval{issue.lastEdit && <> by <strong>{actorLabel(issue.lastEdit.by)}</strong>{issue.lastEdit.runId && <> in run {issue.lastEdit.runId}</>}</>}: {changedParts}.
+      </p>
+      <div className="actions">
+        <a className="btn primary" href={href({ name: "issue", plan, number: issue.number })}>Review changes</a>
+      </div>
+    </Card>
+  );
+}
+
 export function Inbox() {
   const requests = useStore((s) => s.requests);
   const blocked = useStore((s) => s.runs.filter((r) => r.status === "blocked"));
   const pulls = useStore((s) => s.pulls.filter((p) => p.reviewState === "review-needed"));
   const deployments = useStore((s) => s.deployments.filter((d) => d.state === "waiting"));
+  const changed = useStore(changedIssues);
+  const unplanned = useStore((s) => s.unplanned);
   const pending = requests.filter((r) => r.state === "pending");
   const decided = requests.filter((r) => r.state !== "pending");
-  const total = pending.length + blocked.length + pulls.length + deployments.length;
+  const total = pending.length + blocked.length + pulls.length + deployments.length + changed.length + unplanned.length;
   const [showHistory, setShowHistory] = useState(false);
 
   return (
@@ -270,6 +298,25 @@ export function Inbox() {
       {blocked.length > 0 && (
         <Section title="Blocked runs" count={blocked.length}>
           {blocked.map((r) => <BlockedCard key={r.id} run={r} />)}
+        </Section>
+      )}
+      {changed.length > 0 && (
+        <Section title="Issues changed since approval" count={changed.length}>
+          {changed.map((c) => <ChangedIssueCard key={`${c.plan}#${c.issue.number}`} plan={c.plan} issue={c.issue} />)}
+        </Section>
+      )}
+      {unplanned.length > 0 && (
+        <Section title="Unplanned issues" count={unplanned.length}>
+          <Card href={href({ name: "unplanned" })}>
+            <ul className="plain small">
+              {unplanned.slice(0, 3).map((u) => (
+                <li key={`${u.repo}#${u.number}`} className="ellipsis">
+                  <span className="mono muted">{shortRepo(u.repo)}#{u.number}</span> {u.title} <span className="muted tiny">· {actorLabel(u.origin.by)}</span>
+                </li>
+              ))}
+            </ul>
+            <span className="small">Triage {unplanned.length} →</span>
+          </Card>
         </Section>
       )}
       {deployments.length > 0 && (

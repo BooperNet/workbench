@@ -21,7 +21,10 @@ npm run build      # dist/web
 | `#/workbenches/new` | Create form: pick the issue (run mode), repos with per-repo permissions, extra hosts from a checklist of previously used ones, log-only. A plan's recommended setup fills the form and can be changed or reset |
 | `#/workbenches/<name>[/runs\|/settings]` | Overview, runs; settings holds what this workbench uses (host checklist, recent egress, credential checklist), gateway mode, stop/start/destroy |
 | `#/runs/<id>` | Live run log (agent text, tool calls, gateway decisions), outcome, usage against the estimate, resume |
-| `#/plans`, `#/plans/<id>` | Plans from GitHub issues: dependency order, estimates and actuals, scheduler pause/resume, quota and interactive reserve |
+| `#/plans`, `#/plans/new` | Plans, the Unplanned list, usage; new plan: parent issue (Markdown), GitHub Project, workbench (new or existing) and its setup |
+| `#/plans/<id>`, `#/plans/<id>/settings` | Queue (priority, then position, ↑↓), new issue, description; settings: title, description, Project, setup (applied to the plan's workbench), scheduler |
+| `#/plans/<id>/issues/<n>` | Issue: Markdown description, approval state, diff since your last approval (title, description source, dependencies, estimate) with who changed it; approve / revert / edit; run now |
+| `#/plans/unplanned` | Issues created by agents or on GitHub that aren't in a plan: add to a plan (approves it) or close as not planned |
 | `#/activity/audit`, `#/activity/egress` | Append-only audit log; egress across workbenches (denied, credential used) |
 | `#/access/network` | Network rules: the base hosts every workbench gets, and the opt-in library. Add, edit (host, note, tier), delete; renames and deletes apply to every workbench using the rule |
 | `#/access/credentials[/<name>]` | Stored credentials: who uses them under which variable; edit hosts, header, scope, delivery and default variable; replace the value (write-only); detach; delete |
@@ -58,6 +61,20 @@ Below 900 px there's a bottom tab bar; above it, a sidebar.
 - **Plans recommend, you decide.** A plan's `workbench` block (and an issue's
   additions) pre-fill the form; any change shows "Changed from plan" with a
   reset.
+- **Mirror GitHub.** A plan is a parent issue with sub-issues plus a GitHub
+  Project. Issue text is the GitHub title and Markdown body, nothing parsed
+  out of it. Dependencies are GitHub "blocked by" links; priority, estimate
+  and order are Project fields. The editor is GitHub-style Markdown (toolbar,
+  Write/Preview); the renderer never passes HTML through and shows link
+  hosts, since agents write issue text.
+- **Approved versions.** Agents can create, edit and comment on issues. The
+  control plane keeps the last version you approved; runs use it, and the
+  scheduler skips issues that are unapproved or changed since approval.
+  Changes show as a diff with who made them (agents are identified by the
+  gateway). Your own edits are approved as you save. Agent-created issues
+  land in Unplanned. Priority and order stay yours.
+- **Setup is control-plane data**, never read from issues (agents can edit
+  them). A plan's setup is applied to its workbench.
 - **Quota applies only to scheduled work.** The usage panel shows the
   interactive reserve, the next issue's estimate, and whether the reading is
   reported or estimated.

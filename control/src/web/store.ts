@@ -3,9 +3,11 @@
 // Phase 3 replaces this with API calls and server-sent updates.
 import { useRef, useSyncExternalStore } from "react";
 import type {
-  AgentRequest, AllowEntry, AuditEntry, Credential, CredentialBinding, Decision, NetworkRule, Deployment, EgressEntry, Plan, PullRequest,
+  AgentRequest, AllowEntry, AuditEntry, Credential, CredentialBinding, Decision, IssueContent, NetworkRule,
+  PlanIssue, UnplannedIssue, WorkbenchSpec, Deployment, EgressEntry, Plan, PullRequest,
   RepoGrant, Run, RunEvent, UsageReading, Workbench, WorkbenchMode, GithubAuth,
 } from "../shared/types";
+import { sameContent } from "./diff";
 import { summary } from "./grants";
 import * as mock from "./mock";
 
@@ -22,6 +24,7 @@ export interface State {
   audit: AuditEntry[];
   credentials: Credential[];
   rules: NetworkRule[];
+  unplanned: UnplannedIssue[];
   toast?: { id: number; text: string };
 }
 
@@ -41,7 +44,23 @@ export function initialState(): State {
     audit: clone(mock.audit),
     credentials: clone(mock.CREDENTIALS),
     rules: clone(mock.NETWORK_RULES),
+    unplanned: clone(mock.UNPLANNED),
   };
+}
+
+const contentOf = (i: IssueContent): IssueContent =>
+  ({ title: i.title, body: i.body, blockedBy: [...i.blockedBy], estimate: i.estimate });
+
+/** Apply a change to one plan issue. */
+function mapIssue(s: State, planId: string, number: number, f: (i: PlanIssue) => PlanIssue): State {
+  return { ...s, plans: s.plans.map((p) => (p.id === planId ? { ...p, issues: p.issues.map((i) => (i.number === number ? f(i) : i)) } : p)) };
+}
+
+/** State an issue should be in from its dependencies (when not running/done/blocked). */
+function readiness(i: PlanIssue, all: PlanIssue[]): PlanIssue["state"] {
+  if (["running", "done", "blocked", "failed", "deferred"].includes(i.state)) return i.state;
+  const waiting = i.blockedBy.some((n) => all.find((x) => x.number === n)?.state !== "done");
+  return waiting ? "waiting" : "ready";
 }
 
 /** Add a host to the library if no rule covers it yet. */
@@ -454,10 +473,181 @@ export const actions = {
     set(next);
   },
 
+  /** Accept the current GitHub version as the approved one. */
+  approveIssue(planId: string, number: number) {
+    let next = mapIssue(state, planId, number, (i) => ({ ...i, approved: { by: "you", at: nowIso(), content: contentOf(i) } }));
+    const i = issueOf(next, planId, number);
+    next = withAudit(next, "you", "approved issue", `${i ? i.repo.split("/")[1] : ""}#${number}`, i?.lastEdit && i.lastEdit.by !== "you" ? `incl. changes by ${i.lastEdit.by}` : undefined);
+    set(toast(next, `#${number} approved`));
+  },
+
+  /** Write the approved version back to GitHub (as you). */
+  revertIssue(planId: string, number: number) {
+    let next = mapIssue(state, planId, number, (i) => (i.approved
+      ? { ...i, ...contentOf(i.approved.content), lastEdit: { by: "you", at: nowIso() } } : i));
+    next = withAudit(next, "you", "reverted issue to approved version", `#${number}`);
+    set(toast(next, `#${number} reverted on GitHub`));
+  },
+
+  /** Your edits are written to GitHub and approved in one step. */
+  editIssue(planId: string, number: number, content: IssueContent, priority?: PlanIssue["priority"]) {
+    let next = mapIssue(state, planId, number, (i) => ({
+      ...i, ...contentOf(content), priority: priority ?? i.priority,
+      lastEdit: { by: "you", at: nowIso() }, approved: { by: "you", at: nowIso(), content: contentOf(content) },
+    }));
+    next = { ...next, plans: next.plans.map((p) => (p.id === planId ? { ...p, issues: p.issues.map((i) => ({ ...i, state: readiness(i, p.issues) })) } : p)) };
+    next = withAudit(next, "you", "edited issue", `#${number}`, "saved to GitHub and approved");
+    set(toast(next, `#${number} saved and approved`));
+  },
+
+  createIssue(planId: string, repo: string, content: IssueContent, priority: PlanIssue["priority"]) {
+    const plan = state.plans.find((p) => p.id === planId);
+    if (!plan) return undefined;
+    const used = [...state.plans.flatMap((p) => p.issues), ...state.unplanned].filter((i) => i.repo === repo).map((i) => i.number);
+    const open = (mock.OPEN_ISSUES[repo] ?? []).map((i) => i.number);
+    const number = Math.max(0, ...used, ...open) + 1;
+    const issue: PlanIssue = {
+      ...contentOf(content), repo, number, state: "ready", priority,
+      origin: { by: "you", at: nowIso() }, approved: { by: "you", at: nowIso(), content: contentOf(content) },
+    };
+    issue.state = readiness(issue, plan.issues);
+    let next: State = { ...state, plans: state.plans.map((p) => (p.id === planId ? { ...p, issues: [...p.issues, issue] } : p)) };
+    next = withAudit(next, "you", "created issue", `${repo.split("/")[1]}#${number}`, `in ${plan.title}, approved`);
+    set(toast(next, `Created ${repo.split("/")[1]}#${number}`));
+    return number;
+  },
+
+  /** Unplanned → plan. Adding it approves the version you see. */
+  triageAdd(repo: string, number: number, planId: string, priority: PlanIssue["priority"], blockedBy: number[], estimate: number) {
+    const u = state.unplanned.find((x) => x.repo === repo && x.number === number);
+    const plan = state.plans.find((p) => p.id === planId);
+    if (!u || !plan) return;
+    const content: IssueContent = { title: u.title, body: u.body, blockedBy, estimate };
+    const issue: PlanIssue = {
+      ...contentOf(content), repo, number, state: "ready", priority, origin: u.origin,
+      approved: { by: "you", at: nowIso(), content: contentOf(content) },
+    };
+    issue.state = readiness(issue, plan.issues);
+    let next: State = {
+      ...state,
+      unplanned: state.unplanned.filter((x) => x !== u),
+      plans: state.plans.map((p) => (p.id === planId ? { ...p, issues: [...p.issues, issue] } : p)),
+    };
+    next = withAudit(next, "you", "added issue to plan", `${repo.split("/")[1]}#${number}`, `${plan.title}, ${priority}, approved`);
+    set(toast(next, `#${number} added to ${plan.title}`));
+  },
+
+  triageDismiss(repo: string, number: number) {
+    let next: State = { ...state, unplanned: state.unplanned.filter((x) => !(x.repo === repo && x.number === number)) };
+    next = withAudit(next, "you", "closed issue as not planned", `${repo.split("/")[1]}#${number}`);
+    set(toast(next, `#${number} closed as not planned`));
+  },
+
+  setPriority(planId: string, number: number, priority: PlanIssue["priority"]) {
+    let next = mapIssue(state, planId, number, (i) => ({ ...i, priority }));
+    next = withAudit(next, "you", "set priority", `#${number}`, priority);
+    set(next);
+  },
+
+  /** Move an issue up or down within its priority (the Project's order). */
+  move(planId: string, number: number, dir: -1 | 1) {
+    const plan = state.plans.find((p) => p.id === planId);
+    if (!plan) return;
+    const order = queueOrder(plan.issues);
+    const idx = order.findIndex((i) => i.number === number);
+    const other = order[idx + dir];
+    const me = order[idx];
+    if (!me || !other || other.priority !== me.priority) return;
+    const issues = [...plan.issues];
+    const a = issues.indexOf(me), b = issues.indexOf(other);
+    [issues[a], issues[b]] = [issues[b]!, issues[a]!];
+    let next: State = { ...state, plans: state.plans.map((p) => (p.id === planId ? { ...p, issues } : p)) };
+    next = withAudit(next, "you", "reordered issue", `#${number}`, dir < 0 ? "up" : "down");
+    set(next);
+  },
+
+  /**
+   * New plan: a parent issue (written as you), a GitHub Project, and the
+   * setup the plan's workbench runs with. Creates the workbench if needed.
+   */
+  createPlan(input: {
+    title: string; body: string; repo: string; project: string; workbench: string; newWorkbench: boolean;
+    setup: WorkbenchSpec;
+  }) {
+    const used = [...state.plans.flatMap((p) => [...p.issues, p.parent]), ...state.unplanned].filter((i) => i.repo === input.repo).map((i) => i.number);
+    const open = (mock.OPEN_ISSUES[input.repo] ?? []).map((i) => i.number);
+    const number = Math.max(0, ...used, ...open) + 1;
+    const id = `pl-${state.plans.length + 1}`;
+    const plan: Plan = {
+      id, title: input.title, body: input.body, parent: { repo: input.repo, number }, project: input.project,
+      workbench: input.workbench, scheduler: "paused", note: "New plan: add issues, then resume the scheduler.",
+      recommended: input.setup, issues: [],
+    };
+    let next: State = { ...state, plans: [...state.plans, plan] };
+    next = withAudit(next, "you", "created plan", input.title,
+      `parent ${input.repo.split("/")[1]}#${number}, project “${input.project}”, workbench ${input.workbench}`);
+    set(toast(next, `Plan created: ${input.title}`));
+    if (input.newWorkbench) {
+      actions.createWorkbench({
+        name: input.workbench, mode: "run", grants: input.setup.grants, github: "app", allow: input.setup.hosts,
+        logOnly: !!input.setup.logOnly, credentials: input.setup.credentials,
+      });
+    } else {
+      applySetup(input.workbench, input.setup);
+    }
+    return id;
+  },
+
+  updatePlan(planId: string, patch: Partial<Pick<Plan, "title" | "body" | "project" | "workbench">>) {
+    let next: State = { ...state, plans: state.plans.map((p) => (p.id === planId ? { ...p, ...patch } : p)) };
+    next = withAudit(next, "you", "edited plan", state.plans.find((p) => p.id === planId)?.title ?? planId, Object.keys(patch).join(", "));
+    set(toast(next, "Plan saved"));
+  },
+
+  /** Save the plan's setup and apply it to the plan's workbench (live). */
+  updatePlanSetup(planId: string, setup: WorkbenchSpec) {
+    const plan = state.plans.find((p) => p.id === planId);
+    if (!plan) return;
+    let next: State = { ...state, plans: state.plans.map((p) => (p.id === planId ? { ...p, recommended: setup } : p)) };
+    next = withAudit(next, "you", "changed plan setup", plan.title, `applied to ${plan.workbench}`);
+    set(toast(next, `Setup saved and applied to ${plan.workbench}`));
+    applySetup(plan.workbench, setup);
+  },
+
+  /** Run an issue now in its plan's workbench, with the approved version. */
+  runIssue(planId: string, number: number) {
+    const plan = state.plans.find((p) => p.id === planId);
+    const issue = plan?.issues.find((i) => i.number === number);
+    if (!plan || !issue?.approved) return undefined;
+    const id = actions.startRun(plan.workbench, issue.repo, number, issue.approved.content.title);
+    set(mapIssue(state, planId, number, (i) => ({ ...i, state: "running", runId: id })));
+    return id;
+  },
+
   dismissToast() {
     set({ ...state, toast: undefined });
   },
 };
+
+/** Make a workbench match a plan setup: repos/permissions, hosts, credentials. */
+function applySetup(wb: string, setup: WorkbenchSpec): void {
+  const next: State = {
+    ...state,
+    workbenches: state.workbenches.map((w) => {
+      if (w.name !== wb) return w;
+      // Keep hosts approved by request; replace the rest with the setup's.
+      const fromRequests = w.allow.filter((a) => a.addedBy === "request" && !setup.hosts.includes(a.host));
+      return {
+        ...w,
+        grants: setup.grants, repos: setup.grants.map((g) => g.repo),
+        allow: [...setup.hosts.map((host) => ({ host, addedBy: "user" as const })), ...fromRequests],
+        credentials: setup.credentials.map((c) => ({ ...c, addedBy: "plan" as const })),
+        logOnly: !!setup.logOnly,
+      };
+    }),
+  };
+  set(next);
+}
 
 function startResume(s: State, runId: string, message: string): State {
   const prev = s.runs.find((r) => r.id === runId);
@@ -503,8 +693,41 @@ export function credentialUsers(s: State, name: string): { workbench: string; en
   return s.workbenches.flatMap((w) => w.credentials.filter((c) => c.name === name).map((c) => ({ workbench: w.name, envVar: c.envVar })));
 }
 
+export type Approval = "draft" | "approved" | "changed";
+
+export function approvalOf(i: PlanIssue): Approval {
+  if (!i.approved) return "draft";
+  return sameContent(i, i.approved.content) ? "approved" : "changed";
+}
+
+export function issueOf(s: State, planId: string, number: number): PlanIssue | undefined {
+  return s.plans.find((p) => p.id === planId)?.issues.find((i) => i.number === number);
+}
+
+/** Issues whose GitHub version differs from what you approved. */
+export function changedIssues(s: State): { plan: string; issue: PlanIssue }[] {
+  return s.plans.flatMap((p) => p.issues.filter((i) => i.state !== "done" && approvalOf(i) === "changed").map((issue) => ({ plan: p.id, issue })));
+}
+
+const PRIO = { P0: 0, P1: 1, P2: 2 } as const;
+
+/** Scheduler order: priority, then position in the plan (the Project order). */
+export function queueOrder(issues: PlanIssue[]): PlanIssue[] {
+  return issues.map((i, pos) => ({ i, pos })).sort((a, b) => PRIO[a.i.priority] - PRIO[b.i.priority] || a.pos - b.pos).map((x) => x.i);
+}
+
+/** Whether the scheduler may start an issue on its own. */
+export function schedulable(i: PlanIssue): { ok: boolean; why?: string } {
+  if (i.state !== "ready") return { ok: false, why: i.state };
+  const a = approvalOf(i);
+  if (a === "draft") return { ok: false, why: "not approved yet" };
+  if (a === "changed") return { ok: false, why: "changed since approval" };
+  return { ok: true };
+}
+
 export function inboxCount(s: State): number {
   return s.requests.filter((r) => r.state === "pending").length
+    + changedIssues(s).length + s.unplanned.length
     + s.pulls.filter((p) => p.reviewState === "review-needed").length
     + s.deployments.filter((d) => d.state === "waiting").length
     + s.runs.filter((r) => r.status === "blocked").length;

@@ -52,8 +52,8 @@ describe("decisions", () => {
   });
 
   it("counts what is waiting on the user", () => {
-    // 3 pending requests, 1 blocked run, 3 PRs, 1 deployment
-    expect(inboxCount(getState())).toBe(8);
+    // 3 pending requests, 1 blocked run, 3 PRs, 1 deployment, 1 changed issue, 3 unplanned
+    expect(inboxCount(getState())).toBe(12);
   });
 });
 

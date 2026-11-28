@@ -241,30 +241,75 @@ export interface Deployment {
 
 export type PlanIssueState = "done" | "running" | "ready" | "waiting" | "deferred" | "blocked" | "failed";
 
-export interface PlanIssue {
+/**
+ * The parts of an issue that define the work. Snapshotted on approval.
+ * Title and body are GitHub's own (Markdown body, nothing parsed out of it);
+ * dependencies are GitHub "blocked by" links; the estimate is a Project field.
+ */
+export interface IssueContent {
+  title: string;
+  body: string; // GitHub Markdown, as is
+  blockedBy: number[]; // issue numbers in the same plan
+  estimate: number; // output-token-equivalents
+}
+
+/** Who did something to an issue. Agents are identified by the gateway. */
+export interface IssueActor {
+  by: string; // "you", "agent:<workbench>", "github:<login>"
+  at: Iso;
+  runId?: string;
+}
+
+/**
+ * A plan issue. The content fields are the current GitHub version (anyone,
+ * including agents, can edit it). `approved` is the control plane's copy of
+ * the last version the user approved; scheduled runs use that, not the
+ * current text.
+ */
+export interface PlanIssue extends IssueContent {
   repo: string;
   number: number;
-  title: string;
   state: PlanIssueState;
-  blockedBy: number[]; // issue numbers in the same plan
   priority: "P0" | "P1" | "P2";
-  estimate: number; // output-token-equivalents
   actual?: number;
-  acceptance: string[];
   runId?: string;
   pr?: string;
-  /** Issue-level additions to the plan's recommendation (e.g. one extra host). */
+  origin: IssueActor;
+  lastEdit?: IssueActor;
+  approved?: { content: IssueContent; by: "you"; at: Iso };
+  /**
+   * Issue-level additions to the plan's setup (e.g. one extra host). Stored
+   * in the control plane, never read from the issue: agents can edit issues.
+   */
   recommended?: Partial<WorkbenchSpec>;
 }
 
+/** An open issue that isn't in a plan yet (created by an agent or on GitHub). */
+export interface UnplannedIssue {
+  repo: string;
+  number: number;
+  title: string;
+  body: string;
+  origin: IssueActor;
+  labels: string[];
+}
+
+/**
+ * A plan mirrors GitHub: a parent issue (its Markdown body describes the
+ * plan) whose sub-issues are the plan's issues, plus a GitHub Project that
+ * holds priority, estimate and order. The setup is control-plane data.
+ */
 export interface Plan {
   id: string;
   title: string;
+  body: string; // the parent issue's Markdown
+  parent: { repo: string; number: number };
   project: string; // GitHub Project name
   workbench: string;
   /**
-   * Recommended workbench for this plan's issues, from the `workbench` block
-   * in the plan's parent issue. Defaults in the create form; overridable.
+   * Recommended workbench for this plan's issues. Stored in the control
+   * plane (security-relevant, so not in the issue, which agents can edit).
+   * Defaults in the create form; overridable.
    */
   recommended?: WorkbenchSpec;
   scheduler: "running" | "paused";

@@ -418,3 +418,64 @@ input[type=search] { -webkit-appearance: none; appearance: none; }
 .rule-row .grow, .cred-card { display: flex; flex-direction: column; gap: 2px; }
 .rule-row .icon { color: var(--muted); margin-top: 2px; }
 .add-rule .form { gap: 10px; }
+
+/* --- issues ------------------------------------------------------------------ */
+
+.issue-changed { border-left: 3px solid var(--warn); }
+.issue-link { color: var(--text); }
+.reorder { display: inline-flex; }
+.reorder .icon-btn { width: 30px; height: 28px; font-size: 14px; }
+.reorder .icon-btn:disabled { opacity: .3; }
+.issue-content, .changes { gap: 14px; }
+.issue-content h2, .change-block h2 { margin-bottom: 4px; }
+.issue-body, .diff-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+ins { background: var(--ok-bg); color: var(--ok); text-decoration: none; border-radius: 3px; padding: 0 1px; }
+del { background: var(--danger-bg); color: var(--danger); border-radius: 3px; padding: 0 1px; }
+.diff-items { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
+.diff-items li { display: grid; grid-template-columns: 16px 1fr; gap: 6px; }
+.diff-items .diff-text { margin: 0; }
+.di-mark { font-family: var(--mono); color: var(--muted); }
+.di-add .di-mark { color: var(--ok); }
+.di-del .di-mark { color: var(--danger); }
+.di-changed .di-mark { color: var(--warn); }
+.readiness { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.readiness .ok { color: var(--ok); }
+.readiness .missing { color: var(--danger); }
+.crit .icon-btn:disabled { opacity: .3; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+
+/* --- markdown ---------------------------------------------------------------- */
+
+.md { display: flex; flex-direction: column; gap: 8px; overflow-wrap: anywhere; }
+.md p, .md ul, .md ol, .md pre, .md blockquote { margin: 0; }
+.md ul, .md ol { padding-left: 22px; }
+.md .md-h { margin: 6px 0 0; font-size: 15px; }
+.md h3.md-h { font-size: 16px; }
+.md code { font-family: var(--mono); font-size: .88em; padding: 1px 5px; border-radius: 5px; background: var(--surface-2); }
+.md pre { padding: 10px 12px; border-radius: 10px; background: var(--surface-2); overflow-x: auto; }
+.md pre code { padding: 0; background: none; }
+.md blockquote { padding-left: 12px; border-left: 3px solid var(--border); color: var(--muted); }
+.md hr { border: 0; border-top: 1px solid var(--border); width: 100%; }
+.md-tasks { list-style: none; padding-left: 4px !important; }
+.md-task { display: flex; gap: 8px; align-items: flex-start; }
+.md-task input { margin-top: 4px; accent-color: var(--accent); }
+.md-host { color: var(--muted); font-size: .85em; }
+.md-editor { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); overflow: hidden; }
+.md-bar { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; padding: 4px 6px; border-bottom: 1px solid var(--border); background: var(--surface-2); }
+.md-tabs { display: flex; gap: 2px; }
+.md-tabs button { border: 0; background: none; padding: 6px 10px; border-radius: 8px; font-weight: 600; font-size: 13.5px; color: var(--muted); cursor: pointer; }
+.md-tabs button.on { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+.md-tools { display: flex; flex-wrap: wrap; gap: 1px; }
+.md-tool { width: 32px; height: 30px; border: 0; background: none; border-radius: 7px; cursor: pointer; color: var(--muted); font-size: 13px; font-family: var(--mono); }
+.md-tool:hover { background: var(--surface); color: var(--text); }
+.md-tool .b { font-weight: 800; font-family: var(--sans); }
+.md-tool .i { font-style: italic; font-family: Georgia, serif; }
+.md-input { border: 0 !important; border-radius: 0 !important; outline: none !important; font-family: var(--mono) !important; font-size: 14px !important; min-height: 160px; }
+.md-preview { padding: 12px; min-height: 160px; }
+.md-foot { padding: 6px 10px; border-top: 1px solid var(--border); }
+.untrusted-body { padding: 6px 10px 10px; font-size: 14px; max-height: 18em; overflow: auto; }
+.diff-source { font-family: var(--mono); font-size: 13px; padding: 10px; border-radius: 10px; background: var(--surface-2); }
+.form-h { margin-top: 6px; }
+.plan-body { padding: 10px 14px; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--border); }
+.plan-body summary { cursor: pointer; font-weight: 600; }
+.plan-body[open] summary { margin-bottom: 8px; }

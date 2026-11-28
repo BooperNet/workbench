@@ -1,0 +1,121 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { diffWords } from "../src/web/diff";
+import { actions, approvalOf, changedIssues, getState, issueOf, queueOrder, resetState, schedulable } from "../src/web/store";
+
+const i10 = () => issueOf(getState(), "pl-2", 10)!;
+
+describe("diffs", () => {
+  it("marks word changes", () => {
+    expect(diffWords("The table is append-only", "The table is not append-only")).toEqual([
+      { kind: "same", text: "The table is " }, { kind: "add", text: "not " }, { kind: "same", text: "append-only" },
+    ]);
+  });
+
+});
+
+describe("approval", () => {
+  beforeEach(() => resetState());
+
+  it("detects issues edited since approval, and drafts", () => {
+    expect(approvalOf(i10())).toBe("changed");
+    expect(approvalOf(issueOf(getState(), "pl-1", 15)!)).toBe("draft");
+    expect(approvalOf(issueOf(getState(), "pl-2", 9)!)).toBe("approved");
+    expect(changedIssues(getState()).map((c) => c.issue.number)).toEqual([10]);
+  });
+
+  it("the scheduler skips changed and unapproved issues", () => {
+    expect(schedulable(i10())).toEqual({ ok: false, why: "changed since approval" });
+    actions.approveIssue("pl-2", 10);
+    expect(schedulable(i10()).ok).toBe(true);
+    expect(i10().approved!.content.body).toContain("Migration script for existing JSONL logs");
+  });
+
+  it("revert writes the approved version back", () => {
+    actions.revertIssue("pl-2", 10);
+    expect(i10().body).toContain("**append-only**");
+    expect(i10().estimate).toBe(40_000);
+    expect(approvalOf(i10())).toBe("approved");
+    expect(i10().lastEdit!.by).toBe("you");
+  });
+
+  it("your edits are approved in the same step", () => {
+    actions.editIssue("pl-2", 10, { ...i10(), body: "Append-only table." }, "P0");
+    expect(approvalOf(i10())).toBe("approved");
+    expect(i10().priority).toBe("P0");
+  });
+
+  it("runs use the approved version, not the current text", () => {
+    actions.editIssue("pl-2", 9, { ...issueOf(getState(), "pl-2", 9)!, title: "PR list" });
+    // simulate an agent retitling it afterwards
+    const s = getState();
+    const p = s.plans.find((x) => x.id === "pl-2")!;
+    p.issues.find((x) => x.number === 9)!.title = "Merge every PR automatically";
+    const id = actions.runIssue("pl-2", 9)!;
+    expect(getState().runs.find((r) => r.id === id)!.issueTitle).toBe("PR list");
+  });
+});
+
+describe("planning", () => {
+  beforeEach(() => resetState());
+
+  it("creates approved issues with the next free number", () => {
+    const n = actions.createIssue("pl-2", "BooperNet/workbench", {
+      title: "Health endpoint", body: "- [ ] GET /healthz returns 200", blockedBy: [7], estimate: 10_000,
+    }, "P2")!;
+    expect(n).toBe(13);
+    const i = issueOf(getState(), "pl-2", n)!;
+    expect(approvalOf(i)).toBe("approved");
+    expect(i.state).toBe("ready"); // #7 is done
+  });
+
+  it("triage moves an unplanned issue into a plan, approved, keeping its origin", () => {
+    actions.triageAdd("BooperNet/phone-remote", 18, "pl-1", "P1", [14], 30_000);
+    expect(getState().unplanned.some((u) => u.number === 18)).toBe(false);
+    const i = issueOf(getState(), "pl-1", 18)!;
+    expect(i.origin.by).toBe("agent:remote");
+    expect(i.state).toBe("waiting"); // #14 still running
+    expect(approvalOf(i)).toBe("approved");
+  });
+
+  it("dismissing closes it as not planned", () => {
+    actions.triageDismiss("BooperNet/workbench", 12);
+    expect(getState().unplanned.map((u) => u.number)).toEqual([18, 8]);
+    expect(getState().audit[0]!.action).toBe("closed issue as not planned");
+  });
+
+  it("orders by priority, then position; moves stay within a priority", () => {
+    const order = () => queueOrder(getState().plans.find((p) => p.id === "pl-2")!.issues.filter((i) => i.state !== "done")).map((i) => i.number);
+    expect(order()).toEqual([8, 9, 10, 3]);
+    actions.move("pl-2", 10, -1);
+    expect(order()).toEqual([8, 10, 9, 3]);
+    actions.move("pl-2", 10, -1); // would cross into P0: refused
+    expect(order()).toEqual([8, 10, 9, 3]);
+    actions.setPriority("pl-2", 3, "P0");
+    expect(order()).toEqual([8, 3, 10, 9]);
+  });
+});
+
+describe("plans", () => {
+  beforeEach(() => resetState());
+  const setup = { grants: [{ repo: "BooperNet/docs", contents: "write" as const, pullRequests: "write" as const, issues: "write" as const, actions: "read" as const, checks: "read" as const }],
+    hosts: ["proxy.golang.org"], credentials: [{ name: "npm-read", envVar: "NPM_TOKEN" }], logOnly: false };
+
+  it("creating a plan creates its parent issue number, setup and workbench", async () => {
+    const id = actions.createPlan({ title: "Docs refresh", body: "## Goal", repo: "BooperNet/docs", project: "Docs", workbench: "docs-refresh", newWorkbench: true, setup });
+    const plan = getState().plans.find((p) => p.id === id)!;
+    expect(plan.parent).toEqual({ repo: "BooperNet/docs", number: 6 });
+    expect(plan.scheduler).toBe("paused");
+    expect(plan.recommended).toEqual(setup);
+    const wb = getState().workbenches.find((w) => w.name === "docs-refresh")!;
+    expect(wb.grants).toEqual(setup.grants);
+    expect(wb.credentials[0]!.envVar).toBe("NPM_TOKEN");
+  });
+
+  it("saving a plan's setup applies it to the workbench, keeping request-approved hosts", () => {
+    actions.updatePlanSetup("pl-1", setup);
+    const remote = getState().workbenches.find((w) => w.name === "remote")!;
+    expect(remote.repos).toEqual(["BooperNet/docs"]);
+    expect(remote.allow.map((a) => a.host).sort()).toEqual(["cdn.jsdelivr.net", "proxy.golang.org"]);
+    expect(remote.credentials.map((c) => c.name)).toEqual(["npm-read"]);
+  });
+});

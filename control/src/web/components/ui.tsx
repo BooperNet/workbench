@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import { Markdown } from "./Markdown";
 
 export type Tone = "ok" | "warn" | "danger" | "info" | "neutral" | "accent";
 
@@ -41,12 +42,15 @@ export function KeyVal({ items }: { items: [string, ReactNode][] }) {
   );
 }
 
-/** Agent-written text. Rendered verbatim (no links, no markdown), visibly marked. */
-export function Untrusted({ label = "Agent's reason", children }: { label?: string; children: string }) {
+/**
+ * Agent-written text, visibly marked. Verbatim by default; `md` renders it as
+ * Markdown (safe: no HTML, link targets shown).
+ */
+export function Untrusted({ label = "Agent's reason", children, md = false }: { label?: string; children: string; md?: boolean }) {
   return (
-    <figure className="untrusted">
+    <figure className={`untrusted${md ? " untrusted-md" : ""}`}>
       <figcaption><Icon name="alert" size={13} /> {label} · untrusted, written by the agent</figcaption>
-      <blockquote>{children}</blockquote>
+      {md ? <div className="untrusted-body"><Markdown source={children} /></div> : <blockquote>{children}</blockquote>}
     </figure>
   );
 }

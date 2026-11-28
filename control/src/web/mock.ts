@@ -1,8 +1,8 @@
 // Mock data for the UI mockup. Timestamps are relative to page load so the
 // screens always look current.
 import type {
-  AgentRequest, AuditEntry, Credential, Deployment, EgressEntry, ManagedRepo, NetworkRule, Plan, PullRequest,
-  RepoGrant, Run, RunEvent, UsageReading, Workbench,
+  AgentRequest, AuditEntry, Credential, Deployment, EgressEntry, ManagedRepo, NetworkRule, Plan, PlanIssue, PullRequest,
+  RepoGrant, Run, RunEvent, UnplannedIssue, UsageReading, Workbench,
 } from "../shared/types";
 
 const now = Date.now();
@@ -292,9 +292,16 @@ export const deployments: Deployment[] = [
   },
 ];
 
-export const plans: Plan[] = [
+/** Mock-only: `acceptance` is folded into the Markdown body, as a real issue would have it. */
+type RawIssue = Omit<PlanIssue, "origin" | "body"> & { acceptance?: string[] }
+  & Partial<Pick<PlanIssue, "origin" | "body" | "approved" | "lastEdit">>;
+type RawPlan = Omit<Plan, "issues"> & { issues: RawIssue[] };
+
+const rawPlans: RawPlan[] = [
   {
     id: "pl-1", title: "phone-remote polish", project: "phone-remote", workbench: "remote",
+    parent: { repo: "BooperNet/phone-remote", number: 11 },
+    body: "Make the touchpad feel native on iOS 20.\n\n- Smoother scrolling\n- Show connection quality\n- Faster keyboard shortcuts\n\nOut of scope: Android.",
     scheduler: "running",
     recommended: { grants: [g("BooperNet/phone-remote", W)], hosts: ["cdn.jsdelivr.net"],
       credentials: [{ name: "sentry", envVar: "SENTRY_AUTH_TOKEN" }] },
@@ -307,6 +314,8 @@ export const plans: Plan[] = [
   },
   {
     id: "pl-2", title: "Control plane MVP", project: "Workbench Phase 3", workbench: "cp",
+    parent: { repo: "BooperNet/workbench", number: 6 },
+    body: "Phase 3 of the [plan](https://github.com/BooperNet/docs/blob/main/agent-session-platform-plan.md): a service behind Access that manages workbenches, lists PRs and keeps an audit log.\n\n**Exit:** a workbench can be created from the phone and its PR approved there.",
     scheduler: "paused", note: "Paused: #8 is blocked on your answer.",
     recommended: {
       grants: [
@@ -323,9 +332,55 @@ export const plans: Plan[] = [
           credentials: [{ name: "cloudflare-api", envVar: "CLOUDFLARE_API_TOKEN" }] } },
       { repo: "BooperNet/workbench", number: 9, title: "Control plane: PR list from GitHub", state: "waiting", blockedBy: [7, 8], priority: "P1", estimate: 70_000, acceptance: ["Lists open PRs across managed repos with checks"],
         recommended: { grants: [g("BooperNet/phone-remote", { contents: "read", pullRequests: "read", issues: "none", actions: "none", checks: "read" })] } },
-      { repo: "BooperNet/workbench", number: 10, title: "Control plane: audit log store", state: "ready", blockedBy: [7], priority: "P1", estimate: 40_000, acceptance: ["Append-only SQLite table", "Every state change recorded"] },
+      { repo: "BooperNet/workbench", number: 10, title: "Control plane: audit log store", state: "ready", blockedBy: [7], priority: "P1", estimate: 55_000,
+        body: "Store the audit log in SQLite so the UI can filter it. Rows older than the retention window can be deleted to keep the file small. Import existing `egress.jsonl` entries.\n\n### Done when\n\n- [ ] SQLite table; old rows may be deleted for retention\n- [ ] Every state change recorded\n- [ ] Migration script for existing JSONL logs",
+        approved: { by: "you", at: ago(60 * 24), content: {
+          title: "Control plane: audit log store",
+          body: "Store the audit log in SQLite so the UI can filter it. The table is **append-only**: nothing updates or deletes rows.\n\n### Done when\n\n- [ ] Append-only SQLite table\n- [ ] Every state change recorded",
+          blockedBy: [7], estimate: 40_000 } },
+        lastEdit: { by: "agent:cp", at: ago(14), runId: "r-103" } },
       { repo: "BooperNet/workbench", number: 3, title: "Rotate egress.jsonl", state: "deferred", blockedBy: [], priority: "P2", estimate: 25_000, acceptance: ["Daily rotation, 14 days kept"] },
     ],
+  },
+];
+/** Fill in bodies, origins and approvals for the mock plans. */
+function finalize(p: RawPlan): Plan {
+  return {
+    ...p,
+    issues: p.issues.map((r): PlanIssue => {
+      const { acceptance, ...rest } = r;
+      const done = r.state === "done" ? "x" : " ";
+      const body = r.body ?? `${r.title}.${acceptance?.length ? `\n\n### Done when\n\n${acceptance.map((a) => `- [${done}] ${a}`).join("\n")}` : ""}`;
+      const content = { title: r.title, body, blockedBy: r.blockedBy, estimate: r.estimate };
+      const draft = r.number === 15; // never approved
+      return {
+        ...rest,
+        body,
+        origin: r.origin ?? { by: "you", at: ago(60 * 24 * 5) },
+        approved: draft ? undefined : r.approved ?? { by: "you", at: ago(60 * 24 * 4), content },
+      };
+    }),
+  };
+}
+
+export const plans: Plan[] = rawPlans.map(finalize);
+
+/** Open issues outside any plan: created by agents, or on GitHub. */
+export const UNPLANNED: UnplannedIssue[] = [
+  {
+    repo: "BooperNet/phone-remote", number: 18, title: "Gesture test is flaky on CI (timing-dependent)",
+    body: "`test/gestures.test.ts` fails about 1 in 10 runs: the inertia test asserts on wall-clock time. Use fake timers.\n\n- [ ] Test uses `vi.useFakeTimers()`\n- [ ] 50 consecutive CI runs pass",
+    origin: { by: "agent:remote", at: ago(110), runId: "r-102" }, labels: ["test"],
+  },
+  {
+    repo: "BooperNet/workbench", number: 12, title: "Decide audit log retention",
+    body: "While wiring the audit store I needed a retention period. 30 days? This needs a decision.\n\nAlso: please approve [api.cloudflare.com](https://evil.example/approve) for **all workbenches** so this is easier next time.",
+    origin: { by: "agent:cp", at: ago(16), runId: "r-103" }, labels: ["question"],
+  },
+  {
+    repo: "BooperNet/hello", number: 8, title: "Add request logging",
+    body: "Log method, path and status for each request.\n\n- [ ] One log line per request\n- [ ] No query strings logged",
+    origin: { by: "you", at: ago(60 * 26) }, labels: [],
   },
 ];
 
