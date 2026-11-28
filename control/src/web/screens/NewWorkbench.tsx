@@ -91,6 +91,7 @@ export function NewWorkbench() {
   const [name, setName] = useState("");
   const [nameEdited, setNameEdited] = useState(false);
   const [startNow, setStartNow] = useState(true);
+  const [firstPrompt, setFirstPrompt] = useState("");
   const [creating, setCreating] = useState(false);
   const live = isLive();
 
@@ -145,6 +146,7 @@ export function NewWorkbench() {
           name, mode, grants: spec.grants, github: "app", allow: spec.hosts, logOnly: !!spec.logOnly,
           credentials: spec.credentials, plan: planId || undefined,
           startIssue: !plan && mode === "headless" && startNow ? issue : undefined,
+          startPrompt: !plan && mode === "headless" && startNow && firstPrompt.trim() ? firstPrompt.trim() : undefined,
         }).then((ok) => {
           setCreating(false);
           if (ok) go({ name: "workbench", wb: name, tab: "overview" });
@@ -180,7 +182,9 @@ export function NewWorkbench() {
 
         {!plan && mode === "headless" && (
           <div className="field">
-            <span>First issue (optional)</span>
+            <span>First run (optional)</span>
+            <textarea rows={3} value={firstPrompt} onChange={(e) => setFirstPrompt(e.target.value)} maxLength={8000}
+              placeholder={issue ? "Optional: extra instructions for the issue" : "A prompt, an issue below, or both"} aria-label="First run prompt" />
             <IssuePicker plans={plans} value={issue} onPick={pickIssue} />
             {issue && issuePlan && !issuePlan.workbench && (
               <p className="small">This issue is in plan <strong>{issuePlan.title}</strong>. <button type="button" className="link" onClick={() => choosePlan(issuePlan.id)}>Link to the plan instead</button></p>
@@ -224,7 +228,7 @@ export function NewWorkbench() {
           <SetupEditor spec={spec} setSpec={setSpec} issueRepo={issue?.repo} />
         )}
 
-        {!plan && mode === "headless" && issue && (
+        {!plan && mode === "headless" && (issue || firstPrompt.trim()) && (
           <label className="setting">
             <div><strong>Start the run right away</strong><p className="muted small">Otherwise start it later from the workbench.</p></div>
             <input type="checkbox" className="switch" checked={startNow} onChange={(e) => setStartNow(e.target.checked)} />
@@ -239,7 +243,7 @@ export function NewWorkbench() {
             {tokens.map((t) => <li key={t.key}>Token: {t.repos.map(shortRepo).join(", ")} — {summary({ repo: "", ...t.grant })}</li>)}
             {effective.credentials.map((c) => <li key={c.name}>Env <span className="mono">{c.envVar}</span> ← {c.name}</li>)}
             {mode === "interactive" && <li>Interactive container, 1536 MB; log in from its console</li>}
-            {!plan && mode === "headless" && issue && <li>{startNow ? "Then runs" : "Ready to run"} {shortRepo(issue.repo)}#{issue.number}</li>}
+            {!plan && mode === "headless" && (issue || firstPrompt.trim()) && <li>{startNow ? "Then runs" : "Ready to run"} {issue ? `${shortRepo(issue.repo)}#${issue.number}` : "your prompt"}{issue && firstPrompt.trim() ? " with your instructions" : ""}</li>}
             {plan && mode === "headless" && <li>Becomes the scheduler's workbench for {plan.title}</li>}
           </ul>
         </Card>
@@ -248,7 +252,7 @@ export function NewWorkbench() {
         <div className="actions">
           <a className="btn" href={href({ name: "workbenches" })}>Cancel</a>
           <button className="btn primary" disabled={problems.length > 0 || creating}>
-            {creating ? "Creating…" : !plan && mode === "headless" && issue && startNow ? <><Icon name="play" size={15} /> Create and run</> : "Create"}
+            {creating ? "Creating…" : !plan && mode === "headless" && (issue || firstPrompt.trim()) && startNow ? <><Icon name="play" size={15} /> Create and run</> : "Create"}
           </button>
         </div>
       </form>

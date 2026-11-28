@@ -109,6 +109,23 @@ describe("API", () => {
     expect(c.input).toBe("--yes open a roadmap issue");
   });
 
+  it("starts runs from a prompt, an issue, or both; the prompt goes on stdin", async () => {
+    await post("/api/workbenches/demo/runs", { prompt: "--yes open a roadmap issue" });
+    let c = ctx.calls.filter((x) => x.cmd.includes("run")).pop()!;
+    expect(c.cmd).toEqual(["python3", "wb", "run", "demo", "--by", "user", "--json", "--prompt-stdin"]);
+    expect(c.input).toBe("--yes open a roadmap issue");
+    await post("/api/workbenches/demo/runs", { repo: "O/hello", issue: 4, prompt: "README only" });
+    c = ctx.calls.filter((x) => x.cmd.includes("run")).pop()!;
+    expect(c.cmd).toContain("--issue=O/hello#4");
+    expect(c.input).toBe("README only");
+    const before = ctx.calls.length;
+    expect((await post("/api/workbenches/demo/runs", {})).statusCode).toBe(400);
+    expect((await post("/api/workbenches/demo/runs", { issue: 4 })).statusCode).toBe(400);
+    expect((await post("/api/workbenches/demo/runs", { prompt: "x".repeat(8001) })).statusCode).toBe(400);
+    expect((await post("/api/workbenches/demo/runs", { repo: "O/other", issue: 1 })).statusCode).toBe(400);
+    expect(ctx.calls.slice(before).some((x) => x.cmd.includes("run"))).toBe(false);
+  });
+
   it("reports wb errors as 400 with wb's message", async () => {
     const r = await app.inject({ method: "DELETE", url: "/api/workbenches/gone", headers: { origin: ORIGIN } });
     expect(r.statusCode).toBe(404); // not in WB_HOME: rejected before wb runs

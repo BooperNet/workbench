@@ -132,9 +132,13 @@ export interface Run {
   id: string;
   workbench: string;
   repo: string;
-  issue: number;
+  /** The issue it works on; absent for a run started from a prompt only. */
+  issue?: number;
+  /** Issue title, or the prompt's first line. */
   issueTitle: string;
-  kind: "issue" | "resume";
+  /** Your instructions, if the run was started with a prompt. */
+  prompt?: string;
+  kind: "issue" | "prompt" | "resume";
   resumes?: string;
   status: RunStatus;
   startedBy: "user" | "scheduler";

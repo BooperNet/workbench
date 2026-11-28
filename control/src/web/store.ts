@@ -238,8 +238,11 @@ export const actions = {
     set(toast(startResume(state, runId, message), "Resumed with your answer"));
   },
 
-  startRun(workbench: string, repo: string, issue: number, title: string): Promise<string | undefined> {
-    return Promise.resolve(mockStartRun(workbench, repo, issue, title));
+  /** Start a run on an issue, from a prompt, or both. */
+  startRun(workbench: string, t: RunTarget): Promise<string | undefined> {
+    const w = state.workbenches.find((x) => x.name === workbench);
+    const firstLine = t.prompt?.trim().split("\n")[0]?.slice(0, 120) ?? "";
+    return Promise.resolve(mockStartRun(workbench, t.issue?.repo ?? w?.repos[0] ?? "", t.issue?.number, t.issue?.title ?? firstLine, t.prompt));
   },
 
   createWorkbench(input: CreateInput): Promise<boolean> {
@@ -461,7 +464,7 @@ export const actions = {
         plans: next.plans.map((p) => ({
           ...p,
           issues: p.issues.map((i) => (i.runId === run.id ? { ...i, state: "done", actual: 40_000, pr } :
-            i.blockedBy.includes(run.issue) && p.id === run.planId ? { ...i, state: "ready" } : i)),
+            run.issue !== undefined && i.blockedBy.includes(run.issue) && p.id === run.planId ? { ...i, state: "ready" } : i)),
         })),
       };
       next = withAudit(next, `agent:${run.workbench}`, "opened PR", `${run.repo.split("/")[1]}#17`);
@@ -662,15 +665,18 @@ export interface CreateInput {
   name: string; mode: WorkbenchMode; grants: RepoGrant[]; github: GithubAuth; allow: string[]; logOnly: boolean;
   credentials: { name: string; envVar: string }[];
   startIssue?: { repo: string; number: number; title: string };
+  startPrompt?: string;
   /** Link to a plan: its setup is used, and a headless one becomes the scheduler's target. */
   plan?: string;
 }
 
-function mockStartRun(workbench: string, repo: string, issue: number, title: string): string {
+export interface RunTarget { issue?: { repo: string; number: number; title: string }; prompt?: string }
+
+function mockStartRun(workbench: string, repo: string, issue: number | undefined, title: string, prompt?: string): string {
   const id = `r-${100 + state.runs.length + 1}`;
 
   const run: Run = {
-    id, workbench, repo, issue, issueTitle: title, kind: "issue", status: "running",
+    id, workbench, repo, issue, issueTitle: title, prompt, kind: issue ? "issue" : "prompt", status: "running",
     startedBy: "user", started: nowIso(), model: "claude-sonnet-5-5", turns: 0,
   };
   let next: State = {
@@ -710,7 +716,9 @@ function mockCreateWorkbench(input: CreateInput): void {
   setTimeout(() => {
       set({ ...state, workbenches: state.workbenches.map((w) => (w.name === input.name ? { ...w, state: "idle" } : w)) });
       const s = input.startIssue;
-      if (s) mockStartRun(input.name, s.repo, s.number, s.title);
+      if (s || input.startPrompt) {
+        mockStartRun(input.name, s?.repo ?? input.grants[0]?.repo ?? "", s?.number, s?.title ?? input.startPrompt!.split("\n")[0]!.slice(0, 120), input.startPrompt);
+      }
     }, 1500);
 }
 

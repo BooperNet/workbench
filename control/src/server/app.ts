@@ -40,11 +40,16 @@ const Bodies = {
     name: z.string().regex(NAME_RE),
     spec,
     startIssue: z.object({ repo: z.string().regex(REPO_RE), number: z.number().int().positive() }).optional(),
+    startPrompt: z.string().max(8000).optional(),
   }),
   setup: spec.partial(),
   power: z.object({ on: z.boolean() }),
   logOnly: z.object({ logOnly: z.boolean() }),
-  run: z.object({ repo: z.string().regex(REPO_RE), issue: z.number().int().positive() }),
+  run: z.object({
+    repo: z.string().regex(REPO_RE).optional(),
+    issue: z.number().int().positive().optional(),
+    prompt: z.string().max(8000).optional(),
+  }).refine((b) => (b.issue !== undefined ? !!b.repo : !!b.prompt?.trim()), "pick an issue (with its repo) or write a prompt"),
   resume: z.object({ message: z.string().min(1).max(4000) }),
   rule: z.object({ host, tier: z.enum(["base", "library"]), note: z.string().max(300).optional() }),
   rulePatch: z.object({ host: host.optional(), tier: z.enum(["base", "library"]).optional(), note: z.string().max(300).optional(), keepOn: z.boolean().default(false) }),
@@ -114,7 +119,7 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
   // --- workbenches --------------------------------------------------------------
   app.post("/api/workbenches", async (req) => {
     const b = p(Bodies.create, req.body);
-    return control.createWorkbench({ name: b.name, spec: { ...b.spec, logOnly: !!b.spec.logOnly }, startIssue: b.startIssue });
+    return control.createWorkbench({ name: b.name, spec: { ...b.spec, logOnly: !!b.spec.logOnly }, startIssue: b.startIssue, startPrompt: b.startPrompt });
   });
   app.put("/api/workbenches/:wb/setup", async (req) => {
     const b = p(Bodies.setup, req.body);
@@ -134,8 +139,7 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
     return { ok: true };
   });
   app.post("/api/workbenches/:wb/runs", async (req) => {
-    const b = p(Bodies.run, req.body);
-    return control.startRun(params(req).wb!, b.repo, b.issue);
+    return control.startRun(params(req).wb!, p(Bodies.run, req.body));
   });
   app.post("/api/workbenches/:wb/runs/:id/resume", async (req) =>
     control.resume(params(req).wb!, params(req).id!, p(Bodies.resume, req.body).message));

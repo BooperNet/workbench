@@ -574,6 +574,7 @@ def parse_issue(ref: str, wb: dict) -> tuple[str, int]:
     return repo, int(m.group(2))
 
 
+MAX_PROMPT = 8000
 FINAL_RE = re.compile(r"^(PR|DONE|BLOCKED|FAILED):\s*(.+)$", re.MULTILINE)
 
 
@@ -646,7 +647,8 @@ def collect_run(name: str, run_id: str) -> dict:
     return meta
 
 
-def start_run(cfg: dict, wb: dict, run_id: str, cmd: list[str], meta: dict) -> dict:
+def start_run(cfg: dict, wb: dict, run_id: str, cmd: list[str], meta: dict,
+              env: dict[str, str] | None = None) -> dict:
     n = wb["name"]
     if wb.get("mode") != "run":
         raise WbError(f"{n} is an interactive (rc) workbench; runs need --mode run")
@@ -675,6 +677,7 @@ def start_run(cfg: dict, wb: dict, run_id: str, cmd: list[str], meta: dict) -> d
            "--secret", f"{SECRET_CLAUDE},type=env,target=CLAUDE_CODE_OAUTH_TOKEN",
            *workbench_mounts(wb), *workbench_env(cfg, wb, "run"),
            "-e", f"WB_RUN_ID={meta.get('workdir_run', run_id)}",
+           *[a for k, v in (env or {}).items() for a in ("-e", f"{k}={v}")],
            *(["-e", f"WB_MODEL={wb['model']}"] if wb.get("model") else []),
            WORKBENCH_IMAGE, *cmd)
     return meta
@@ -1027,15 +1030,31 @@ def validate_cred_meta(meta: dict) -> dict:
 def cmd_run(args: argparse.Namespace) -> None:
     cfg = load_config()
     wb = load_wb(args.name)
-    repo, number = parse_issue(args.issue, wb)
+    prompt = sys.stdin.read().strip() if args.prompt_stdin else (args.prompt or "").strip()
+    if len(prompt) > MAX_PROMPT:
+        raise WbError(f"the prompt is longer than {MAX_PROMPT} characters")
+    if not args.issue and not prompt:
+        raise WbError("give --issue, a prompt (--prompt or --prompt-stdin), or both")
     run_id = new_run_id()
     extra = {k: v for k, v in (("issue_title", args.title), ("started_by", args.by)) if v}
-    meta = start_run(cfg, wb, run_id, ["run-issue.sh", "issue", repo, str(number)],
-                     {"kind": "issue", "repo": repo, "issue": number, **extra})
+    env = {"WB_PROMPT": prompt} if prompt else {}
+    if prompt:
+        extra["prompt"] = prompt
+    if args.issue:
+        repo, number = parse_issue(args.issue, wb)
+        meta = start_run(cfg, wb, run_id, ["run-issue.sh", "issue", repo, str(number)],
+                         {"kind": "issue", "repo": repo, "issue": number, **extra}, env)
+        what = f"{repo}#{number}"
+    else:
+        repo = wb["repos"][0]
+        extra.setdefault("issue_title", prompt.splitlines()[0][:120])
+        meta = start_run(cfg, wb, run_id, ["run-issue.sh", "prompt", repo],
+                         {"kind": "prompt", "repo": repo, **extra}, env)
+        what = "your prompt"
     if args.json:
         print(json.dumps(meta))
         return
-    print(f"started run {run_id} for {repo}#{number} in wb-{wb['name']}-run-{run_id}")
+    print(f"started run {run_id} for {what} in wb-{wb['name']}-run-{run_id}")
     if not args.detach:
         sys.exit(follow(wb["name"], meta["id"]))
 
@@ -1075,7 +1094,8 @@ def cmd_runs(args: argparse.Namespace) -> None:
         meta = read_json(d / "run.json")
         if meta.get("status") == "running":
             meta = collect_run(args.name, d.name)
-        target = f"{meta.get('repo')}#{meta.get('issue')}"
+        target = (f"{meta.get('repo')}#{meta.get('issue')}" if meta.get("issue")
+                  else f"prompt: {meta.get('issue_title', '')[:40]}")
         print(f"{d.name}  {meta.get('status', '?'):10} {meta.get('kind', ''):6} {target}"
               f"  {meta.get('pr') or meta.get('detail') or ''}")
 
@@ -1285,7 +1305,9 @@ def main(argv: list[str] | None = None) -> None:
 
     s = sub.add_parser("run", help="start a non-interactive run for an issue")
     s.add_argument("name")
-    s.add_argument("--issue", required=True, help="OWNER/REPO#N or #N")
+    s.add_argument("--issue", help="OWNER/REPO#N or #N (optional with a prompt)")
+    s.add_argument("--prompt", help="what to do (with --issue: extra instructions)")
+    s.add_argument("--prompt-stdin", action="store_true", help="read the prompt from stdin")
     s.add_argument("-d", "--detach", action="store_true")
     s.add_argument("--title", help="issue title, recorded in run.json")
     s.add_argument("--by", choices=["user", "scheduler"], help="recorded in run.json")

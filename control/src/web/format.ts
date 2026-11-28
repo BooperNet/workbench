@@ -52,3 +52,13 @@ export function withinPattern(host: string, pattern: string): boolean {
   if (host.startsWith("*.")) return host.slice(1).endsWith(suffix);
   return host.endsWith(suffix) && host.length > suffix.length;
 }
+
+/** "#4 Add /healthz" for issue runs, the prompt's first line otherwise. */
+export function runName(r: { issue?: number; issueTitle: string }): string {
+  return r.issue ? `#${r.issue} ${r.issueTitle}` : r.issueTitle;
+}
+
+/** "hello#4", or "prompt" for runs without an issue. */
+export function runRef(r: { repo: string; issue?: number }): string {
+  return r.issue ? `${shortRepo(r.repo)}#${r.issue}` : "prompt";
+}

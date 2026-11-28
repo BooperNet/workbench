@@ -190,6 +190,7 @@ export class Control {
     const run = this.state.runs(wb).find((r) => r.id === id) ?? toRun(raw);
     const events: RunEvent[] = [];
     if (run.kind === "resume" && raw.message) events.push({ t: run.started, type: "text", text: `You: ${raw.message}` });
+    else if (raw.prompt) events.push({ t: run.started, type: "text", text: `You: ${raw.prompt}` });
     events.push(...parseStream(lines, run.started));
     // Gateway decisions during the run, after the stream (the stream has no timestamps).
     const gw = gatewayEvents(this.state.egress(wb, 2000), run.started, run.finished);
@@ -205,13 +206,15 @@ export class Control {
 
   // --- workbenches ----------------------------------------------------------
 
-  async createWorkbench(input: { name: string; spec: WorkbenchSpec; startIssue?: { repo: string; number: number } }): Promise<Workbench> {
+  async createWorkbench(input: { name: string; spec: WorkbenchSpec; startIssue?: { repo: string; number: number }; startPrompt?: string }): Promise<Workbench> {
     const { name, spec } = input;
     if (!NAME_RE.test(name)) throw new CommandError("name: lower-case letters, digits and dashes, max 20");
     await this.checkRepos(spec.grants.map((g) => g.repo));
     await this.locks.run(`wb:${name}`, () => this.wb(["create", name, "--mode", "run", "--spec", "-", "--json"], JSON.stringify(spec)));
     this.audit("created workbench", name, describeSpec(spec));
-    if (input.startIssue) await this.startRun(name, input.startIssue.repo, input.startIssue.number);
+    if (input.startIssue || input.startPrompt) {
+      await this.startRun(name, { repo: input.startIssue?.repo, issue: input.startIssue?.number, prompt: input.startPrompt });
+    }
     return this.getWorkbench(name, await this.containers());
   }
 
@@ -251,16 +254,29 @@ export class Control {
     this.audit("destroyed workbench", name, "logs archived");
   }
 
-  async startRun(name: string, repo: string, issue: number): Promise<Run> {
+  /** A run on an issue, from a prompt, or both (the prompt then adds to the issue). */
+  async startRun(name: string, t: { repo?: string; issue?: number; prompt?: string }): Promise<Run> {
     const w = this.getWorkbench(name, await this.containers());
     if (w.mode !== "headless") throw new CommandError("runs need a headless workbench");
-    if (!REPO_RE.test(repo) || !Number.isInteger(issue) || issue < 1) throw new CommandError("bad issue");
-    if (!w.repos.some((r) => r.toLowerCase() === repo.toLowerCase())) throw new CommandError(`${repo} is not one of ${name}'s repositories`);
-    const title = (this.github.canRead && (await this.github.issueTitle(repo, issue))) || undefined;
-    const raw = await this.locks.run(`wb:${name}`, () => this.wbJson<{ id: string }>([
-      "run", name, "--issue", `${repo}#${issue}`, "--by", "user", "--json", ...(title ? [`--title=${title.slice(0, 300)}`] : []),
-    ]));
-    this.audit("started run", `${name} · ${repo.split("/")[1]}#${issue}`, title);
+    const prompt = t.prompt?.trim() ?? "";
+    if (prompt.length > 8000) throw new CommandError("the prompt is longer than 8000 characters");
+    const args = ["run", name, "--by", "user", "--json"];
+    let title: string | undefined;
+    if (t.issue !== undefined) {
+      const repo = t.repo ?? "";
+      if (!REPO_RE.test(repo) || !Number.isInteger(t.issue) || t.issue < 1) throw new CommandError("bad issue");
+      if (!w.repos.some((r) => r.toLowerCase() === repo.toLowerCase())) throw new CommandError(`${repo} is not one of ${name}'s repositories`);
+      title = (this.github.canRead && (await this.github.issueTitle(repo, t.issue))) || undefined;
+      args.push(`--issue=${repo}#${t.issue}`);
+      if (title) args.push(`--title=${title.slice(0, 300)}`);
+    } else if (!prompt) {
+      throw new CommandError("write a prompt or pick an issue");
+    }
+    // The prompt goes on stdin, never into arguments.
+    if (prompt) args.push("--prompt-stdin");
+    const raw = await this.locks.run(`wb:${name}`, () => this.wbJson<{ id: string }>(args, prompt || undefined));
+    const target = t.issue !== undefined ? `${(t.repo ?? "").split("/")[1]}#${t.issue}` : "prompt";
+    this.audit("started run", `${name} · ${target}`, [title, prompt && `prompt: ${prompt.slice(0, 300)}`].filter(Boolean).join(" · ") || undefined);
     return this.findRun(name, raw.id);
   }
 

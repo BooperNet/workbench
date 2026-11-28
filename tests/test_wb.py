@@ -319,3 +319,65 @@ class WithState(unittest.TestCase):
         p = gateway.Policy.from_dict(wb.build_policy(cfg, w))
         self.assertEqual(len(p.secrets[0].source.groups), 2)
         self.assertEqual(p.secrets[1].header, "authorization")
+
+
+class RunArgs(unittest.TestCase):
+    """wb run: an issue, a prompt, or both (start_run stubbed out)."""
+
+    def setUp(self):
+        self.calls = []
+        self.saved = (wb.start_run, wb.load_wb, wb.load_config)
+        wb.load_config = lambda: CFG
+        wb.load_wb = lambda name: dict(WB)
+        wb.start_run = lambda cfg, w, rid, cmd, meta, env=None: (
+            self.calls.append((cmd, meta, env)) or {"id": rid, **meta})
+
+    def tearDown(self):
+        wb.start_run, wb.load_wb, wb.load_config = self.saved
+
+    def run_wb(self, *argv, stdin=""):
+        import io
+        old_in, old_out = sys.stdin, sys.stdout
+        sys.stdin, sys.stdout = io.StringIO(stdin), io.StringIO()
+        try:
+            wb.cmd_run(wb_args(*argv))
+        finally:
+            sys.stdin, sys.stdout = old_in, old_out
+        return self.calls[-1]
+
+    def test_issue_only(self):
+        cmd, meta, env = self.run_wb("--issue", "#4")
+        self.assertEqual(cmd, ["run-issue.sh", "issue", "BooperNet/hello", "4"])
+        self.assertEqual(env, {})
+
+    def test_prompt_only(self):
+        cmd, meta, env = self.run_wb("--prompt-stdin", stdin="Open a roadmap issue\nwith ideas")
+        self.assertEqual(cmd, ["run-issue.sh", "prompt", "BooperNet/hello"])
+        self.assertEqual(meta["kind"], "prompt")
+        self.assertEqual(meta["issue_title"], "Open a roadmap issue")
+        self.assertEqual(env["WB_PROMPT"], "Open a roadmap issue\nwith ideas")
+
+    def test_issue_and_prompt(self):
+        cmd, meta, env = self.run_wb("--issue", "BooperNet/docs#2", "--prompt", "only the README part")
+        self.assertEqual(cmd[1:], ["issue", "BooperNet/docs", "2"])
+        self.assertEqual(env["WB_PROMPT"], "only the README part")
+        self.assertEqual(meta["prompt"], "only the README part")
+
+    def test_neither_is_an_error(self):
+        with self.assertRaises(wb.WbError):
+            self.run_wb()
+
+    def test_prompt_too_long(self):
+        with self.assertRaises(wb.WbError):
+            self.run_wb("--prompt-stdin", stdin="x" * (wb.MAX_PROMPT + 1))
+
+
+def wb_args(*argv):
+    import argparse
+    ns = argparse.Namespace(name="t", issue=None, prompt=None, prompt_stdin=False, title=None, by=None,
+                            json=True, detach=True)
+    it = iter(argv)
+    for a in it:
+        key = a.lstrip("-").replace("-", "_")
+        ns.__dict__[key] = True if key == "prompt_stdin" else next(it)
+    return ns

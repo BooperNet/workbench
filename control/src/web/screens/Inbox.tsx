@@ -3,7 +3,7 @@ import type { AgentRequest, Deployment, Expiry, PlanIssue, PullRequest, Run } fr
 import { ChecksPill } from "../components/status";
 import { Card, Empty, Icon, Pill, Section, Segmented, Sheet, Untrusted } from "../components/ui";
 import { envValue } from "../credentials";
-import { relTime, shortRepo, validHost, withinPattern } from "../format";
+import { relTime, runRef, shortRepo, validHost, withinPattern } from "../format";
 import { href } from "../router";
 import { actions, changedIssues, EXPIRY_LABEL, useStore } from "../store";
 import { actorLabel } from "./Issue";
@@ -48,7 +48,7 @@ function RequestCard({ r }: { r: AgentRequest }) {
         <a className="chip" href={href({ name: "workbench", wb: r.workbench, tab: "overview" })}>
           <Icon name="bench" size={13} /> {r.workbench}
         </a>
-        {run && <a className="chip" href={href({ name: "run", id: run.id })}>run {run.id} · #{run.issue}</a>}
+        {run && <a className="chip" href={href({ name: "run", id: run.id })}>run {run.id} · {runRef(run)}</a>}
       </div>
       <Untrusted>{r.reason}</Untrusted>
       {warns.map((w) => <p key={w} className="warn-line"><Icon name="alert" size={14} /> {w}</p>)}
@@ -156,7 +156,7 @@ function BlockedCard({ run }: { run: Run }) {
     <Card className="blocked">
       <div className="row between">
         <a className="row gap-s small" href={href({ name: "run", id: run.id })}>
-          <Icon name="bench" size={14} /> {run.workbench} · {shortRepo(run.repo)}#{run.issue}
+          <Icon name="bench" size={14} /> {run.workbench} · {runRef(run)}
         </a>
         <span className="muted small">{run.finished && relTime(run.finished)}</span>
       </div>

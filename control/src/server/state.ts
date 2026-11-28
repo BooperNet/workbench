@@ -64,7 +64,8 @@ interface RawRun {
   container: string;
   started: string;
   status: string;
-  kind?: "issue" | "resume";
+  kind?: "issue" | "prompt" | "resume";
+  prompt?: string;
   repo?: string;
   issue?: number;
   issue_title?: string;
@@ -88,8 +89,9 @@ export function toRun(r: RawRun): Run {
     id: r.id,
     workbench: r.workbench,
     repo: r.repo ?? "",
-    issue: r.issue ?? 0,
-    issueTitle: r.issue_title || `Issue #${r.issue ?? "?"}`,
+    issue: r.issue ?? undefined,
+    issueTitle: r.issue_title || (r.issue ? `Issue #${r.issue}` : "Prompt"),
+    prompt: r.prompt,
     kind: r.kind ?? "issue",
     resumes: r.resumes,
     status,

@@ -6,7 +6,7 @@ import { HostChecklist } from "../components/HostChecklist";
 import { RunPill, runLabel, WorkbenchPill } from "../components/status";
 import { Card, Empty, Icon, KeyVal, Pill, Section, Segmented, Sheet } from "../components/ui";
 export { NewWorkbench } from "./NewWorkbench";
-import { duration, relTime, shortRepo, tokens } from "../format";
+import { duration, relTime, runName, shortRepo, tokens } from "../format";
 import { summary, tokenGroups } from "../grants";
 import { go, href, type Route } from "../router";
 import { actions, isLive, useStore } from "../store";
@@ -42,13 +42,13 @@ export function WorkbenchList() {
               </div>
               {current ? (
                 <div className="small">
-                  <span className="live-dot" /> #{current.issue} {current.issueTitle}
+                  <span className="live-dot" /> {runName(current)}
                   <span className="muted"> · {duration(current.started)}</span>
                 </div>
               ) : w.mode === "interactive" ? (
                 <div className="small muted">{w.loggedIn ? "Remote Control ready" : "Needs claude.ai login"}</div>
               ) : last ? (
-                <div className="small muted">Last: #{last.issue} · {runLabel(last.status).toLowerCase()} · {relTime(last.finished ?? last.started)}</div>
+                <div className="small muted">Last: {runName(last)} · {runLabel(last.status).toLowerCase()} · {relTime(last.finished ?? last.started)}</div>
               ) : <div className="small muted">No runs yet</div>}
               <div className="row gap-s wrap tiny">
                 <span className={`gw gw-${w.gateway}`}><Icon name="shield" size={12} /> gateway {w.gateway}</span>
@@ -98,7 +98,7 @@ export function WorkbenchDetail({ name, tab }: { name: string; tab: Extract<Rout
           <div className="row gap-s">
             {w.mode === "headless" && (
               <button className="btn primary" disabled={!!current || w.state === "stopped"} onClick={() => setRunSheet(true)}>
-                <Icon name="play" size={15} /> Run issue
+                <Icon name="play" size={15} /> New run
               </button>
             )}
             {w.mode === "interactive" && (
@@ -113,7 +113,7 @@ export function WorkbenchDetail({ name, tab }: { name: string; tab: Extract<Rout
       {tab === "overview" && <Overview w={w} runs={runs} current={current} />}
       {tab === "runs" && <RunList runs={runs} />}
       {tab === "settings" && <Settings w={w} />}
-      <Sheet open={runSheet} title={`Run an issue in ${w.name}`} onClose={() => setRunSheet(false)}>
+      <Sheet open={runSheet} title={`New run in ${w.name}`} onClose={() => setRunSheet(false)}>
         <RunIssueForm w={w} onDone={() => setRunSheet(false)} />
       </Sheet>
     </div>
@@ -126,7 +126,7 @@ function Overview({ w, runs, current }: { w: Workbench; runs: Run[]; current?: R
       {current && (
         <Card href={href({ name: "run", id: current.id })} className="current-run">
           <div className="row between"><span className="small muted">Running now</span><RunPill status={current.status} /></div>
-          <p className="title">#{current.issue} {current.issueTitle}</p>
+          <p className="title">{runName(current)}</p>
           <div className="small muted">{duration(current.started)} · {current.turns} turns · {tokens(current.usage?.outputTokens ?? 0)} output tokens</div>
         </Card>
       )}
@@ -174,7 +174,7 @@ function RunList({ runs }: { runs: Run[] }) {
         <li key={r.id}>
           <a className="list-row" href={href({ name: "run", id: r.id })}>
             <RunPill status={r.status} />
-            <span className="grow ellipsis">#{r.issue} {r.issueTitle}{r.kind === "resume" && <span className="muted"> (resume)</span>}</span>
+            <span className="grow ellipsis">{runName(r)}{r.kind === "resume" && <span className="muted"> (resume)</span>}</span>
             <span className="muted small nowrap">{relTime(r.started)}</span>
           </a>
         </li>
@@ -316,15 +316,28 @@ function RunIssueForm({ w, onDone }: { w: Workbench; onDone: () => void }) {
   const open = useStore((s) => s.openIssues);
   useEffect(() => { w.repos.forEach((r) => actions.loadIssues(r)); }, [w.repos]);
   const issues = useMemo(() => w.repos.flatMap((r) => (open[r] ?? []).map((i) => ({ ...i, repo: r }))), [w.repos, open]);
-  const [pick, setPick] = useState(0);
+  const [prompt, setPrompt] = useState("");
+  const [pick, setPick] = useState(-1); // -1: no issue
   const [starting, setStarting] = useState(false);
   const issue = issues[pick];
-  if (!issue) return <Empty>No open issues in this workbench's repos.</Empty>;
+  const ready = !!prompt.trim() || !!issue;
   return (
     <div className="form">
+      <label className="field">
+        <span>Prompt</span>
+        <textarea rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} maxLength={8000}
+          placeholder={issue ? "Optional: extra instructions for this issue" : "What should the agent do?"} />
+        <small className="muted">{issue ? "Your instructions come first; the issue is context." : "Or attach an issue below; it's then the task."}</small>
+      </label>
       <div className="field">
-        <span>Open issues</span>
+        <span>Issue (optional)</span>
         <ul className="list pick">
+          <li>
+            <label className="list-row">
+              <input type="radio" name="issue" checked={pick === -1} onChange={() => setPick(-1)} />
+              <span className="grow muted">No issue</span>
+            </label>
+          </li>
           {issues.map((i, n) => (
             <li key={`${i.repo}#${i.number}`}>
               <label className="list-row">
@@ -334,14 +347,18 @@ function RunIssueForm({ w, onDone }: { w: Workbench; onDone: () => void }) {
               </label>
             </li>
           ))}
+          {issues.length === 0 && <li className="list-row muted small">No open issues in this workbench's repos.</li>}
         </ul>
       </div>
-      <p className="fine">A fresh container clones {w.repos.map(shortRepo).join(", ")}, reads the issue, and runs Claude non-interactively. It stops with PR, BLOCKED or FAILED.</p>
+      <p className="fine">A fresh container clones {w.repos.map(shortRepo).join(", ")} and runs Claude non-interactively. It ends with PR, DONE, BLOCKED or FAILED.</p>
       <div className="actions">
         <button className="btn" onClick={onDone}>Cancel</button>
-        <button className="btn primary" disabled={starting} onClick={() => {
+        <button className="btn primary" disabled={starting || !ready} onClick={() => {
           setStarting(true);
-          void actions.startRun(w.name, issue.repo, issue.number, issue.title).then((id) => {
+          void actions.startRun(w.name, {
+            issue: issue && { repo: issue.repo, number: issue.number, title: issue.title },
+            prompt: prompt.trim() || undefined,
+          }).then((id) => {
             setStarting(false);
             onDone();
             if (id) go({ name: "run", id });

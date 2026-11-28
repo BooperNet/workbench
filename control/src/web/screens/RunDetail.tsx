@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { RunEvent } from "../../shared/types";
 import { RunPill } from "../components/status";
 import { Card, Empty, Icon, KeyVal, Meter, Section, Untrusted } from "../components/ui";
-import { clock, duration, relTime, shortRepo, tokens } from "../format";
+import { clock, duration, relTime, runName, shortRepo, tokens } from "../format";
 import { href } from "../router";
 import { actions, isLive, useStore } from "../store";
 
@@ -57,7 +57,7 @@ export function RunDetail({ id }: { id: string }) {
           <Icon name="back" size={16} /> {run.workbench}
         </a>
         <div className="row between gap-s wrap">
-          <h1 className="run-title">#{run.issue} {run.issueTitle}</h1>
+          <h1 className="run-title">{runName(run)}</h1>
           <RunPill status={run.status} />
         </div>
         {isLive() && run.status === "running" && (

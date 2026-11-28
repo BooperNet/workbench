@@ -101,13 +101,17 @@ const liveActions: Partial<typeof actions> = {
   async createWorkbench(input: CreateInput) {
     const spec: WorkbenchSpec = { grants: input.grants, hosts: input.allow, credentials: input.credentials, logOnly: input.logOnly };
     const w = await act(`Creating ${input.name}…`, () => api<Workbench>("POST", "/api/workbenches", {
-      name: input.name, spec, ...(input.startIssue ? { startIssue: { repo: input.startIssue.repo, number: input.startIssue.number } } : {}),
-    }), (wb) => `${wb.name} is ready${input.startIssue ? `; run started for #${input.startIssue.number}` : ""}`);
+      name: input.name, spec,
+      ...(input.startIssue ? { startIssue: { repo: input.startIssue.repo, number: input.startIssue.number } } : {}),
+      ...(input.startPrompt ? { startPrompt: input.startPrompt } : {}),
+    }), (wb) => `${wb.name} is ready${input.startIssue || input.startPrompt ? "; run started" : ""}`);
     return !!w;
   },
-  async startRun(workbench, repo, issue) {
-    const r = await act(`Starting a run for #${issue}…`, () => api<Run>("POST", `/api/workbenches/${enc(workbench)}/runs`, { repo, issue }),
-      () => `Started run for #${issue}`);
+  async startRun(workbench, t) {
+    const body = { ...(t.issue ? { repo: t.issue.repo, issue: t.issue.number } : {}), ...(t.prompt ? { prompt: t.prompt } : {}) };
+    const what = t.issue ? `#${t.issue.number}` : "your prompt";
+    const r = await act(`Starting a run for ${what}…`, () => api<Run>("POST", `/api/workbenches/${enc(workbench)}/runs`, body),
+      () => `Started run for ${what}`);
     return r?.id;
   },
   resume(runId, message) {
