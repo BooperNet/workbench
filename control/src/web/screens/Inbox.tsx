@@ -1,0 +1,285 @@
+import { useState } from "react";
+import type { AgentRequest, Deployment, Expiry, PullRequest, Run } from "../../shared/types";
+import { ChecksPill } from "../components/status";
+import { Card, Empty, Icon, Pill, Section, Segmented, Sheet, Untrusted } from "../components/ui";
+import { relTime, shortRepo, validHost, withinPattern } from "../format";
+import { href } from "../router";
+import { actions, EXPIRY_LABEL, useStore } from "../store";
+
+/** Requests that touch something the plan keeps out of scope get a warning. */
+function warnings(r: AgentRequest): string[] {
+  const w: string[] = [];
+  if (r.kind === "repo" && r.repo === "BooperNet/infra") {
+    w.push("infra's PR workflows get secrets. The plan keeps it out of workbenches until that's fixed.");
+  }
+  if (r.kind === "repo" && r.permission === "write") w.push("Write lets the agent push branches and open PRs there.");
+  if (r.kind === "egress" && r.domain.startsWith("*.")) w.push("Wildcard: covers every subdomain. Narrow it if you can.");
+  if (r.kind === "secret") w.push("The gateway injects it; the agent never sees the value but can use it on these hosts.");
+  return w;
+}
+
+const KIND = {
+  egress: { icon: "globe", title: "Network access" },
+  secret: { icon: "key", title: "Credential" },
+  repo: { icon: "repo", title: "Repository access" },
+} as const;
+
+function RequestCard({ r }: { r: AgentRequest }) {
+  const [open, setOpen] = useState(false);
+  const run = useStore((s) => s.runs.find((x) => x.id === r.runId));
+  const k = KIND[r.kind];
+  const warns = warnings(r);
+  // No one-tap approval for wildcards, credentials or repo access.
+  const risky = warns.length > 0;
+  return (
+    <Card className="request">
+      <div className="row between">
+        <div className="row gap-s muted small"><Icon name={k.icon} size={15} /> {k.title}</div>
+        <span className="muted small">{relTime(r.created)}</span>
+      </div>
+      <div className="target mono">
+        {r.kind === "egress" && r.domain}
+        {r.kind === "secret" && <>{r.name}<span className="target-sub">{r.scope} · on {r.hosts.join(", ")}</span></>}
+        {r.kind === "repo" && <>{r.repo}<span className="target-sub">{r.permission}</span></>}
+      </div>
+      <div className="row gap-s wrap small">
+        <a className="chip" href={href({ name: "workbench", wb: r.workbench, tab: "overview" })}>
+          <Icon name="bench" size={13} /> {r.workbench}
+        </a>
+        {run && <a className="chip" href={href({ name: "run", id: run.id })}>run {run.id} · #{run.issue}</a>}
+      </div>
+      <Untrusted>{r.reason}</Untrusted>
+      {warns.map((w) => <p key={w} className="warn-line"><Icon name="alert" size={14} /> {w}</p>)}
+      <div className="actions">
+        <button className="btn" onClick={() => actions.decide(r.id, { approve: false })}>Deny</button>
+        {risky ? (
+          <button className="btn primary" onClick={() => setOpen(true)}>Review…</button>
+        ) : (
+          <>
+            <button className="btn" onClick={() => setOpen(true)}>Change…</button>
+            <button className="btn primary" onClick={() => actions.decide(r.id, { approve: true, expiry: "run" })}>
+              Allow for this run
+            </button>
+          </>
+        )}
+      </div>
+      <Sheet open={open} title={`${k.title} for ${r.workbench}`} onClose={() => setOpen(false)}>
+        <DecideForm r={r} onDone={() => setOpen(false)} />
+      </Sheet>
+    </Card>
+  );
+}
+
+function DecideForm({ r, onDone }: { r: AgentRequest; onDone: () => void }) {
+  const requested = r.kind === "egress" ? r.domain : r.kind === "repo" ? r.permission : r.scope;
+  const [value, setValue] = useState(requested);
+  const [expiry, setExpiry] = useState<Expiry>("run");
+  const [note, setNote] = useState("");
+  const egressError = r.kind === "egress" && (!validHost(value) || !withinPattern(value, r.domain))
+    ? `Must be ${r.domain} or narrower` : undefined;
+  return (
+    <form className="form" onSubmit={(e) => { e.preventDefault(); }}>
+      {r.kind === "egress" && (
+        <label className="field">
+          <span>Host to allow</span>
+          <input className="mono" value={value} onChange={(e) => setValue(e.target.value.trim().toLowerCase())}
+            autoCapitalize="off" autoCorrect="off" spellCheck={false} />
+          <small className={egressError ? "error" : "muted"}>
+            {egressError ?? "You can narrow a wildcard to one host, never widen it."}
+          </small>
+        </label>
+      )}
+      {r.kind === "repo" && (
+        <label className="field">
+          <span>Permission</span>
+          <Segmented label="Permission" value={value} onChange={setValue}
+            options={[{ value: "read", label: "Read" }, ...(r.permission === "write" ? [{ value: "write", label: "Write" }] : [])]} />
+        </label>
+      )}
+      {r.kind === "secret" && (
+        <div className="field">
+          <span>Scope</span>
+          <div className="mono box">{r.scope}</div>
+          <small className="muted">Scopes are fixed by the credential. Create a narrower one in Proton Pass to change it.</small>
+        </div>
+      )}
+      <div className="field">
+        <span>Expires</span>
+        <Segmented label="Expiry" value={expiry} onChange={setExpiry}
+          options={(["run", "1h", "24h", "7d", "never"] as Expiry[]).map((v) => ({
+            value: v, label: v === "run" ? "This run" : v === "never" ? "Never" : v,
+          }))} />
+        <small className="muted">Access lasts {EXPIRY_LABEL[expiry]}.</small>
+      </div>
+      <label className="field">
+        <span>Note to the agent (optional)</span>
+        <textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} />
+      </label>
+      <div className="actions">
+        <button type="button" className="btn danger"
+          onClick={() => { actions.decide(r.id, { approve: false, note: note || undefined }); onDone(); }}>Deny</button>
+        <button type="button" className="btn primary" disabled={!!egressError}
+          onClick={() => {
+            actions.decide(r.id, { approve: true, expiry, narrowed: value !== requested ? value : undefined, note: note || undefined });
+            onDone();
+          }}>
+          Approve{value !== requested ? " narrowed" : ""}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function BlockedCard({ run }: { run: Run }) {
+  const [answer, setAnswer] = useState("");
+  return (
+    <Card className="blocked">
+      <div className="row between">
+        <a className="row gap-s small" href={href({ name: "run", id: run.id })}>
+          <Icon name="bench" size={14} /> {run.workbench} · {shortRepo(run.repo)}#{run.issue}
+        </a>
+        <span className="muted small">{run.finished && relTime(run.finished)}</span>
+      </div>
+      <p className="title">{run.issueTitle}</p>
+      <Untrusted label="Agent's question">{run.detail ?? ""}</Untrusted>
+      <label className="field">
+        <span>Your answer</span>
+        <textarea rows={3} value={answer} placeholder="The run resumes in the same session with this message."
+          onChange={(e) => setAnswer(e.target.value)} />
+      </label>
+      <div className="actions">
+        <a className="btn" href={href({ name: "run", id: run.id })}>Open run</a>
+        <button className="btn primary" disabled={!answer.trim()}
+          onClick={() => actions.resume(run.id, answer.trim())}>
+          <Icon name="play" size={15} /> Resume
+        </button>
+      </div>
+    </Card>
+  );
+}
+
+function PrCard({ pr }: { pr: PullRequest }) {
+  const [sendBack, setSendBack] = useState(false);
+  const [comment, setComment] = useState("");
+  const gh = `https://github.com/${pr.repo}/pull/${pr.number}`;
+  return (
+    <Card className="pr">
+      <div className="row between">
+        <div className="row gap-s small muted"><Icon name="pr" size={15} /> {shortRepo(pr.repo)}#{pr.number}</div>
+        <span className="muted small">{relTime(pr.created)}</span>
+      </div>
+      <p className="title">{pr.title}</p>
+      <div className="row gap-s wrap small">
+        <ChecksPill state={pr.checks} summary={pr.checkSummary} />
+        <span className="diffstat"><span className="add">+{pr.additions}</span> <span className="del">−{pr.deletions}</span> · {pr.files} files</span>
+        {pr.closesIssue && <span className="muted">closes #{pr.closesIssue}</span>}
+      </div>
+      <div className="row gap-s wrap small muted">
+        <span className="mono">{pr.branch}</span>
+        <span>by {pr.author}</span>
+        {pr.workbench && <a className="chip" href={href({ name: "workbench", wb: pr.workbench, tab: "overview" })}>{pr.workbench}</a>}
+        {pr.runId && <a className="chip" href={href({ name: "run", id: pr.runId })}>run {pr.runId}</a>}
+      </div>
+      {sendBack && (
+        <label className="field">
+          <span>What should change?</span>
+          <textarea rows={3} value={comment} onChange={(e) => setComment(e.target.value)}
+            placeholder="Posted as a review comment, then the agent resumes its session." />
+        </label>
+      )}
+      <div className="actions">
+        <a className="btn" href={gh} target="_blank" rel="noreferrer">Diff <Icon name="external" size={13} /></a>
+        {pr.workbench && (sendBack
+          ? <button className="btn" disabled={!comment.trim()}
+              onClick={() => actions.reviewPr(pr.repo, pr.number, "send-back", comment.trim())}>Send back</button>
+          : <button className="btn" onClick={() => setSendBack(true)}>Changes…</button>)}
+        <button className="btn primary" disabled={pr.checks === "failure" || pr.checks === "pending"}
+          title={pr.checks === "failure" ? "Checks must pass before merging" : undefined}
+          onClick={() => actions.reviewPr(pr.repo, pr.number, "merge")}>
+          Approve & merge
+        </button>
+      </div>
+      <p className="fine">Approves and merges as you through GitHub, never as the bot.</p>
+    </Card>
+  );
+}
+
+function DeploymentCard({ d }: { d: Deployment }) {
+  return (
+    <Card className="deploy">
+      <div className="row between">
+        <div className="row gap-s small muted"><Icon name="rocket" size={15} /> {shortRepo(d.repo)}</div>
+        <span className="muted small">{relTime(d.requested)}</span>
+      </div>
+      <p className="title">Deploy to <span className="mono">{d.environment}</span></p>
+      <div className="row gap-s wrap small muted">
+        <span>{d.workflow}</span><span className="mono">{d.ref} @ {d.sha}</span>
+      </div>
+      <div className="actions">
+        <a className="btn" href={`https://github.com/${d.repo}/actions`} target="_blank" rel="noreferrer">
+          Run <Icon name="external" size={13} />
+        </a>
+        <button className="btn danger" onClick={() => actions.decideDeployment(d.id, false)}>Reject</button>
+        <button className="btn primary" onClick={() => actions.decideDeployment(d.id, true)}>Approve</button>
+      </div>
+    </Card>
+  );
+}
+
+export function Inbox() {
+  const requests = useStore((s) => s.requests);
+  const blocked = useStore((s) => s.runs.filter((r) => r.status === "blocked"));
+  const pulls = useStore((s) => s.pulls.filter((p) => p.reviewState === "review-needed"));
+  const deployments = useStore((s) => s.deployments.filter((d) => d.state === "waiting"));
+  const pending = requests.filter((r) => r.state === "pending");
+  const decided = requests.filter((r) => r.state !== "pending");
+  const total = pending.length + blocked.length + pulls.length + deployments.length;
+  const [showHistory, setShowHistory] = useState(false);
+
+  return (
+    <div className="screen">
+      <header className="screen-head">
+        <h1>Inbox</h1>
+        <p className="muted">{total === 0 ? "Nothing waiting on you." : `${total} waiting on you`}</p>
+      </header>
+
+      {pending.length > 0 && (
+        <Section title="Agent requests" count={pending.length}>
+          {pending.map((r) => <RequestCard key={r.id} r={r} />)}
+        </Section>
+      )}
+      {blocked.length > 0 && (
+        <Section title="Blocked runs" count={blocked.length}>
+          {blocked.map((r) => <BlockedCard key={r.id} run={r} />)}
+        </Section>
+      )}
+      {deployments.length > 0 && (
+        <Section title="Deployments" count={deployments.length}>
+          {deployments.map((d) => <DeploymentCard key={d.id} d={d} />)}
+        </Section>
+      )}
+      <Section title="Pull requests" count={pulls.length}>
+        {pulls.length ? pulls.map((p) => <PrCard key={`${p.repo}#${p.number}`} pr={p} />)
+          : <Empty>No PRs need review.</Empty>}
+      </Section>
+
+      <Section title="Decided" action={
+        <button className="link" onClick={() => setShowHistory(!showHistory)}>{showHistory ? "Hide" : `Show ${decided.length}`}</button>
+      }>
+        {showHistory && (
+          <ul className="list">
+            {decided.map((r) => (
+              <li key={r.id} className="list-row">
+                <Pill tone={r.state === "approved" ? "ok" : "danger"}>{r.state}</Pill>
+                <span className="mono grow ellipsis">
+                  {r.kind === "egress" ? (r.decision?.narrowed ?? r.domain) : r.kind === "repo" ? r.repo : r.name}
+                </span>
+                <span className="muted small">{r.workbench} · {r.decidedAt && relTime(r.decidedAt)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Section>
+    </div>
+  );
+}

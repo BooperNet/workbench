@@ -1,0 +1,53 @@
+# Workbench control panel (mockup)
+
+Phone-first UI for the control plane (plan Phase 3 and later), running on mock
+data. Every action changes this page's in-memory state and writes an audit
+entry, the way the real service will. Nothing talks to Podman or GitHub yet.
+
+```sh
+npm install
+npm run dev        # http://127.0.0.1:5180 (local only)
+npm test           # store, routing and rule logic
+npm run typecheck
+npm run build      # dist/web
+```
+
+## Screens
+
+| Route | What it shows |
+| --- | --- |
+| `#/inbox` | Everything waiting on you: agent requests (egress, credential, repo), blocked runs to answer, pending deployments, PRs to approve and merge |
+| `#/workbenches` | Workbench list; create form (repos, mode, GitHub access, extra hosts, log-only) |
+| `#/workbenches/<name>[/runs\|/network\|/settings]` | Overview, runs, live allowlist and egress, gateway mode, stop/start/destroy |
+| `#/runs/<id>` | Live run log (agent text, tool calls, gateway decisions), outcome, usage against the estimate, resume |
+| `#/plans`, `#/plans/<id>` | Plans from GitHub issues: dependency order, estimates and actuals, scheduler pause/resume, quota and interactive reserve |
+| `#/activity/audit`, `#/activity/egress` | Append-only audit log; egress across workbenches (denied, credential used) |
+| `#/console/<name>` | Login console for interactive workbenches: runs only `claude auth login` and the Remote Control prompt |
+
+Below 900 px there's a bottom tab bar; above it, a sidebar.
+
+## Design rules it encodes
+
+- **Agent text is untrusted.** Request reasons, blocked-run questions and log
+  text are shown verbatim, in a marked box, with no links or markdown. The
+  exact domain, credential and scope are shown separately and prominently.
+- **No one-tap approval for risky requests.** Wildcards, credentials and repo
+  access open a review sheet. Approvals can only **narrow** what was asked
+  (a host within the requested pattern, read instead of write) and always
+  carry an expiry.
+- **The user approves as themselves.** PR merges and deployment approvals go
+  through the user's GitHub identity, never the bot's. Merge is disabled
+  while checks fail or are running.
+- **Quota applies only to scheduled work.** The usage panel shows the
+  interactive reserve, the next issue's estimate, and whether the reading is
+  reported or estimated.
+
+## Structure
+
+- `src/shared/types.ts`: the data the control plane API will serve. The
+  Phase 3 server implements these shapes.
+- `src/web/store.ts`: mock state and actions (`applyDecision`, `quotaCheck`
+  and the rest), replaced by API calls later.
+- `src/web/mock.ts`: mock data, timestamps relative to page load.
+- `src/web/screens/`, `src/web/components/`: React 19, no router or UI
+  library; hash routing in `router.ts`.
