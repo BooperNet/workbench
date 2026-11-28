@@ -64,7 +64,7 @@ export function RunDetail({ id }: { id: string }) {
           <div className="actions"><button className="btn" onClick={() => actions.stopRun(run.id)}><Icon name="stop" size={15} /> Stop run</button></div>
         )}
         <p className="muted small">
-          {shortRepo(run.repo)} · run {run.id}{run.resumes && ` · resumes ${run.resumes}`} · started by {run.startedBy} {relTime(run.started)} · {duration(run.started, run.finished)}
+          {shortRepo(run.repo)} · run {run.id}{(run.rounds ?? 1) > 1 && ` · ${run.rounds} rounds`}{run.resumes && ` · resumes ${run.resumes}`} · started by {run.startedBy} {relTime(run.started)} · {duration(run.started, run.finished)}
         </p>
       </header>
 

@@ -742,29 +742,26 @@ function applySetup(wb: string, setup: WorkbenchSpec): void {
   set(next);
 }
 
+/** Resuming continues the same run: a new round, appended to its log. */
 function startResume(s: State, runId: string, message: string): State {
   const prev = s.runs.find((r) => r.id === runId);
   if (!prev) return s;
-  const id = `r-${100 + s.runs.length + 1}`;
-  const run: Run = {
-    ...prev, id, kind: "resume", resumes: prev.id, status: "running", startedBy: "user",
-    started: nowIso(), finished: undefined, detail: undefined, pr: prev.pr, turns: 0,
-    usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
-  };
   let next: State = {
     ...s,
-    runs: [run, ...s.runs.map((r) => (r.id === runId && r.status === "blocked" ? { ...r, status: "done" as const } : r))],
+    runs: s.runs.map((r) => (r.id === runId
+      ? { ...r, status: "running" as const, finished: undefined, detail: undefined, rounds: (r.rounds ?? 1) + 1 } : r)),
     runEvents: {
       ...s.runEvents,
-      [id]: [
-        { t: nowIso(), type: "workbench", msg: `resuming session ${prev.sessionId ?? ""}` },
-        { t: nowIso(), type: "text", text: `User: ${message}` },
+      [runId]: [
+        ...(s.runEvents[runId] ?? []),
+        { t: nowIso(), type: "workbench", msg: "resumed" },
+        { t: nowIso(), type: "text", text: `You: ${message}` },
       ],
     },
-    workbenches: s.workbenches.map((w) => (w.name === prev.workbench ? { ...w, state: "running", currentRunId: id } : w)),
+    workbenches: s.workbenches.map((w) => (w.name === prev.workbench ? { ...w, state: "running", currentRunId: runId } : w)),
     plans: s.plans.map((p) => (p.id === prev.planId ? {
       ...p, scheduler: "running", note: undefined,
-      issues: p.issues.map((i) => (i.runId === runId ? { ...i, state: "running", runId: id } : i)),
+      issues: p.issues.map((i) => (i.runId === runId ? { ...i, state: "running" } : i)),
     } : p)),
   };
   next = withAudit(next, "you", "resumed run", `${prev.workbench} · ${prev.repo.split("/")[1]}#${prev.issue}`, message);

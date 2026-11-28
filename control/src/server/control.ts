@@ -10,7 +10,7 @@ import type {
 import type { Config } from "./config.ts";
 import { CommandError, Locks, wbError, type Exec } from "./exec.ts";
 import type { GitHub, OpenIssue } from "./github.ts";
-import { LABEL, StateReader, gatewayEvents, parseContainers, parseStream, readAudit, readJson, toRun, type Container } from "./state.ts";
+import { LABEL, StateReader, gatewayEvents, parseContainers, parseStream, readAudit, readJson, threadRun, toRun, type Container } from "./state.ts";
 
 export const NAME_RE = /^[a-z][a-z0-9-]{0,19}$/;
 export const CRED_RE = /^[a-z][a-z0-9-]{1,39}$/;
@@ -127,8 +127,8 @@ export class Control {
 
   prOrigin = (url: string) => {
     for (const n of this.state.workbenchNames()) {
-      const r = this.state.rawRuns(n).find((x) => x.pr === url);
-      if (r) return { workbench: n, runId: r.id };
+      const t = this.state.threads(n).find((rounds) => rounds.some((x) => x.pr === url));
+      if (t) return { workbench: n, runId: t[0]!.id };
     }
     return undefined;
   };
@@ -172,31 +172,41 @@ export class Control {
     };
   }
 
+  /** A run's log: every round in order, your answers between them. */
   async runEvents(wb: string, id: string): Promise<{ run: Run; events: RunEvent[] }> {
     if (!NAME_RE.test(wb) || !RUN_RE.test(id)) throw new CommandError("no such run", 404);
-    let raw = this.state.rawRun(wb, id);
-    if (!raw) throw new CommandError("no such run", 404);
-    let lines: string[];
-    if (raw.status === "running") {
-      const r = await this.exec([this.cfg.podman, "logs", raw.container], { timeoutMs: 30_000 });
-      lines = r.stdout.split("\n");
-      if (r.code !== 0 || !(await this.containers()).some((c) => c.name === raw!.container && c.state === "running")) {
+    let rounds = this.state.thread(wb, id);
+    if (!rounds) throw new CommandError("no such run", 404);
+    const live = new Map<string, string[]>();
+    const current = rounds[rounds.length - 1]!;
+    if (current.status === "running") {
+      const r = await this.exec([this.cfg.podman, "logs", current.container], { timeoutMs: 30_000 });
+      live.set(current.id, r.stdout.split("\n"));
+      if (r.code !== 0 || !(await this.containers()).some((c) => c.name === current.container && c.state === "running")) {
         await this.locks.run(`wb:${wb}`, () => this.wb(["runs", wb]).catch(() => ""));
-        raw = this.state.rawRun(wb, id) ?? raw;
+        rounds = this.state.thread(wb, id) ?? rounds;
       }
-    } else {
-      lines = existsSync(this.state.streamPath(wb, id)) ? readFileSync(this.state.streamPath(wb, id), "utf8").split("\n") : [];
     }
-    const run = this.state.runs(wb).find((r) => r.id === id) ?? toRun(raw);
+    const egress = this.state.egress(wb, 2000);
     const events: RunEvent[] = [];
-    if (run.kind === "resume" && raw.message) events.push({ t: run.started, type: "text", text: `You: ${raw.message}` });
-    else if (raw.prompt) events.push({ t: run.started, type: "text", text: `You: ${raw.prompt}` });
-    events.push(...parseStream(lines, run.started));
-    // Gateway decisions during the run, after the stream (the stream has no timestamps).
-    const gw = gatewayEvents(this.state.egress(wb, 2000), run.started, run.finished);
-    const result = events.findIndex((e) => e.type === "result");
-    if (result >= 0) events.splice(result, 0, ...gw); else events.push(...gw);
-    return { run, events };
+    for (const raw of rounds) {
+      const round = toRun(raw);
+      if (raw.kind === "resume") {
+        events.push({ t: round.started, type: "workbench", msg: "resumed" });
+        if (raw.message) events.push({ t: round.started, type: "text", text: `You: ${raw.message}` });
+      } else if (raw.prompt) {
+        events.push({ t: round.started, type: "text", text: `You: ${raw.prompt}` });
+      }
+      const path = this.state.streamPath(wb, raw.id);
+      const lines = live.get(raw.id) ?? (existsSync(path) ? readFileSync(path, "utf8").split("\n") : []);
+      const own = parseStream(lines, round.started);
+      // Gateway decisions during the round, before its result (streams have no timestamps).
+      const gw = gatewayEvents(egress, round.started, round.finished);
+      const result = own.findIndex((e) => e.type === "result");
+      if (result >= 0) own.splice(result, 0, ...gw); else own.push(...gw);
+      events.push(...own);
+    }
+    return { run: threadRun(rounds), events };
   }
 
   async openIssues(repo: string): Promise<OpenIssue[]> {
@@ -284,24 +294,28 @@ export class Control {
     if (!NAME_RE.test(name) || !RUN_RE.test(runId)) throw new CommandError("no such run", 404);
     const msg = message.trim().slice(0, 4000);
     if (!msg) throw new CommandError("write an answer first");
-    const prev = this.state.rawRun(name, runId);
-    if (!prev) throw new CommandError("no such run", 404);
+    const rounds = this.state.thread(name, runId);
+    if (!rounds) throw new CommandError("no such run", 404);
+    // Resume continues the latest round's session.
+    const prev = rounds[rounds.length - 1]!;
+    if (prev.status === "running") throw new CommandError("the run is still running");
     // On stdin, so the answer is never parsed as arguments.
-    const raw = await this.locks.run(`wb:${name}`, () => this.wbJson<{ id: string }>(["resume", name, runId, "--json", "--stdin"], msg));
-    this.audit("resumed run", `${name} · ${(prev.repo ?? "").split("/")[1]}#${prev.issue}`, msg.slice(0, 300));
+    const raw = await this.locks.run(`wb:${name}`, () => this.wbJson<{ id: string }>(["resume", name, prev.id, "--json", "--stdin"], msg));
+    this.audit("resumed run", `${name} · ${rounds[0]!.issue ? `${(prev.repo ?? "").split("/")[1]}#${prev.issue}` : rounds[0]!.id}`, msg.slice(0, 300));
     return this.findRun(name, raw.id);
   }
 
   async stopRun(name: string, runId: string): Promise<void> {
-    if (!NAME_RE.test(name) || !RUN_RE.test(runId) || !this.state.rawRun(name, runId)) throw new CommandError("no such run", 404);
-    await this.wb(["stop", name, "--run", runId]);
+    const rounds = NAME_RE.test(name) && RUN_RE.test(runId) ? this.state.thread(name, runId) : undefined;
+    if (!rounds) throw new CommandError("no such run", 404);
+    await this.wb(["stop", name, "--run", rounds[rounds.length - 1]!.id]);
     this.audit("stopped run", `${name} · ${runId}`);
   }
 
   private findRun(name: string, id: string): Run {
-    const r = this.state.runs(name).find((x) => x.id === id);
-    if (!r) throw new CommandError("run did not start", 500);
-    return r;
+    const t = this.state.thread(name, id);
+    if (!t) throw new CommandError("run did not start", 500);
+    return threadRun(t);
   }
 
   // --- network rules (rules.json, shared with wb) --------------------------

@@ -112,6 +112,31 @@ export function toRun(r: RawRun): Run {
   };
 }
 
+/** One run from its rounds (oldest first). */
+export function threadRun(rounds: RawRun[]): Run {
+  const first = toRun(rounds[0]!);
+  const runs = rounds.map(toRun);
+  const last = runs[runs.length - 1]!;
+  const sum = (f: (r: Run) => number | undefined) => runs.reduce((n, r) => n + (f(r) ?? 0), 0);
+  return {
+    ...first,
+    status: last.status,
+    finished: last.status === "running" ? undefined : last.finished,
+    sessionId: last.sessionId ?? first.sessionId,
+    model: last.model ?? first.model,
+    turns: runs.some((r) => r.turns !== undefined) ? sum((r) => r.turns) : undefined,
+    usage: runs.some((r) => r.usage) ? {
+      inputTokens: sum((r) => r.usage?.inputTokens),
+      outputTokens: sum((r) => r.usage?.outputTokens),
+      cacheReadTokens: sum((r) => r.usage?.cacheReadTokens),
+      cacheWriteTokens: sum((r) => r.usage?.cacheWriteTokens),
+    } : undefined,
+    pr: [...runs].reverse().find((r) => r.pr)?.pr,
+    detail: last.detail,
+    rounds: runs.length,
+  };
+}
+
 export class StateReader {
   private wbHome: string;
   constructor(wbHome: string) { this.wbHome = wbHome; }
@@ -136,14 +161,35 @@ export class StateReader {
       .filter((r): r is RawRun => !!r);
   }
 
-  runs(name: string): Run[] {
+  /**
+   * Runs grouped with their resumes, oldest round first; newest run first.
+   * bin/wb keeps one record (and container) per round; the API shows one run.
+   */
+  threads(name: string): RawRun[][] {
     const raw = this.rawRuns(name);
-    // A blocked run is answered once another run resumes it.
-    const resumed = new Set(raw.map((r) => r.resumes).filter(Boolean));
-    return raw.map((r) => {
-      const run = toRun(r);
-      return run.status === "blocked" && resumed.has(r.id) ? { ...run, status: "done" as const } : run;
-    });
+    const byId = new Map(raw.map((r) => [r.id, r]));
+    const rootOf = (r: RawRun): RawRun => {
+      let x = r;
+      const seen = new Set<string>();
+      while (x.resumes && byId.has(x.resumes) && !seen.has(x.id)) { seen.add(x.id); x = byId.get(x.resumes)!; }
+      return x;
+    };
+    const groups = new Map<string, RawRun[]>();
+    for (const r of raw) {
+      const root = rootOf(r).id;
+      groups.set(root, [...(groups.get(root) ?? []), r]);
+    }
+    return [...groups.values()]
+      .map((g) => g.sort((a, b) => a.id.localeCompare(b.id)))
+      .sort((a, b) => b[0]!.id.localeCompare(a[0]!.id));
+  }
+
+  runs(name: string): Run[] {
+    return this.threads(name).map(threadRun);
+  }
+
+  thread(name: string, id: string): RawRun[] | undefined {
+    return this.threads(name).find((t) => t.some((r) => r.id === id));
   }
 
   rawRun(name: string, id: string): RawRun | undefined {
@@ -159,10 +205,13 @@ export class StateReader {
     const mine = containers.filter((c) => c.workbench === name);
     const gw = mine.find((c) => c.name === `wb-${name}-gw`);
     const gateway: Workbench["gateway"] = !gw ? "missing" : gw.state === "running" ? "running" : "stopped";
-    const runs = this.runs(name);
-    const running = runs.find((r) => r.status === "running"
-      && mine.some((c) => c.name === `wb-${name}-run-${r.id}` && c.state === "running"));
-    const latest = runs[0];
+    const threads = this.threads(name);
+    const runningThread = threads.find((t) => {
+      const last = t[t.length - 1]!;
+      return last.status === "running" && mine.some((c) => c.name === last.container && c.state === "running");
+    });
+    const running = runningThread && threadRun(runningThread);
+    const latest = threads[0] && threadRun(threads[0]);
     let state: Workbench["state"] = "idle";
     if (gateway !== "running") state = "stopped";
     else if (running) state = "running";

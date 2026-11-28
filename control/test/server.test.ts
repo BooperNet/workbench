@@ -146,19 +146,25 @@ describe("API", () => {
 });
 
 describe("resumed runs", () => {
-  it("a blocked run that was resumed is no longer blocked", async () => {
+  it("a resumed run stays one run: latest round's status, totals summed", async () => {
     const ctx = setup();
     const dir = join(ctx.home, "workbenches", "demo", "runs");
     const run = (id: string, extra: object) => {
       mkdirSync(join(dir, id), { recursive: true });
       writeFileSync(join(dir, id, "run.json"), JSON.stringify({ id, workbench: "demo", container: "c", started: "2026-11-28T21:00:00Z", repo: "O/hello", issue: 7, ...extra }));
     };
-    run("20261128-210000-aaaa", { status: "blocked", detail: "which issue?" });
-    run("20261128-210500-bbbb", { status: "running", kind: "resume", resumes: "20261128-210000-aaaa" });
+    run("20261128-210000-aaaa", { status: "blocked", detail: "which issue?", num_turns: 3, usage: { output_tokens: 100 }, session_id: "s1" });
+    run("20261128-210500-bbbb", { status: "blocked", kind: "resume", resumes: "20261128-210000-aaaa", detail: "and then?", num_turns: 2, usage: { output_tokens: 50 }, session_id: "s1" });
+    run("20261128-210900-dddd", { status: "done", kind: "resume", resumes: "20261128-210500-bbbb", detail: "opened #7", num_turns: 1, usage: { output_tokens: 10 }, session_id: "s1" });
     run("20261128-211000-cccc", { status: "blocked", detail: "still waiting" });
-    const runs = ctx.control.state.runs("demo");
-    expect(runs.find((r) => r.id === "20261128-210000-aaaa")!.status).toBe("done");
-    expect(runs.find((r) => r.id === "20261128-211000-cccc")!.status).toBe("blocked");
+    const runs = ctx.control.state.runs("demo").filter((r) => r.id !== "20261128-201917-2709");
+    expect(runs.map((r) => r.id)).toEqual(["20261128-211000-cccc", "20261128-210000-aaaa"]);
+    const t = runs[1]!;
+    expect(t).toMatchObject({ status: "done", detail: "opened #7", rounds: 3, turns: 6, issue: 7, kind: "issue" });
+    expect(t.usage!.outputTokens).toBe(160);
+    expect(runs[0]).toMatchObject({ status: "blocked", rounds: 1 });
+    // Every round's id finds the same run.
+    expect(ctx.control.state.thread("demo", "20261128-210500-bbbb")![0]!.id).toBe("20261128-210000-aaaa");
   });
 });
 

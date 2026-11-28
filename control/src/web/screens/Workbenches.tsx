@@ -174,7 +174,7 @@ function RunList({ runs }: { runs: Run[] }) {
         <li key={r.id}>
           <a className="list-row" href={href({ name: "run", id: r.id })}>
             <RunPill status={r.status} />
-            <span className="grow ellipsis">{runName(r)}{r.kind === "resume" && <span className="muted"> (resume)</span>}</span>
+            <span className="grow ellipsis">{runName(r)}{(r.rounds ?? 1) > 1 && <span className="muted"> · {r.rounds} rounds</span>}</span>
             <span className="muted small nowrap">{relTime(r.started)}</span>
           </a>
         </li>

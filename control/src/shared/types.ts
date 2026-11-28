@@ -139,6 +139,12 @@ export interface Run {
   /** Your instructions, if the run was started with a prompt. */
   prompt?: string;
   kind: "issue" | "prompt" | "resume";
+  /**
+   * Rounds of the run: the first, plus one per resume. A resumed run stays
+   * one run; its status, outcome and session are the latest round's, its
+   * turns and usage the total.
+   */
+  rounds?: number;
   resumes?: string;
   status: RunStatus;
   startedBy: "user" | "scheduler";
