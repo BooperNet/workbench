@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import type { Run, Workbench } from "../../shared/types";
+import { CredentialList } from "../components/CredentialList";
 import { EgressList } from "../components/EgressList";
 import { RunPill, runLabel, WorkbenchPill } from "../components/status";
 import { Card, Empty, Icon, KeyVal, Pill, Section, Segmented, Sheet } from "../components/ui";
@@ -60,7 +61,7 @@ export function WorkbenchList() {
 }
 
 function Tabs({ wb, tab }: { wb: string; tab: Extract<Route, { name: "workbench" }>["tab"] }) {
-  const tabs = [["overview", "Overview"], ["runs", "Runs"], ["network", "Network"], ["settings", "Settings"]] as const;
+  const tabs = [["overview", "Overview"], ["runs", "Runs"], ["network", "Network"], ["credentials", "Credentials"], ["settings", "Settings"]] as const;
   return (
     <nav className="tabs" aria-label="Workbench sections">
       {tabs.map(([t, label]) => (
@@ -101,6 +102,7 @@ export function WorkbenchDetail({ name, tab }: { name: string; tab: Extract<Rout
       {tab === "overview" && <Overview w={w} runs={runs} current={current} />}
       {tab === "runs" && <RunList runs={runs} />}
       {tab === "network" && <Network w={w} />}
+      {tab === "credentials" && <Credentials w={w} />}
       {tab === "settings" && <Settings w={w} />}
       <Sheet open={runSheet} title={`Run an issue in ${w.name}`} onClose={() => setRunSheet(false)}>
         <RunIssueForm w={w} onDone={() => setRunSheet(false)} />
@@ -140,7 +142,10 @@ function Overview({ w, runs, current }: { w: Workbench; runs: Run[]; current?: R
         <KeyVal items={[
           ["GitHub", w.github === "app" ? "App installation token, these repos only, refreshed hourly"
             : w.github === "pat" ? "Shared PAT (fallback)" : "None"],
-          ["In the workbench", <span className="mono">GH_TOKEN=wb-placeholder-github</span>],
+          ["Environment", <span className="mono env-list">
+            {w.github !== "none" && <span>GH_TOKEN=wb-placeholder-github</span>}
+            {w.credentials.map((c) => <span key={c.name}>{c.envVar} ← {c.name}</span>)}
+          </span>],
           ["Claude", w.mode === "rc" ? (w.loggedIn ? "claude.ai login (home volume)" : "Not logged in") : "setup-token (model requests only)"],
           ["Never allowed", "merge, settings, secrets, workflow runs, deployments, DELETE, push to main"],
         ]} />
@@ -207,6 +212,20 @@ function Network({ w }: { w: Workbench }) {
         <EgressList entries={egress} />
       </Section>
     </>
+  );
+}
+
+function Credentials({ w }: { w: Workbench }) {
+  return (
+    <Section title="Credentials">
+      <CredentialList selected={w.credentials} github={w.github !== "none"}
+        onToggle={(c, on) => (on ? actions.attachCredential(w.name, c.name, c.envVar) : actions.detachCredential(w.name, c.name))}
+        onEnv={(n, v) => actions.renameCredentialEnv(w.name, n, v)} />
+      <p className="fine">
+        The gateway's injection changes immediately. Environment variables reach {w.mode === "run" ? "the next run" : "the workbench after a restart (Settings → Stop, then Start)"}.
+        Detaching an injected credential makes its placeholder worthless at once.
+      </p>
+    </Section>
   );
 }
 

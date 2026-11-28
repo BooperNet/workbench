@@ -54,8 +54,8 @@ describe("recommendations", () => {
   });
 
   it("detects edits regardless of order", () => {
-    const a = { grants: [grantFor("o/a"), grantFor("o/b")], hosts: ["x.com", "y.com"] };
-    const b = { grants: [grantFor("o/b"), grantFor("o/a")], hosts: ["y.com", "x.com"], logOnly: false };
+    const a = { grants: [grantFor("o/a"), grantFor("o/b")], hosts: ["x.com", "y.com"], credentials: [] };
+    const b = { grants: [grantFor("o/b"), grantFor("o/a")], hosts: ["y.com", "x.com"], credentials: [], logOnly: false };
     expect(sameSpec(a, b)).toBe(true);
     expect(sameSpec(a, { ...b, hosts: ["x.com"] })).toBe(false);
   });

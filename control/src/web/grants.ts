@@ -76,7 +76,7 @@ export function recommendation(repo: string, issue: number, plans: Plan[]):
   for (const plan of plans) {
     const pi = plan.issues.find((i) => i.repo === repo && i.number === issue);
     if (!pi) continue;
-    const base = plan.recommended ?? { grants: [grantFor(repo)], hosts: [] };
+    const base: WorkbenchSpec = plan.recommended ?? { grants: [grantFor(repo)], hosts: [], credentials: [] };
     const grants = [...base.grants];
     for (const g of pi.recommended?.grants ?? []) {
       const i = grants.findIndex((x) => x.repo === g.repo);
@@ -84,9 +84,16 @@ export function recommendation(repo: string, issue: number, plans: Plan[]):
     }
     if (!grants.some((g) => g.repo === repo)) grants.unshift(grantFor(repo));
     const hosts = [...new Set([...base.hosts, ...(pi.recommended?.hosts ?? [])])];
-    return { spec: { grants, hosts, logOnly: pi.recommended?.logOnly ?? base.logOnly ?? false }, source: { plan, issue: pi } };
+    const credentials = [...base.credentials];
+    for (const c of pi.recommended?.credentials ?? []) {
+      if (!credentials.some((x) => x.name === c.name)) credentials.push(c);
+    }
+    return {
+      spec: { grants, hosts, credentials, logOnly: pi.recommended?.logOnly ?? base.logOnly ?? false },
+      source: { plan, issue: pi },
+    };
   }
-  return { spec: { grants: [grantFor(repo)], hosts: [], logOnly: false } };
+  return { spec: { grants: [grantFor(repo)], hosts: [], credentials: [], logOnly: false } };
 }
 
 /** Whether the form still matches the recommendation (for the "reset" button). */
@@ -94,6 +101,7 @@ export function sameSpec(a: WorkbenchSpec, b: WorkbenchSpec): boolean {
   const norm = (s: WorkbenchSpec) => JSON.stringify({
     g: [...s.grants].sort((x, y) => x.repo.localeCompare(y.repo)),
     h: [...s.hosts].sort(),
+    c: [...s.credentials].sort((x, y) => x.name.localeCompare(y.name)),
     l: !!s.logOnly,
   });
   return norm(a) === norm(b);

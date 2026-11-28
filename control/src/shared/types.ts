@@ -26,10 +26,45 @@ export interface RepoGrant {
   checks: Access;
 }
 
+/**
+ * A stored credential. The value lives only in the control plane's secret
+ * store and is never shown again after it is entered.
+ *
+ * - injected: the workbench env var holds a placeholder; the gateway swaps
+ *   it for the real value in the given header, only on `hosts`.
+ * - exposed: the env var holds the real value (for clients the gateway can't
+ *   inject into, e.g. database URLs). Readable by the agent.
+ */
+export interface Credential {
+  name: string; // "cloudflare-api"
+  description: string;
+  envVar: string; // default variable name
+  delivery: "injected" | "exposed";
+  hosts: string[];
+  /** Header the gateway writes, `{}` is the value. Injected only. */
+  header?: string;
+  /** What the credential itself can do (set where it was created). */
+  scope: string;
+  created: Iso;
+  lastUsed?: Iso;
+  usedBy: string[];
+}
+
+/** A credential attached to a workbench. */
+export interface CredentialBinding {
+  name: string;
+  envVar: string; // may differ from the credential's default
+  addedBy: "user" | "request" | "plan";
+  requestId?: string;
+  expires?: Iso;
+}
+
 /** What a workbench is created with; plans can recommend one. */
 export interface WorkbenchSpec {
   grants: RepoGrant[];
   hosts: string[]; // extra hosts beyond the shared base
+  /** Credential bindings (env var name per credential). */
+  credentials: { name: string; envVar: string }[];
   logOnly?: boolean;
 }
 
@@ -54,6 +89,7 @@ export interface Workbench {
   state: WorkbenchState;
   repos: string[]; // "owner/name", same order as grants
   grants: RepoGrant[];
+  credentials: CredentialBinding[];
   github: GithubAuth;
   /** Extra hosts on top of the shared base allowlist. */
   allow: AllowEntry[];

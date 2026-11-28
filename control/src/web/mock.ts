@@ -1,7 +1,7 @@
 // Mock data for the UI mockup. Timestamps are relative to page load so the
 // screens always look current.
 import type {
-  AgentRequest, AuditEntry, Deployment, EgressEntry, KnownHost, ManagedRepo, Plan, PullRequest,
+  AgentRequest, AuditEntry, Credential, Deployment, EgressEntry, KnownHost, ManagedRepo, Plan, PullRequest,
   RepoGrant, Run, RunEvent, UsageReading, Workbench,
 } from "../shared/types";
 
@@ -28,6 +28,41 @@ export const MANAGED_REPOS: ManagedRepo[] = [
 const W = { contents: "write", pullRequests: "write", issues: "write", actions: "read", checks: "read" } as const;
 const R = { contents: "read", pullRequests: "read", issues: "read", actions: "read", checks: "read" } as const;
 export const g = (repo: string, p: Omit<RepoGrant, "repo">): RepoGrant => ({ repo, ...p });
+
+/** Credentials in the control plane's secret store (values never leave it). */
+export const CREDENTIALS: Credential[] = [
+  {
+    name: "cloudflare-api", description: "Cloudflare API token for Access apps",
+    envVar: "CLOUDFLARE_API_TOKEN", delivery: "injected", hosts: ["api.cloudflare.com"],
+    header: "Authorization: Bearer {}", scope: "Account · Access: Apps and Policies · Edit",
+    created: ago(60 * 24 * 20), lastUsed: ago(60 * 24 * 12), usedBy: ["scratch"],
+  },
+  {
+    name: "sentry", description: "Sentry auth token for releases and issues",
+    envVar: "SENTRY_AUTH_TOKEN", delivery: "injected", hosts: ["sentry.io", "*.sentry.io"],
+    header: "Authorization: Bearer {}", scope: "project:read, event:read, project:releases",
+    created: ago(60 * 24 * 8), lastUsed: ago(60 * 5), usedBy: ["remote"],
+  },
+  {
+    name: "npm-read", description: "Read-only npm token for private @boopernet packages",
+    envVar: "NPM_TOKEN", delivery: "injected", hosts: ["registry.npmjs.org"],
+    header: "Authorization: Bearer {}", scope: "Read-only, @boopernet scope",
+    created: ago(60 * 24 * 30), usedBy: [],
+  },
+  {
+    name: "pg-staging", description: "Postgres URL for the staging database",
+    envVar: "DATABASE_URL", delivery: "exposed", hosts: ["db.staging.boopernet.dev"],
+    scope: "Role app_ro: SELECT on public schema",
+    created: ago(60 * 24 * 3), usedBy: [],
+  },
+];
+
+/** Env vars the workbench sets itself; credentials can't use them. */
+export const RESERVED_ENV = [
+  "GH_TOKEN", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "NODE_USE_ENV_PROXY", "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE", "GIT_SSL_CAINFO", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PIP_CERT",
+  "CLAUDE_CODE_OAUTH_TOKEN", "HOME", "PATH", "USER", "SHELL",
+];
 
 /** Hosts used before by any workbench (approved requests, added by hand, plans). */
 export const KNOWN_HOSTS: KnownHost[] = [
@@ -62,6 +97,7 @@ export const workbenches: Workbench[] = [
   {
     name: "remote", mode: "run", state: "running", repos: ["BooperNet/phone-remote"],
     grants: [g("BooperNet/phone-remote", W)],
+    credentials: [{ name: "sentry", envVar: "SENTRY_AUTH_TOKEN", addedBy: "user" }],
     github: "app", gateway: "running", memoryMb: 1024, created: ago(60 * 26), logOnly: false,
     allow: [{ host: "cdn.jsdelivr.net", addedBy: "request", requestId: "rq-1", expires: ahead(60 * 20) }],
     currentRunId: "r-104",
@@ -69,18 +105,21 @@ export const workbenches: Workbench[] = [
   {
     name: "cp", mode: "run", state: "blocked", repos: ["BooperNet/workbench", "BooperNet/docs"],
     grants: [g("BooperNet/workbench", W), g("BooperNet/docs", { ...R, pullRequests: "none", actions: "none", checks: "none" })],
+    credentials: [],
     github: "app", gateway: "running", memoryMb: 1024, created: ago(60 * 50), logOnly: false,
     allow: [],
   },
   {
     name: "pair", mode: "rc", state: "idle", repos: ["BooperNet/hello"], github: "app",
     grants: [g("BooperNet/hello", W)],
+    credentials: [],
     gateway: "running", memoryMb: 1536, created: ago(60 * 3), logOnly: false, allow: [],
     loggedIn: false,
   },
   {
     name: "scratch", mode: "run", state: "stopped", repos: ["BooperNet/hello"], github: "none",
     grants: [g("BooperNet/hello", { ...R, pullRequests: "none", issues: "none", actions: "none", checks: "none" })],
+    credentials: [{ name: "cloudflare-api", envVar: "CF_API_TOKEN", addedBy: "user" }],
     gateway: "stopped", memoryMb: 1024, created: ago(60 * 24 * 6), logOnly: true, allow: [],
   },
 ];
@@ -251,7 +290,8 @@ export const plans: Plan[] = [
   {
     id: "pl-1", title: "phone-remote polish", project: "phone-remote", workbench: "remote",
     scheduler: "running",
-    recommended: { grants: [g("BooperNet/phone-remote", W)], hosts: ["cdn.jsdelivr.net"] },
+    recommended: { grants: [g("BooperNet/phone-remote", W)], hosts: ["cdn.jsdelivr.net"],
+      credentials: [{ name: "sentry", envVar: "SENTRY_AUTH_TOKEN" }] },
     issues: [
       { repo: "BooperNet/phone-remote", number: 12, title: "Scroll inertia feels sluggish on iOS 20", state: "done", blockedBy: [], priority: "P1", estimate: 50_000, actual: 38_900, acceptance: ["Fling distance matches native within 10%", "No dropped frames at 120 Hz"], runId: "r-102", pr: "https://github.com/BooperNet/phone-remote/pull/16" },
       { repo: "BooperNet/phone-remote", number: 14, title: "Show connection latency in the header", state: "running", blockedBy: [], priority: "P1", estimate: 60_000, acceptance: ["Header shows RTT in ms, updated every 5 s", "Unit test for RTT calculation"], runId: "r-104" },
@@ -268,11 +308,13 @@ export const plans: Plan[] = [
         g("BooperNet/docs", { contents: "read", pullRequests: "none", issues: "read", actions: "none", checks: "none" }),
       ],
       hosts: [],
+      credentials: [],
     },
     issues: [
       { repo: "BooperNet/workbench", number: 7, title: "Control plane: workbench lifecycle API", state: "done", blockedBy: [], priority: "P0", estimate: 120_000, actual: 131_500, acceptance: ["Create/start/stop/destroy via Podman API", "Same hardening as wb CLI"], runId: "r-101", pr: "https://github.com/BooperNet/workbench/pull/11" },
       { repo: "BooperNet/workbench", number: 8, title: "Control plane: Access JWT middleware", state: "blocked", blockedBy: [], priority: "P0", estimate: 80_000, actual: 52_300, acceptance: ["Rejects requests without a valid Cf-Access-Jwt-Assertion", "Tests with a local JWKS"], runId: "r-103",
-        recommended: { hosts: ["boopernet-auth.cloudflareaccess.com"] } },
+        recommended: { hosts: ["boopernet-auth.cloudflareaccess.com"],
+          credentials: [{ name: "cloudflare-api", envVar: "CLOUDFLARE_API_TOKEN" }] } },
       { repo: "BooperNet/workbench", number: 9, title: "Control plane: PR list from GitHub", state: "waiting", blockedBy: [7, 8], priority: "P1", estimate: 70_000, acceptance: ["Lists open PRs across managed repos with checks"],
         recommended: { grants: [g("BooperNet/phone-remote", { contents: "read", pullRequests: "read", issues: "none", actions: "none", checks: "read" })] } },
       { repo: "BooperNet/workbench", number: 10, title: "Control plane: audit log store", state: "ready", blockedBy: [7], priority: "P1", estimate: 40_000, acceptance: ["Append-only SQLite table", "Every state change recorded"] },

@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
 import type { Access, ManagedRepo, Plan, RepoGrant, Scope, WorkbenchMode, WorkbenchSpec } from "../../shared/types";
+import { CredentialList } from "../components/CredentialList";
 import { IssuePill } from "../components/status";
+import { credentialHosts } from "../credentials";
 import { Card, Icon, Pill, Section, Segmented } from "../components/ui";
 import { relTime, shortRepo, validHost } from "../format";
 import {
@@ -14,7 +16,7 @@ import { actions, useStore } from "../store";
 interface IssueRef { repo: string; number: number; title: string }
 
 const SCOPES: Scope[] = ["contents", "pullRequests", "issues", "actions", "checks"];
-const EMPTY: WorkbenchSpec = { grants: [], hosts: [], logOnly: false };
+const EMPTY: WorkbenchSpec = { grants: [], hosts: [], credentials: [], logOnly: false };
 
 // --- Issue picker ----------------------------------------------------------------
 
@@ -155,8 +157,10 @@ function RepoRow({ meta, grant, issueRepo, recommended, onChange }: {
 
 // --- Hosts --------------------------------------------------------------------
 
-function HostList({ selected, recommended, extra, onToggle, onAdd }: {
+function HostList({ selected, recommended, extra, locked, onToggle, onAdd }: {
   selected: string[]; recommended: string[]; extra: string[];
+  /** host -> credential name, for hosts a credential brings with it */
+  locked: Map<string, string>;
   onToggle: (h: string, on: boolean) => void; onAdd: (h: string) => void;
 }) {
   const [input, setInput] = useState("");
@@ -165,20 +169,22 @@ function HostList({ selected, recommended, extra, onToggle, onAdd }: {
   const valid = validHost(h) && !BASE_ALLOW.includes(h);
   const add = () => { if (valid) { onAdd(h); setInput(""); } };
   const known = new Map(KNOWN_HOSTS.map((k) => [k.host, k]));
-  const rows = [...new Set([...recommended, ...selected, ...extra, ...KNOWN_HOSTS.map((k) => k.host)])];
+  const rows = [...new Set([...locked.keys(), ...recommended, ...selected, ...extra, ...KNOWN_HOSTS.map((k) => k.host)])];
   return (
     <>
       <ul className="list hosts">
         {rows.map((host) => {
           const k = known.get(host);
-          const on = selected.includes(host);
+          const via = locked.get(host);
+          const on = !!via || selected.includes(host);
           return (
             <li key={host}>
               <label className="list-row">
-                <input type="checkbox" checked={on} onChange={(e) => onToggle(host, e.target.checked)} />
+                <input type="checkbox" checked={on} disabled={!!via} onChange={(e) => onToggle(host, e.target.checked)} />
                 <span className="grow">
                   <span className="mono host">{host}</span>
                   <span className="tiny muted">
+                    {via && <span className="accent-text">via credential {via} · </span>}
                     {recommended.includes(host) && <span className="accent-text">recommended by plan · </span>}
                     {k ? <>{k.source} · {k.usedBy.join(", ")} · {relTime(k.lastUsed)}</> : extra.includes(host) ? "new" : ""}
                   </span>
@@ -260,6 +266,12 @@ export function NewWorkbench() {
     issueRepoMissing && "Include the issue's repository",
   ].filter(Boolean) as string[];
   const tokens = tokenGroups(spec.grants);
+  const allCreds = useStore((s) => s.credentials);
+  const locked = new Map<string, string>();
+  for (const c of allCreds) {
+    if (spec.credentials.some((b) => b.name === c.name)) c.hosts.forEach((h) => { if (!locked.has(h)) locked.set(h, c.name); });
+  }
+  const credHostCount = credentialHosts(spec.credentials.map((c) => c.name), allCreds).filter((h) => !spec.hosts.includes(h)).length;
 
   return (
     <div className="screen">
@@ -273,6 +285,7 @@ export function NewWorkbench() {
         if (problems.length) return;
         actions.createWorkbench({
           name, mode, grants: spec.grants, github: "app", allow: spec.hosts, logOnly: !!spec.logOnly,
+          credentials: spec.credentials,
           startIssue: mode === "run" && startNow ? issue : undefined,
         });
         go({ name: "workbench", wb: name, tab: "overview" });
@@ -336,8 +349,21 @@ export function NewWorkbench() {
           <p className="fine">Only repos the GitHub App is installed on. Merging, settings, secrets, workflow runs, deployments and pushes to main are never allowed, whatever is picked here.</p>
         </Section>
 
+        <Section title="Credentials">
+          <CredentialList selected={spec.credentials} recommended={rec?.spec.credentials.map((c) => c.name) ?? []}
+            onToggle={(c, on) => setSpec((s) => ({
+              ...s,
+              credentials: on
+                ? [...s.credentials.filter((x) => x.name !== c.name),
+                   rec?.spec.credentials.find((x) => x.name === c.name) ?? { name: c.name, envVar: c.envVar }]
+                : s.credentials.filter((x) => x.name !== c.name),
+            }))}
+            onEnv={(n, envVar) => setSpec((s) => ({ ...s, credentials: s.credentials.map((x) => (x.name === n ? { ...x, envVar } : x)) }))} />
+          <p className="fine">Each one becomes an environment variable. Injected credentials hold a placeholder; the gateway adds the real value on their hosts only.</p>
+        </Section>
+
         <Section title="Network">
-          <HostList selected={spec.hosts} recommended={rec?.spec.hosts ?? []} extra={extraHosts}
+          <HostList selected={spec.hosts} recommended={rec?.spec.hosts ?? []} extra={extraHosts} locked={locked}
             onToggle={(h, on) => setSpec({ ...spec, hosts: on ? [...spec.hosts, h] : spec.hosts.filter((x) => x !== h) })}
             onAdd={(h) => { setExtraHosts((x) => (x.includes(h) ? x : [...x, h])); if (!spec.hosts.includes(h)) setSpec({ ...spec, hosts: [...spec.hosts, h] }); }} />
           <label className="setting">
@@ -356,10 +382,14 @@ export function NewWorkbench() {
         <Card className="summary">
           <p className="small muted">Will create</p>
           <ul className="tiny plain summary-list">
-            <li><span className="mono">wb-{name || "…"}</span> internal network, gateway {spec.logOnly ? "log-only" : "enforcing"}, {BASE_ALLOW.length + spec.hosts.length} hosts</li>
+            <li><span className="mono">wb-{name || "…"}</span> internal network, gateway {spec.logOnly ? "log-only" : "enforcing"}, {BASE_ALLOW.length + spec.hosts.length + credHostCount} hosts</li>
             {tokens.map((t) => (
               <li key={t.key}>Token: {t.repos.map(shortRepo).join(", ")} — {summary({ repo: "", ...t.grant })}</li>
             ))}
+            {spec.credentials.map((c) => {
+              const cred = allCreds.find((x) => x.name === c.name);
+              return <li key={c.name}>Env <span className="mono">{c.envVar}</span> — {cred?.name} ({cred?.delivery === "exposed" ? "real value" : "placeholder"})</li>;
+            })}
             {mode === "rc" && <li>Interactive container, 1536 MB; log in from its console</li>}
             {mode === "run" && issue && <li>{startNow ? "Then runs" : "Ready to run"} {shortRepo(issue.repo)}#{issue.number}</li>}
           </ul>

@@ -19,7 +19,7 @@ npm run build      # dist/web
 | `#/inbox` | Everything waiting on you: agent requests (egress, credential, repo), blocked runs to answer, pending deployments, PRs to approve and merge |
 | `#/workbenches` | Workbench list |
 | `#/workbenches/new` | Create form: pick the issue (run mode), repos with per-repo permissions, extra hosts from a checklist of previously used ones, log-only. A plan's recommended setup fills the form and can be changed or reset |
-| `#/workbenches/<name>[/runs\|/network\|/settings]` | Overview, runs, live allowlist and egress, gateway mode, stop/start/destroy |
+| `#/workbenches/<name>[/runs\|/network\|/credentials\|/settings]` | Overview, runs, live allowlist and egress, attached credentials, gateway mode, stop/start/destroy |
 | `#/runs/<id>` | Live run log (agent text, tool calls, gateway decisions), outcome, usage against the estimate, resume |
 | `#/plans`, `#/plans/<id>` | Plans from GitHub issues: dependency order, estimates and actuals, scheduler pause/resume, quota and interactive reserve |
 | `#/activity/audit`, `#/activity/egress` | Append-only audit log; egress across workbenches (denied, credential used) |
@@ -44,6 +44,15 @@ Below 900 px there's a bottom tab bar; above it, a sidebar.
   Repos with the same permissions share one installation token; the gateway
   picks the token by the repo a request targets. Actions and checks are
   read-only, and excluded repos (infra) can't be picked.
+- **Credentials are environment variables.** A checklist of stored
+  credentials, like the host list. *Injected* ones put a placeholder in the
+  variable and the gateway adds the real value in a header, on the
+  credential's hosts only (those hosts join the allowlist). *Exposed* ones
+  (database URLs and other non-HTTP clients) put the real value in the
+  variable, with a warning. Values are entered once, write-only. Variable
+  names are validated and can't shadow what the workbench sets itself
+  (`GH_TOKEN`, proxy and CA variables). Approving a credential request
+  attaches it with an expiry.
 - **Plans recommend, you decide.** A plan's `workbench` block (and an issue's
   additions) pre-fill the form; any change shows "Changed from plan" with a
   reset.

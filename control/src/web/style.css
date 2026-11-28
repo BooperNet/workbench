@@ -396,3 +396,17 @@ input:focus, textarea:focus, select:focus { outline: 2px solid color-mix(in srgb
 .wrap-row { flex-wrap: wrap; row-gap: 2px; }
 .summary-list { line-height: 1.6; }
 input[type=search] { -webkit-appearance: none; appearance: none; }
+
+/* --- credentials ------------------------------------------------------------- */
+
+.creds .list-row { align-items: flex-start; cursor: pointer; }
+.creds .grow { display: flex; flex-direction: column; gap: 2px; }
+.creds input[type=checkbox] { width: 20px; height: 20px; margin: 1px 0 0; accent-color: var(--accent); flex: none; }
+.cred-row.on { background: color-mix(in srgb, var(--accent-bg) 35%, var(--surface)); }
+.cred-row.builtin { cursor: default; }
+.cred-env { display: flex; flex-direction: column; gap: 6px; padding: 0 14px 12px 46px; }
+.env-edit { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.env-edit input { padding: 6px 9px; font-size: 14px; font-family: var(--mono); }
+.env-val { color: var(--muted); overflow-wrap: anywhere; }
+.env { color: var(--muted); overflow-wrap: anywhere; }
+.env-list { display: flex; flex-direction: column; gap: 2px; font-size: 13px; }

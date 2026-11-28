@@ -3,7 +3,7 @@
 // Phase 3 replaces this with API calls and server-sent updates.
 import { useRef, useSyncExternalStore } from "react";
 import type {
-  AgentRequest, AllowEntry, AuditEntry, Decision, Deployment, EgressEntry, Plan, PullRequest,
+  AgentRequest, AllowEntry, AuditEntry, Credential, CredentialBinding, Decision, Deployment, EgressEntry, Plan, PullRequest,
   RepoGrant, Run, RunEvent, UsageReading, Workbench, WorkbenchMode, GithubAuth,
 } from "../shared/types";
 import { summary } from "./grants";
@@ -20,6 +20,7 @@ export interface State {
   usage: UsageReading;
   egress: EgressEntry[];
   audit: AuditEntry[];
+  credentials: Credential[];
   toast?: { id: number; text: string };
 }
 
@@ -37,6 +38,7 @@ export function initialState(): State {
     usage: clone(mock.usage),
     egress: clone(mock.egress),
     audit: clone(mock.audit),
+    credentials: clone(mock.CREDENTIALS),
   };
 }
 
@@ -121,6 +123,18 @@ export function applyDecision(s: State, id: string, d: Decision): State {
         w.name === req.workbench ? { ...w, allow: [...w.allow.filter((a) => a.host !== value), entry] } : w),
     };
   }
+  if (d.approve && req.kind === "secret") {
+    const cred = next.credentials.find((c) => c.name === req.name);
+    const binding: CredentialBinding = {
+      name: req.name, envVar: cred?.envVar ?? req.name.toUpperCase().replace(/-/g, "_"),
+      addedBy: "request", requestId: id, expires: expiryIso(d.expiry),
+    };
+    next = {
+      ...next,
+      workbenches: next.workbenches.map((w) =>
+        w.name === req.workbench ? { ...w, credentials: [...w.credentials.filter((c) => c.name !== req.name), binding] } : w),
+    };
+  }
   if (d.approve && req.kind === "repo") {
     next = {
       ...next,
@@ -191,18 +205,22 @@ export const actions = {
 
   createWorkbench(input: {
     name: string; mode: WorkbenchMode; grants: RepoGrant[]; github: GithubAuth; allow: string[]; logOnly: boolean;
+    credentials: { name: string; envVar: string }[];
     startIssue?: { repo: string; number: number; title: string };
   }) {
     const repos = input.grants.map((g) => g.repo);
     const wb: Workbench = {
       name: input.name, mode: input.mode, state: "starting", repos, grants: input.grants, github: input.github,
+      credentials: input.credentials.map((c) => ({ ...c, addedBy: "user" as const })),
       gateway: "running", memoryMb: input.mode === "rc" ? 1536 : 1024, created: nowIso(),
       logOnly: input.logOnly, allow: input.allow.map((host) => ({ host, addedBy: "user" })),
       loggedIn: input.mode === "rc" ? false : undefined,
     };
     let next: State = { ...state, workbenches: [...state.workbenches, wb] };
     next = withAudit(next, "you", "created workbench", input.name,
-      `${input.mode}, ${input.grants.map((g) => `${g.repo} (${summary(g)})`).join("; ")}, github=${input.github}${input.logOnly ? ", log-only" : ""}`);
+      `${input.mode}, ${input.grants.map((g) => `${g.repo} (${summary(g)})`).join("; ")}, github=${input.github}`
+      + `${input.credentials.length ? `, credentials: ${input.credentials.map((c) => `${c.name} as ${c.envVar}`).join(", ")}` : ""}`
+      + `${input.logOnly ? ", log-only" : ""}`);
     set(toast(next, `Creating ${input.name}…`));
     setTimeout(() => {
       set({ ...state, workbenches: state.workbenches.map((w) => (w.name === input.name ? { ...w, state: "idle" } : w)) });
@@ -229,6 +247,46 @@ export const actions = {
     };
     next = withAudit(next, "you", "removed host", `${host} from ${name}`);
     set(toast(next, `${host} removed`));
+  },
+
+  attachCredential(wb: string, cred: string, envVar: string) {
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((w) => (w.name === wb && !w.credentials.some((c) => c.name === cred)
+        ? { ...w, credentials: [...w.credentials, { name: cred, envVar, addedBy: "user" }] } : w)),
+    };
+    next = withAudit(next, "you", "attached credential", `${cred} to ${wb}`, `as ${envVar}`);
+    set(toast(next, `${cred} attached as ${envVar}`));
+  },
+
+  detachCredential(wb: string, cred: string) {
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((w) => (w.name === wb ? { ...w, credentials: w.credentials.filter((c) => c.name !== cred) } : w)),
+    };
+    next = withAudit(next, "you", "detached credential", `${cred} from ${wb}`, "gateway stops injecting immediately");
+    set(toast(next, `${cred} detached`));
+  },
+
+  renameCredentialEnv(wb: string, cred: string, envVar: string) {
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((w) => (w.name === wb
+        ? { ...w, credentials: w.credentials.map((c) => (c.name === cred ? { ...c, envVar } : c)) } : w)),
+    };
+    next = withAudit(next, "you", "renamed credential variable", `${cred} on ${wb}`, `now ${envVar}`);
+    set(next);
+  },
+
+  /** The value goes to the secret store; the UI keeps only metadata. */
+  createCredential(c: Omit<Credential, "created" | "usedBy">, value: string) {
+    void value; // mockup: a real control plane stores this and forgets it client-side
+    let next: State = {
+      ...state,
+      credentials: [...state.credentials, { ...c, created: nowIso(), usedBy: [] }],
+    };
+    next = withAudit(next, "you", "stored credential", c.name, `${c.delivery}, ${c.hosts.join(", ")}`);
+    set(toast(next, `${c.name} stored`));
   },
 
   setLogOnly(name: string, logOnly: boolean) {

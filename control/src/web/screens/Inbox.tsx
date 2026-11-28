@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { AgentRequest, Deployment, Expiry, PullRequest, Run } from "../../shared/types";
 import { ChecksPill } from "../components/status";
 import { Card, Empty, Icon, Pill, Section, Segmented, Sheet, Untrusted } from "../components/ui";
+import { envValue } from "../credentials";
 import { relTime, shortRepo, validHost, withinPattern } from "../format";
 import { href } from "../router";
 import { actions, EXPIRY_LABEL, useStore } from "../store";
@@ -70,6 +71,30 @@ function RequestCard({ r }: { r: AgentRequest }) {
   );
 }
 
+function SecretEffect({ r }: { r: Extract<AgentRequest, { kind: "secret" }> }) {
+  const cred = useStore((s) => s.credentials.find((c) => c.name === r.name));
+  if (!cred) {
+    return (
+      <div className="field">
+        <span>Not stored yet</span>
+        <small className="warn-text">No credential named {r.name} exists. Store a narrowly scoped one under Workbenches → {r.workbench} → Credentials, then approve.</small>
+      </div>
+    );
+  }
+  return (
+    <div className="field">
+      <span>Approving adds this to {r.workbench}</span>
+      <div className="mono box small">{cred.envVar}={envValue(cred)}</div>
+      <small className="muted">
+        {cred.delivery === "injected"
+          ? <>A placeholder. The gateway puts the real value in <span className="mono">{cred.header?.replace("{}", "…")}</span> on {cred.hosts.join(", ")} only.</>
+          : <>The real value: readable by the agent and anything it runs.</>}
+        {" "}Scope: {cred.scope}. Reaches the env on the next run; the gateway binding is live.
+      </small>
+    </div>
+  );
+}
+
 function DecideForm({ r, onDone }: { r: AgentRequest; onDone: () => void }) {
   const requested = r.kind === "egress" ? r.domain : r.kind === "repo" ? r.permission : r.scope;
   const [value, setValue] = useState(requested);
@@ -96,13 +121,7 @@ function DecideForm({ r, onDone }: { r: AgentRequest; onDone: () => void }) {
             options={[{ value: "read", label: "Read" }, ...(r.permission === "write" ? [{ value: "write", label: "Write" }] : [])]} />
         </label>
       )}
-      {r.kind === "secret" && (
-        <div className="field">
-          <span>Scope</span>
-          <div className="mono box">{r.scope}</div>
-          <small className="muted">Scopes are fixed by the credential. Create a narrower one in Proton Pass to change it.</small>
-        </div>
-      )}
+      {r.kind === "secret" && <SecretEffect r={r} />}
       <div className="field">
         <span>Expires</span>
         <Segmented label="Expiry" value={expiry} onChange={setExpiry}

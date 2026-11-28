@@ -5,7 +5,7 @@ export type Route =
   | { name: "inbox" }
   | { name: "workbenches" }
   | { name: "new-workbench" }
-  | { name: "workbench"; wb: string; tab: "overview" | "runs" | "network" | "settings" }
+  | { name: "workbench"; wb: string; tab: "overview" | "runs" | "network" | "credentials" | "settings" }
   | { name: "run"; id: string }
   | { name: "plans" }
   | { name: "plan"; id: string }
@@ -19,7 +19,7 @@ export function parse(hash: string): Route {
     case "workbenches":
       if (b === "new") return { name: "new-workbench" };
       if (b) {
-        const tab = c === "runs" || c === "network" || c === "settings" ? c : "overview";
+        const tab = c === "runs" || c === "network" || c === "credentials" || c === "settings" ? c : "overview";
         return { name: "workbench", wb: b, tab };
       }
       return { name: "workbenches" };
