@@ -1,0 +1,21 @@
+FROM docker.io/mitmproxy/mitmproxy:12.3.1
+
+COPY gateway.py /app/gateway.py
+COPY test_gateway.py /app/test_gateway.py
+
+# The image's entrypoint drops privileges with gosu, which needs capabilities
+# we drop. Run mitmdump directly as the image's unprivileged user instead.
+USER 1000:1000
+WORKDIR /app
+
+# /ca     : confdir with the per-workbench CA (generated on first start)
+# /etc/gateway/policy.json : allowlist and secret bindings (read-only, reloaded)
+# /logs   : egress.jsonl
+ENTRYPOINT ["mitmdump", \
+  "--mode", "regular@8080", \
+  "--set", "confdir=/ca", \
+  "--set", "block_global=false", \
+  "--set", "stream_large_bodies=20m", \
+  "--set", "flow_detail=0", \
+  "--set", "termlog_verbosity=info", \
+  "-s", "/app/gateway.py"]

@@ -1,0 +1,971 @@
+#!/usr/bin/env python3
+"""wb: create and run workbenches behind an egress gateway (plan Phases 1-2).
+
+A workbench is:
+  wb-<name>         internal Podman network (no route out)
+  wb-<name>-egress  network for the gateway's outbound side
+  wb-<name>-gw      egress gateway (mitmproxy addon) on both networks
+  wb-<name>-home, wb-<name>-workspace   volumes
+  wb-<name>-rc      interactive Remote Control container   (mode rc)
+  wb-<name>-run-<id> one container per non-interactive run (mode run)
+
+Host state (policy, CA, logs, run records) lives in $WB_HOME, default
+~/.local/share/boopernet-workbench. Only the gateway mounts it; a workbench
+only gets the gateway's CA certificate. This CLI stands in for the control
+plane (Phase 3), which will do the same through the Podman API.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import secrets as pysecrets
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WB_HOME = Path(os.environ.get("WB_HOME", Path.home() / ".local/share/boopernet-workbench"))
+CONFIG_PATH = WB_HOME / "config.json"
+
+WORKBENCH_IMAGE = "localhost/boopernet-workbench:latest"
+GATEWAY_IMAGE = "localhost/boopernet-wb-gateway:latest"
+LABEL = "dev.boopernet.workbench"
+
+PLACEHOLDER = "wb-placeholder-github"
+GITHUB_HOSTS = ["github.com", "api.github.com", "uploads.github.com"]
+
+# Podman secret names (created with `wb secret`, never read by this tool).
+SECRET_CLAUDE = "wb_claude_token"
+SECRET_GITHUB_PAT = "wb_github_pat"
+SECRET_GITHUB_APP_KEY = "wb_github_app_key"
+
+DEFAULT_CONFIG = {
+    # Shared allowlist for every workbench. Measure with `--log-only` and
+    # `wb egress` before trimming or extending it.
+    "base_allow": [
+        "api.anthropic.com",
+        "statsig.anthropic.com",
+        "claude.ai",
+        "platform.claude.com",
+        "github.com",
+        "api.github.com",
+        "codeload.github.com",
+        "objects.githubusercontent.com",
+        "raw.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "registry.npmjs.org",
+        "pypi.org",
+        "files.pythonhosted.org",
+    ],
+    "github": {
+        # "app" (recommended), "pat" (fallback), or "none"
+        "auth": "none",
+        "app_id": None,
+        "installation_id": None,
+        # Commits are authored as this identity. For an App, use
+        # "<slug>[bot]" and "<bot user id>+<slug>[bot]@users.noreply.github.com".
+        "git_name": "workbench",
+        "git_email": "workbench@localhost",
+        # Installation-token permissions. No workflows, administration,
+        # secrets, or environments.
+        "permissions": {
+            "contents": "write",
+            "pull_requests": "write",
+            "issues": "write",
+            "metadata": "read",
+            "actions": "read",
+            "checks": "read",
+        },
+    },
+    "run_memory": "1g",
+    "rc_memory": "1536m",
+    "gateway_memory": "192m",
+    "runs_keep": 3,
+}
+
+# Requests the GitHub credential is never used for, whatever its scope.
+# Regexes: method/path are full matches, body is searched (see gateway.py).
+REPO = r"/repos/[^/]+/[^/]+"
+GITHUB_DENY = [
+    {"method": "DELETE", "why": "DELETE requests are not allowed"},
+    {"method": "PATCH", "path": REPO, "why": "repository settings are not editable"},
+    {"path": REPO + r"/(actions/(secrets|variables|permissions)|hooks|keys|collaborators|"
+             r"invitations|rulesets|environments|pages|transfer|branches/[^/]+/protection)(/.*)?",
+     "why": "repository settings, secrets and access are off limits"},
+    {"method": "POST|PUT|PATCH", "path": REPO + r"/(actions|deployments)(/.*)?",
+     "why": "workflow runs and deployments are approved by the user"},
+    {"method": "PUT", "path": REPO + r"/pulls/\d+/merge", "why": "merging is done by the user"},
+    {"method": "POST", "path": REPO + r"/merges", "why": "merging is done by the user"},
+    {"path": "/graphql",
+     "body": r"mergePullRequest|enablePullRequestAutoMerge|mergeBranch|"
+             r"(create|update|delete)BranchProtectionRule|(update|delete)Repository\b|"
+             r"(create|update|delete)RepositoryRuleset|approveDeployments|addPullRequestReview\b",
+     "why": "that GraphQL mutation is reserved for the user"},
+    {"path": r"/[^/]+/[^/]+?(\.git)?/git-receive-pack",
+     "body": r"refs/heads/(main|master)(\x00|\n| |$)",
+     "why": "pushing to main is not allowed; push a branch and open a PR"},
+]
+
+NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,19}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
+HOST_RE = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+
+
+class WbError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# helpers
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def podman(*args: str, check: bool = True, capture: bool = True,
+           input: str | None = None) -> subprocess.CompletedProcess:
+    proc = subprocess.run(["podman", *args], text=True, input=input,
+                          capture_output=capture)
+    if check and proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout or "").strip() if capture else ""
+        raise WbError(f"podman {' '.join(args[:3])} failed: {msg}")
+    return proc
+
+
+def exists(kind: str, name: str) -> bool:
+    return podman(kind, "exists", name, check=False).returncode == 0
+
+
+def write_json(path: Path, data: object) -> None:
+    """Atomic write (rename), so the gateway never reads a partial policy."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, path)
+
+
+def read_json(path: Path) -> dict:
+    return json.loads(path.read_text())
+
+
+def load_config() -> dict:
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    if CONFIG_PATH.exists():
+        user = read_json(CONFIG_PATH)
+        gh = {**cfg["github"], **user.get("github", {})}
+        cfg.update(user)
+        cfg["github"] = gh
+    return cfg
+
+
+def wb_dir(name: str) -> Path:
+    return WB_HOME / "workbenches" / name
+
+
+def load_wb(name: str) -> dict:
+    p = wb_dir(name) / "workbench.json"
+    if not p.exists():
+        raise WbError(f"no workbench named {name!r} (see `wb ls`)")
+    return read_json(p)
+
+
+def save_wb(wb: dict) -> None:
+    write_json(wb_dir(wb["name"]) / "workbench.json", wb)
+
+
+def validate_host(h: str) -> str:
+    h = h.strip().lower().rstrip(".")
+    if not HOST_RE.match(h):
+        raise WbError(f"not a valid host name or *.domain pattern: {h!r}")
+    return h
+
+
+# --------------------------------------------------------------------------
+# policy
+
+
+def build_policy(cfg: dict, wb: dict) -> dict:
+    allow = sorted(set(cfg["base_allow"]) | set(wb.get("allow", [])))
+    policy: dict = {
+        "workbench": wb["name"],
+        "mode": "log" if wb.get("log_only") else "enforce",
+        "allow": allow,
+        "secrets": [],
+    }
+    auth = wb.get("github", "none")
+    if auth != "none":
+        if auth == "pat":
+            source = {"type": "file", "path": "/run/secrets/github_pat"}
+        else:
+            gh = cfg["github"]
+            if not gh.get("app_id") or not gh.get("installation_id"):
+                raise WbError("github.app_id and github.installation_id must be set in "
+                              f"{CONFIG_PATH} for --github app")
+            source = {
+                "type": "github_app",
+                "app_id": str(gh["app_id"]),
+                "installation_id": str(gh["installation_id"]),
+                "key_path": "/run/secrets/github_app_key",
+                "repositories": [r.split("/", 1)[1] for r in wb["repos"]],
+                "permissions": gh["permissions"],
+            }
+        policy["secrets"].append({
+            "name": "github",
+            "placeholder": PLACEHOLDER,
+            "hosts": GITHUB_HOSTS,
+            "source": source,
+            "repos": [r.lower() for r in wb["repos"]],
+            "deny": GITHUB_DENY,
+        })
+    return policy
+
+
+def write_policy(cfg: dict, wb: dict) -> bool:
+    """Save the policy on the host and push it to a running gateway.
+
+    Returns True if a running gateway took it. The gateway re-reads its live
+    copy (tmpfs) within a second; the host copy seeds it after a restart.
+    """
+    policy = build_policy(cfg, wb)
+    write_json(wb_dir(wb["name"]) / "gateway" / "policy.json", policy)
+    cname = f"wb-{wb['name']}-gw"
+    state = podman("inspect", cname, "--format", "{{.State.Status}}", check=False)
+    if state.returncode != 0 or state.stdout.strip() != "running":
+        return False
+    podman("exec", "-i", cname, "sh", "-c",
+           "cat > /run/gateway/.policy.tmp && mv /run/gateway/.policy.tmp /run/gateway/policy.json",
+           input=json.dumps(policy, indent=2) + "\n")
+    return True
+
+
+# --------------------------------------------------------------------------
+# containers
+
+
+def hardening() -> list[str]:
+    return ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--pids-limit", "1024"]
+
+
+def workbench_env(cfg: dict, wb: dict, mode: str) -> list[str]:
+    proxy = "http://gateway:8080"
+    env = {
+        "WORKBENCH_MODE": mode,
+        "WORKBENCH_NAME": wb["name"],
+        "WB_REPOS": " ".join(wb["repos"]),
+        "WB_GIT_NAME": cfg["github"]["git_name"],
+        "WB_GIT_EMAIL": cfg["github"]["git_email"],
+        "WB_RUNS_KEEP": str(cfg["runs_keep"]),
+        "HTTPS_PROXY": proxy, "https_proxy": proxy,
+        "HTTP_PROXY": proxy, "http_proxy": proxy,
+        "NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1",
+        "NODE_USE_ENV_PROXY": "1",
+        "NODE_EXTRA_CA_CERTS": "/etc/workbench/gateway-ca.pem",
+        "SSL_CERT_FILE": "/tmp/wb/ca-bundle.pem",
+        "GIT_SSL_CAINFO": "/tmp/wb/ca-bundle.pem",
+        "REQUESTS_CA_BUNDLE": "/tmp/wb/ca-bundle.pem",
+        "CURL_CA_BUNDLE": "/tmp/wb/ca-bundle.pem",
+        "PIP_CERT": "/tmp/wb/ca-bundle.pem",
+        "GH_PROMPT_DISABLED": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GH_NO_UPDATE_NOTIFIER": "1",
+        "DISABLE_AUTOUPDATER": "1",
+    }
+    if wb.get("github", "none") != "none":
+        env["GH_TOKEN"] = PLACEHOLDER
+    if mode == "run":
+        env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    if mode == "rc" and wb["repos"]:
+        env["WORKBENCH_DIR"] = f"/workspace/{wb['repos'][0].split('/', 1)[1]}"
+        env["WB_CONTAINER"] = f"wb-{wb['name']}-rc"
+    out: list[str] = []
+    for k, v in env.items():
+        out += ["-e", f"{k}={v}"]
+    return out
+
+
+def workbench_mounts(wb: dict) -> list[str]:
+    n = wb["name"]
+    ca = wb_dir(n) / "ca" / "mitmproxy-ca-cert.pem"
+    return [
+        "-v", f"wb-{n}-home:/home/agent",
+        "-v", f"wb-{n}-workspace:/workspace",
+        "-v", f"{ca}:/etc/workbench/gateway-ca.pem:ro",
+        "--tmpfs", "/tmp:size=512m",
+    ]
+
+
+def ensure_networks(name: str) -> None:
+    if not exists("network", f"wb-{name}"):
+        podman("network", "create", "--internal", "--label", f"{LABEL}={name}", f"wb-{name}")
+    if not exists("network", f"wb-{name}-egress"):
+        podman("network", "create", "--label", f"{LABEL}={name}", f"wb-{name}-egress")
+
+
+def start_gateway(cfg: dict, wb: dict) -> None:
+    n = wb["name"]
+    d = wb_dir(n)
+    for sub in ("gateway", "ca", "logs"):
+        (d / sub).mkdir(parents=True, exist_ok=True)
+    cname = f"wb-{n}-gw"
+    if exists("container", cname):
+        podman("start", cname)
+        wait_gateway(cname)
+        return
+    args = ["run", "-d", "--name", cname, "--label", f"{LABEL}={n}",
+            "--restart", "unless-stopped", *hardening(),
+            "--memory", cfg["gateway_memory"],
+            "--network", f"wb-{n}:alias=gateway",
+            "--network", f"wb-{n}-egress",
+            "--tmpfs", "/tmp:size=16m",
+            "--tmpfs", "/run/gateway:size=1m,mode=0700,U",
+            "-v", f"{d / 'gateway'}:/etc/gateway:ro",
+            "-v", f"{d / 'ca'}:/ca",
+            "-v", f"{d / 'logs'}:/logs"]
+    auth = wb.get("github", "none")
+    if auth == "pat":
+        need_secret(SECRET_GITHUB_PAT)
+        args += ["--secret", f"{SECRET_GITHUB_PAT},target=github_pat,uid=1000,mode=0400"]
+    elif auth == "app":
+        need_secret(SECRET_GITHUB_APP_KEY)
+        args += ["--secret", f"{SECRET_GITHUB_APP_KEY},target=github_app_key,uid=1000,mode=0400"]
+    podman(*args, GATEWAY_IMAGE)
+    wait_gateway(cname)
+    ca = d / "ca" / "mitmproxy-ca-cert.pem"
+    if not (ca.exists() and ca.stat().st_size > 0):
+        raise WbError(f"gateway did not create its CA; see `podman logs {cname}`")
+
+
+def wait_gateway(cname: str, timeout: float = 30) -> None:
+    """Block until the gateway accepts connections on its proxy port."""
+    probe = ("import socket; s = socket.create_connection(('127.0.0.1', 8080), 1); "
+             "s.close()")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if podman("exec", cname, "python3", "-c", probe, check=False).returncode == 0:
+            return
+        time.sleep(0.5)
+    raise WbError(f"gateway {cname} is not listening; see `podman logs {cname}`")
+
+
+def need_secret(name: str) -> None:
+    if not exists("secret", name):
+        raise WbError(f"Podman secret {name} is missing; create it with `wb secret ...`")
+
+
+def start_rc(cfg: dict, wb: dict) -> None:
+    n = wb["name"]
+    cname = f"wb-{n}-rc"
+    if exists("container", cname):
+        podman("start", cname)
+        return
+    podman("run", "-d", "--name", cname, "--label", f"{LABEL}={n}",
+           "--restart", "unless-stopped", *hardening(), "-t", "-i",
+           "--memory", cfg["rc_memory"], "--cpus", "2",
+           "--network", f"wb-{n}",
+           *workbench_mounts(wb), *workbench_env(cfg, wb, "rc"), WORKBENCH_IMAGE)
+
+
+def containers_of(name: str) -> list[dict]:
+    out = podman("ps", "-a", "--filter", f"label={LABEL}={name}", "--format", "json").stdout
+    return json.loads(out or "[]")
+
+
+def run_containers(name: str) -> list[dict]:
+    return [c for c in containers_of(name)
+            if any(x.startswith(f"wb-{name}-run-") for x in c.get("Names", []))]
+
+
+# --------------------------------------------------------------------------
+# runs
+
+
+def new_run_id() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + pysecrets.token_hex(2)
+
+
+def parse_issue(ref: str, wb: dict) -> tuple[str, int]:
+    m = re.fullmatch(r"(?:([A-Za-z0-9-]+/[A-Za-z0-9._-]+))?#?(\d+)", ref)
+    if not m:
+        raise WbError("issue must look like OWNER/REPO#N, or #N for the first repo")
+    repo = m.group(1) or wb["repos"][0]
+    if repo.lower() not in [r.lower() for r in wb["repos"]]:
+        raise WbError(f"{repo} is not one of this workbench's repos: {', '.join(wb['repos'])}")
+    return repo, int(m.group(2))
+
+
+FINAL_RE = re.compile(r"^(PR|BLOCKED|FAILED):\s*(.+)$", re.MULTILINE)
+
+
+def summarize_stream(lines: list[str]) -> dict:
+    """Pull status, PR URL, session and usage out of a stream-json log."""
+    summary: dict = {"status": "unknown"}
+    result = None
+    for line in lines:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("type") == "system" and ev.get("subtype") == "init":
+            summary["session_id"] = ev.get("session_id")
+            summary["model"] = ev.get("model")
+        if ev.get("type") == "result":
+            result = ev
+    if result is None:
+        return summary
+    summary["session_id"] = result.get("session_id", summary.get("session_id"))
+    for k in ("duration_ms", "num_turns", "total_cost_usd", "usage", "is_error"):
+        if k in result:
+            summary[k] = result[k]
+    text = result.get("result") or ""
+    finals = FINAL_RE.findall(text)
+    if result.get("is_error") or result.get("subtype") != "success":
+        summary["status"] = "failed"
+        summary["detail"] = result.get("subtype")
+    elif finals:
+        kind, detail = finals[-1]
+        summary["status"] = {"PR": "pr-opened", "BLOCKED": "blocked", "FAILED": "failed"}[kind]
+        summary["detail"] = detail.strip()
+        if kind == "PR":
+            summary["pr"] = detail.strip()
+    else:
+        summary["status"] = "done"
+    summary["result"] = text[-2000:]
+    return summary
+
+
+def run_dir(name: str, run_id: str) -> Path:
+    return wb_dir(name) / "runs" / run_id
+
+
+def collect_run(name: str, run_id: str) -> dict:
+    """Save a finished (or running) run's log and summary to the host."""
+    d = run_dir(name, run_id)
+    meta = read_json(d / "run.json")
+    cname = meta["container"]
+    if not exists("container", cname):
+        return meta
+    logs = podman("logs", cname, check=False)
+    (d / "stream.jsonl").write_text(logs.stdout)
+    if logs.stderr:
+        (d / "stderr.log").write_text(logs.stderr)
+    state = json.loads(podman("inspect", cname, "--format", "{{json .State}}").stdout)
+    meta["state"] = state.get("Status")
+    if state.get("Status") == "exited":
+        meta["exit_code"] = state.get("ExitCode")
+        meta["finished"] = state.get("FinishedAt")
+        meta.update(summarize_stream(logs.stdout.splitlines()))
+        if meta["status"] == "unknown":
+            meta["status"] = "failed"
+    else:
+        meta["status"] = "running"
+    write_json(d / "run.json", meta)
+    return meta
+
+
+def start_run(cfg: dict, wb: dict, run_id: str, cmd: list[str], meta: dict) -> dict:
+    n = wb["name"]
+    if wb.get("mode") != "run":
+        raise WbError(f"{n} is an interactive (rc) workbench; runs need --mode run")
+    for c in run_containers(n):
+        if c.get("State") == "running":
+            raise WbError(f"{c['Names'][0]} is still running; wait or `wb stop {n}`")
+    need_secret(SECRET_CLAUDE)
+    ensure_networks(n)
+    start_gateway(cfg, wb)
+    # Keep the newest finished run containers only (their logs are on the host).
+    old = sorted(run_containers(n), key=lambda c: c.get("Created", 0))
+    for c in old[: max(0, len(old) - cfg["runs_keep"] + 1)]:
+        rid = c["Names"][0].removeprefix(f"wb-{n}-run-")
+        if (run_dir(n, rid) / "run.json").exists():
+            collect_run(n, rid)
+        podman("rm", "-f", c["Names"][0], check=False)
+    cname = f"wb-{n}-run-{run_id}"
+    d = run_dir(n, run_id)
+    d.mkdir(parents=True, exist_ok=True)
+    meta = {"id": run_id, "workbench": n, "container": cname, "started": now_iso(),
+            "status": "running", **meta}
+    write_json(d / "run.json", meta)
+    podman("run", "-d", "--name", cname, "--label", f"{LABEL}={n}",
+           *hardening(), "--memory", cfg["run_memory"], "--cpus", "2",
+           "--network", f"wb-{n}",
+           "--secret", f"{SECRET_CLAUDE},type=env,target=CLAUDE_CODE_OAUTH_TOKEN",
+           *workbench_mounts(wb), *workbench_env(cfg, wb, "run"),
+           "-e", f"WB_RUN_ID={meta.get('workdir_run', run_id)}",
+           *(["-e", f"WB_MODEL={wb['model']}"] if wb.get("model") else []),
+           WORKBENCH_IMAGE, *cmd)
+    return meta
+
+
+def follow(name: str, run_id: str) -> int:
+    """Stream a run's progress as readable lines until it exits."""
+    meta = read_json(run_dir(name, run_id) / "run.json")
+    proc = subprocess.Popen(["podman", "logs", "-f", meta["container"]],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert proc.stdout
+    try:
+        for line in proc.stdout:
+            pretty = pretty_event(line)
+            if pretty:
+                print(pretty, flush=True)
+        proc.wait()
+    except KeyboardInterrupt:
+        proc.terminate()
+        print(f"\nDetached. The run continues; `wb logs {name} -f` to follow again.")
+        return 130
+    meta = collect_run(name, run_id)
+    print_run(meta)
+    return 0 if meta.get("status") in ("pr-opened", "done") else 1
+
+
+def pretty_event(line: str) -> str | None:
+    line = line.rstrip("\n")
+    if not line.startswith("{"):
+        return line or None
+    try:
+        ev = json.loads(line)
+    except json.JSONDecodeError:
+        return line
+    t = ev.get("type")
+    if t == "workbench":
+        return f"[wb] {ev.get('msg')}"
+    if t == "system" and ev.get("subtype") == "init":
+        return f"[claude] session {ev.get('session_id')} model {ev.get('model')}"
+    if t == "assistant":
+        parts = []
+        for block in ev.get("message", {}).get("content", []):
+            if block.get("type") == "text" and block.get("text", "").strip():
+                parts.append(block["text"].strip())
+            elif block.get("type") == "tool_use":
+                inp = block.get("input", {})
+                arg = inp.get("command") or inp.get("file_path") or inp.get("pattern") or ""
+                parts.append(f"→ {block.get('name')} {str(arg)[:160]}")
+        return "\n".join(parts) or None
+    if t == "result":
+        return f"[result] {ev.get('subtype')} turns={ev.get('num_turns')} ms={ev.get('duration_ms')}"
+    return None
+
+
+def print_run(meta: dict) -> None:
+    print(f"run {meta['id']}: {meta.get('status')}"
+          + (f" — {meta['detail']}" if meta.get("detail") else ""))
+    if meta.get("usage"):
+        u = meta["usage"]
+        print(f"  usage: in={u.get('input_tokens')} out={u.get('output_tokens')} "
+              f"cache_read={u.get('cache_read_input_tokens')} "
+              f"cache_write={u.get('cache_creation_input_tokens')} turns={meta.get('num_turns')}")
+    if meta.get("session_id"):
+        print(f"  session: {meta['session_id']}")
+
+
+# --------------------------------------------------------------------------
+# commands
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    if CONFIG_PATH.exists():
+        print(f"{CONFIG_PATH} exists; leaving it alone.")
+    else:
+        write_json(CONFIG_PATH, DEFAULT_CONFIG)
+        CONFIG_PATH.chmod(0o600)
+        print(f"Wrote {CONFIG_PATH}. Set github.auth (and the App IDs) there.")
+    for s in (SECRET_CLAUDE, SECRET_GITHUB_PAT, SECRET_GITHUB_APP_KEY):
+        print(f"  secret {s}: {'present' if exists('secret', s) else 'missing'}")
+
+
+def cmd_build(args: argparse.Namespace) -> None:
+    extra = ["--pull=newer"] + (["--no-cache"] if args.no_cache else [])
+    podman("build", *extra, "-t", WORKBENCH_IMAGE, str(REPO_ROOT / "image"), capture=False)
+    podman("build", *extra, "-t", GATEWAY_IMAGE, str(REPO_ROOT / "gateway"), capture=False)
+
+
+def cmd_secret(args: argparse.Namespace) -> None:
+    name = {"claude": SECRET_CLAUDE, "github-pat": SECRET_GITHUB_PAT,
+            "github-app-key": SECRET_GITHUB_APP_KEY}[args.kind]
+    if sys.stdin.isatty():
+        print(f"Paste the value for {name}, then Ctrl-D:", file=sys.stderr)
+    value = sys.stdin.read()
+    if not value.strip():
+        raise WbError("empty input; nothing stored")
+    if args.kind != "github-app-key":
+        value = value.strip()
+    podman("secret", "create", "--replace", name, "-", input=value)
+    print(f"stored Podman secret {name}")
+
+
+def cmd_create(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    name = args.name
+    if not NAME_RE.match(name):
+        raise WbError("name: lower-case letters, digits and dashes, max 20 chars")
+    if (wb_dir(name) / "workbench.json").exists():
+        raise WbError(f"workbench {name} already exists")
+    for r in args.repo:
+        if not REPO_RE.match(r):
+            raise WbError(f"repo must be OWNER/NAME: {r!r}")
+    auth = args.github or cfg["github"]["auth"]
+    if auth == "app" and len({r.split("/")[0].lower() for r in args.repo}) > 1:
+        raise WbError("with a GitHub App, all repos must belong to the App installation's owner")
+    wb = {
+        "name": name,
+        "mode": args.mode,
+        "repos": args.repo,
+        "allow": sorted({validate_host(h) for h in args.allow}),
+        "github": auth,
+        "log_only": args.log_only,
+        "model": args.model,
+        "created": now_iso(),
+    }
+    build_policy(cfg, wb)  # validate before touching Podman
+    save_wb(wb)
+    write_policy(cfg, wb)
+    ensure_networks(name)
+    start_gateway(cfg, wb)
+    if args.mode == "rc":
+        start_rc(cfg, wb)
+    print(f"created workbench {name} ({args.mode}, github={auth}, "
+          f"{'log-only' if args.log_only else 'enforcing'})")
+    print(f"  next: wb test {name}" + (f"; wb run {name} --issue {args.repo[0]}#N"
+                                       if args.mode == "run" else
+                                       f"; podman exec -it -w /workspace/{args.repo[0].split('/', 1)[1]} wb-{name}-rc claude"
+                                       "  (/login, trust the folder, /exit), then "
+                                       f"podman exec -it wb-{name}-rc tmux attach -t rc"))
+
+
+def cmd_ls(args: argparse.Namespace) -> None:
+    root = WB_HOME / "workbenches"
+    names = sorted(p.name for p in root.iterdir() if (p / "workbench.json").exists()) \
+        if root.exists() else []
+    if not names:
+        print("no workbenches")
+        return
+    for n in names:
+        wb = load_wb(n)
+        states = {c["Names"][0]: c.get("State") for c in containers_of(n)}
+        gw = states.get(f"wb-{n}-gw", "missing")
+        extra = ""
+        if wb["mode"] == "rc":
+            extra = f" rc={states.get(f'wb-{n}-rc', 'missing')}"
+        else:
+            running = [k for k, v in states.items() if "-run-" in k and v == "running"]
+            extra = f" run={'running' if running else 'idle'}"
+        print(f"{n:20} {wb['mode']:4} gw={gw}{extra}  repos={','.join(wb['repos'])}"
+              f"{'  LOG-ONLY' if wb.get('log_only') else ''}")
+
+
+def cmd_show(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    wb = load_wb(args.name)
+    print(json.dumps({"workbench": wb, "policy": build_policy(cfg, wb)}, indent=2))
+
+
+def cmd_allow(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    wb = load_wb(args.name)
+    hosts = {validate_host(h) for h in args.hosts}
+    current = set(wb.get("allow", []))
+    wb["allow"] = sorted(current - hosts if args.remove else current | hosts)
+    save_wb(wb)
+    live = write_policy(cfg, wb)
+    print(f"{args.name} allowlist: {', '.join(wb['allow']) or '(base only)'}"
+          + (" — live within 1s" if live else " — applies when the gateway starts"))
+
+
+def cmd_mode(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    wb = load_wb(args.name)
+    wb["log_only"] = args.policy == "log"
+    save_wb(wb)
+    write_policy(cfg, wb)
+    print(f"{args.name}: gateway now {'log-only (allows everything)' if wb['log_only'] else 'enforcing'}")
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    wb = load_wb(args.name)
+    repo, number = parse_issue(args.issue, wb)
+    run_id = new_run_id()
+    meta = start_run(cfg, wb, run_id, ["run-issue.sh", "issue", repo, str(number)],
+                     {"kind": "issue", "repo": repo, "issue": number})
+    print(f"started run {run_id} for {repo}#{number} in wb-{wb['name']}-run-{run_id}")
+    if not args.detach:
+        sys.exit(follow(wb["name"], meta["id"]))
+
+
+def cmd_resume(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    wb = load_wb(args.name)
+    prev = collect_run(wb["name"], args.run)
+    if not prev.get("session_id"):
+        raise WbError(f"run {args.run} has no session to resume")
+    message = " ".join(args.message) or "The user has answered. Continue the task."
+    run_id = new_run_id()
+    meta = start_run(cfg, wb, run_id,
+                     ["run-issue.sh", "resume", prev["repo"], prev["session_id"], message],
+                     {"kind": "resume", "repo": prev["repo"], "issue": prev.get("issue"),
+                      "resumes": prev["id"], "workdir_run": prev.get("workdir_run", prev["id"])})
+    print(f"resuming {args.run} as run {run_id}")
+    if not args.detach:
+        sys.exit(follow(wb["name"], meta["id"]))
+
+
+def cmd_runs(args: argparse.Namespace) -> None:
+    root = wb_dir(args.name) / "runs"
+    if not root.exists():
+        print("no runs")
+        return
+    for d in sorted(root.iterdir()):
+        meta = read_json(d / "run.json")
+        if meta.get("status") == "running":
+            meta = collect_run(args.name, d.name)
+        target = f"{meta.get('repo')}#{meta.get('issue')}"
+        print(f"{d.name}  {meta.get('status', '?'):10} {meta.get('kind', ''):6} {target}"
+              f"  {meta.get('pr') or meta.get('detail') or ''}")
+
+
+def latest_run(name: str) -> str:
+    root = wb_dir(name) / "runs"
+    runs = sorted(root.iterdir()) if root.exists() else []
+    if not runs:
+        raise WbError("no runs yet")
+    return runs[-1].name
+
+
+def cmd_logs(args: argparse.Namespace) -> None:
+    load_wb(args.name)
+    run_id = args.run or latest_run(args.name)
+    if args.follow:
+        sys.exit(follow(args.name, run_id))
+    meta = collect_run(args.name, run_id)
+    path = run_dir(args.name, run_id) / "stream.jsonl"
+    if args.raw:
+        print(path.read_text() if path.exists() else "", end="")
+        return
+    if path.exists():
+        for line in path.read_text().splitlines():
+            pretty = pretty_event(line)
+            if pretty:
+                print(pretty)
+    print_run(meta)
+
+
+def cmd_egress(args: argparse.Namespace) -> None:
+    path = wb_dir(args.name) / "logs" / "egress.jsonl"
+    if not path.exists():
+        print("no egress log yet")
+        return
+    lines = path.read_text().splitlines()
+    if args.summary:
+        counts: dict[tuple[str, str], int] = {}
+        for line in lines:
+            e = json.loads(line)
+            if e.get("event") in ("connect", "request") and e.get("host"):
+                key = (e["host"], e.get("action", "?"))
+                counts[key] = counts.get(key, 0) + 1
+        for (host, action), c in sorted(counts.items(), key=lambda kv: -kv[1]):
+            print(f"{c:6}  {action:12} {host}")
+        return
+    for line in lines[-args.n:]:
+        e = json.loads(line)
+        if args.denied and e.get("action") != "deny":
+            continue
+        print(f"{e['ts']} {e.get('action', e.get('event')):12} {e.get('method', ''):6} "
+              f"{e.get('host', '')}{e.get('path', '')} "
+              f"{e.get('why', '')}{' ' + e['secret'] if e.get('secret') else ''}")
+
+
+def cmd_test(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    wb = load_wb(args.name)
+    n = wb["name"]
+    ensure_networks(n)
+    start_gateway(cfg, wb)
+    if wb.get("log_only"):
+        print("note: gateway is log-only, so the policy checks are expected to fail")
+    proc = podman("run", "--rm", "--name", f"wb-{n}-test", "--label", f"{LABEL}={n}",
+                  *hardening(), "--memory", "256m", "--network", f"wb-{n}",
+                  "--tmpfs", "/tmp:size=64m", "--tmpfs", "/home/agent:size=64m,U",
+                  "-v", f"{wb_dir(n) / 'ca' / 'mitmproxy-ca-cert.pem'}:/etc/workbench/gateway-ca.pem:ro",
+                  *workbench_env(cfg, wb, "run"), WORKBENCH_IMAGE, "egress-test.sh",
+                  check=False, capture=False)
+    sys.exit(proc.returncode)
+
+
+def cmd_stop(args: argparse.Namespace) -> None:
+    for c in containers_of(args.name):
+        if c.get("State") == "running":
+            podman("stop", "-t", "10", c["Names"][0])
+            print(f"stopped {c['Names'][0]}")
+
+
+def cmd_start(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    wb = load_wb(args.name)
+    ensure_networks(wb["name"])
+    start_gateway(cfg, wb)
+    if wb["mode"] == "rc":
+        start_rc(cfg, wb)
+    print(f"started {wb['name']}")
+
+
+def cmd_recreate(args: argparse.Namespace) -> None:
+    """Replace the gateway (and rc) containers, e.g. after `wb build`.
+
+    Volumes, CA, policy and logs are kept.
+    """
+    cfg = load_config()
+    wb = load_wb(args.name)
+    n = wb["name"]
+    for c in containers_of(n):
+        name = c["Names"][0]
+        if name in (f"wb-{n}-gw", f"wb-{n}-rc"):
+            podman("rm", "-f", name)
+    ensure_networks(n)
+    start_gateway(cfg, wb)
+    if wb["mode"] == "rc":
+        start_rc(cfg, wb)
+    print(f"recreated {n} from the current images")
+
+
+def cmd_destroy(args: argparse.Namespace) -> None:
+    n = args.name
+    load_wb(n)
+    if not args.yes:
+        answer = input(f"Destroy workbench {n}, its volumes and state? [y/N] ")
+        if answer.strip().lower() != "y":
+            return
+    for c in containers_of(n):
+        podman("rm", "-f", c["Names"][0], check=False)
+    for v in (f"wb-{n}-home", f"wb-{n}-workspace"):
+        podman("volume", "rm", "-f", v, check=False)
+    for net in (f"wb-{n}", f"wb-{n}-egress"):
+        podman("network", "rm", "-f", net, check=False)
+    if args.keep_logs:
+        archive = WB_HOME / "archive" / f"{n}-{datetime.now():%Y%m%d-%H%M%S}"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(wb_dir(n)), archive)
+        print(f"state archived to {archive}")
+    else:
+        shutil.rmtree(wb_dir(n))
+    print(f"destroyed {n}")
+
+
+# --------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="wb", description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("init", help="write the config file and check secrets")
+    s.set_defaults(func=cmd_init)
+
+    s = sub.add_parser("build", help="build the workbench and gateway images")
+    s.add_argument("--no-cache", action="store_true")
+    s.set_defaults(func=cmd_build)
+
+    s = sub.add_parser("secret", help="store a secret from stdin as a Podman secret")
+    s.add_argument("kind", choices=["claude", "github-pat", "github-app-key"])
+    s.set_defaults(func=cmd_secret)
+
+    s = sub.add_parser("create", help="create a workbench")
+    s.add_argument("name")
+    s.add_argument("--repo", action="append", required=True, help="OWNER/NAME (repeatable)")
+    s.add_argument("--allow", action="append", default=[], help="extra host or *.domain")
+    s.add_argument("--github", choices=["app", "pat", "none"], help="default: config github.auth")
+    s.add_argument("--mode", choices=["run", "rc"], default="run")
+    s.add_argument("--log-only", action="store_true", help="allow everything, just log")
+    s.add_argument("--model", help="model for runs (default: Claude Code's default)")
+    s.set_defaults(func=cmd_create)
+
+    s = sub.add_parser("ls", help="list workbenches")
+    s.set_defaults(func=cmd_ls)
+
+    s = sub.add_parser("show", help="show a workbench and its effective policy")
+    s.add_argument("name")
+    s.set_defaults(func=cmd_show)
+
+    for verb, remove in (("allow", False), ("disallow", True)):
+        s = sub.add_parser(verb, help=f"{'remove' if remove else 'add'} allowlist hosts (live)")
+        s.add_argument("name")
+        s.add_argument("hosts", nargs="+")
+        s.set_defaults(func=cmd_allow, remove=remove)
+
+    s = sub.add_parser("policy", help="switch the gateway between enforce and log-only")
+    s.add_argument("name")
+    s.add_argument("policy", choices=["enforce", "log"])
+    s.set_defaults(func=cmd_mode)
+
+    s = sub.add_parser("run", help="start a non-interactive run for an issue")
+    s.add_argument("name")
+    s.add_argument("--issue", required=True, help="OWNER/REPO#N or #N")
+    s.add_argument("-d", "--detach", action="store_true")
+    s.set_defaults(func=cmd_run)
+
+    s = sub.add_parser("resume", help="resume a blocked run with an answer")
+    s.add_argument("name")
+    s.add_argument("run")
+    s.add_argument("message", nargs="*")
+    s.add_argument("-d", "--detach", action="store_true")
+    s.set_defaults(func=cmd_resume)
+
+    s = sub.add_parser("runs", help="list runs and their outcomes")
+    s.add_argument("name")
+    s.set_defaults(func=cmd_runs)
+
+    s = sub.add_parser("logs", help="show a run's log (latest by default)")
+    s.add_argument("name")
+    s.add_argument("--run")
+    s.add_argument("-f", "--follow", action="store_true")
+    s.add_argument("--raw", action="store_true", help="print the stream-json as is")
+    s.set_defaults(func=cmd_logs)
+
+    s = sub.add_parser("egress", help="show the gateway's egress log")
+    s.add_argument("name")
+    s.add_argument("-n", type=int, default=50)
+    s.add_argument("--denied", action="store_true")
+    s.add_argument("--summary", action="store_true", help="count by host and action")
+    s.set_defaults(func=cmd_egress)
+
+    s = sub.add_parser("test", help="run the egress leak tests in a throwaway container")
+    s.add_argument("name")
+    s.set_defaults(func=cmd_test)
+
+    for verb, fn in (("stop", cmd_stop), ("start", cmd_start)):
+        s = sub.add_parser(verb, help=f"{verb} a workbench's containers")
+        s.add_argument("name")
+        s.set_defaults(func=fn)
+
+    s = sub.add_parser("recreate", help="replace containers with the current images")
+    s.add_argument("name")
+    s.set_defaults(func=cmd_recreate)
+
+    s = sub.add_parser("destroy", help="remove a workbench, its volumes and state")
+    s.add_argument("name")
+    s.add_argument("-y", "--yes", action="store_true")
+    s.add_argument("--keep-logs", action="store_true", help="archive state instead of deleting")
+    s.set_defaults(func=cmd_destroy)
+
+    args = p.parse_args(argv)
+    # State holds each gateway's CA private key and the egress logs.
+    WB_HOME.mkdir(parents=True, exist_ok=True)
+    WB_HOME.chmod(0o700)
+    try:
+        args.func(args)
+    except WbError as e:
+        print(f"wb: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

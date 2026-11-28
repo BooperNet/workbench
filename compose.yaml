@@ -1,7 +1,7 @@
 services:
   workbench:
     build:
-      context: .
+      context: image
       dockerfile: Containerfile
     image: localhost/boopernet-workbench:latest
     container_name: workbench
@@ -23,7 +23,8 @@ services:
     tmpfs:
       - /tmp:size=512m
     # Outbound only. Not on boopernet-tunnel: nothing routes in to this
-    # container. No egress allowlist yet (plan Phase 4).
+    # container. This trial has no egress gateway; workbenches made with
+    # `bin/wb create` do.
 
 volumes:
   home:
