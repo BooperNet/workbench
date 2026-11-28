@@ -17,9 +17,9 @@ npm run build      # dist/web
 | Route | What it shows |
 | --- | --- |
 | `#/inbox` | Everything waiting on you: agent requests (egress, credential, repo), blocked runs to answer, pending deployments, PRs to approve and merge |
-| `#/workbenches` | Workbench list |
-| `#/workbenches/new` | Create form: pick the issue (run mode), repos with per-repo permissions, extra hosts from a checklist of previously used ones, log-only. A plan's recommended setup fills the form and can be changed or reset |
-| `#/workbenches/<name>[/runs\|/settings]` | Overview, runs; settings holds what this workbench uses (host checklist, recent egress, credential checklist), gateway mode, stop/start/destroy |
+| `#/workbenches` | Workbench list: mode (headless or interactive) and plan link (or standalone) |
+| `#/workbenches/new` | Create form: mode, then a plan or standalone. Linked: the plan's setup (headless becomes the scheduler's workbench; a plan has at most one). Standalone: own setup (repos with per-repo permissions, credentials, hosts); a standalone headless one can start on an issue |
+| `#/workbenches/<name>[/runs\|/settings]` | Overview, runs; settings: linked workbenches show the plan's setup plus additions from approved requests and can unlink; standalone ones edit their host and credential checklists and can link to a plan. Gateway mode, stop/start/destroy |
 | `#/runs/<id>` | Live run log (agent text, tool calls, gateway decisions), outcome, usage against the estimate, resume |
 | `#/plans`, `#/plans/new` | Plans, the Unplanned list, usage; new plan: parent issue (Markdown), GitHub Project, workbench (new or existing) and its setup |
 | `#/plans/<id>`, `#/plans/<id>/settings` | Queue (priority, then position, ↑↓), new issue, description; settings: title, description, Project, setup (applied to the plan's workbench), scheduler |
@@ -73,8 +73,10 @@ Below 900 px there's a bottom tab bar; above it, a sidebar.
   Changes show as a diff with who made them (agents are identified by the
   gateway). Your own edits are approved as you save. Agent-created issues
   land in Unplanned. Priority and order stay yours.
-- **Setup is control-plane data**, never read from issues (agents can edit
-  them). A plan's setup is applied to its workbench.
+- **Workbenches are headless or interactive, linked to a plan or
+  standalone.** Setup is control-plane data, never read from issues (agents
+  can edit them). A plan's setup applies to every workbench linked to it;
+  approved requests are kept as additions. Unlinking keeps the setup.
 - **Quota applies only to scheduled work.** The usage panel shows the
   interactive reserve, the next issue's estimate, and whether the reading is
   reported or estimated.

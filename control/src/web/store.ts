@@ -235,17 +235,27 @@ export const actions = {
     name: string; mode: WorkbenchMode; grants: RepoGrant[]; github: GithubAuth; allow: string[]; logOnly: boolean;
     credentials: { name: string; envVar: string }[];
     startIssue?: { repo: string; number: number; title: string };
+    /** Link to a plan: its setup is used, and a headless one becomes the scheduler's target. */
+    plan?: string;
   }) {
+    const linked = input.plan ? state.plans.find((p) => p.id === input.plan) : undefined;
+    if (linked?.recommended) {
+      input = { ...input, grants: linked.recommended.grants, allow: linked.recommended.hosts,
+        credentials: linked.recommended.credentials, logOnly: !!linked.recommended.logOnly };
+    }
     const repos = input.grants.map((g) => g.repo);
     const wb: Workbench = {
-      name: input.name, mode: input.mode, state: "starting", repos, grants: input.grants, github: input.github,
-      credentials: input.credentials.map((c) => ({ ...c, addedBy: "user" as const })),
-      gateway: "running", memoryMb: input.mode === "rc" ? 1536 : 1024, created: nowIso(),
+      name: input.name, mode: input.mode, plan: linked?.id, state: "starting", repos, grants: input.grants, github: input.github,
+      credentials: input.credentials.map((c) => ({ ...c, addedBy: linked ? "plan" as const : "user" as const })),
+      gateway: "running", memoryMb: input.mode === "interactive" ? 1536 : 1024, created: nowIso(),
       logOnly: input.logOnly, allow: input.allow.map((host) => ({ host, addedBy: "user" })),
-      loggedIn: input.mode === "rc" ? false : undefined,
+      loggedIn: input.mode === "interactive" ? false : undefined,
     };
     let next: State = { ...state, workbenches: [...state.workbenches, wb] };
-    next = withAudit(next, "you", "created workbench", input.name,
+    if (linked && input.mode === "headless" && !linked.workbench) {
+      next = { ...next, plans: next.plans.map((p) => (p.id === linked.id ? { ...p, workbench: input.name } : p)) };
+    }
+    next = withAudit(next, "you", "created workbench", input.name + (linked ? ` (plan ${linked.title})` : ""),
       `${input.mode}, ${input.grants.map((g) => `${g.repo} (${summary(g)})`).join("; ")}, github=${input.github}`
       + `${input.credentials.length ? `, credentials: ${input.credentials.map((c) => `${c.name} as ${c.envVar}`).join(", ")}` : ""}`
       + `${input.logOnly ? ", log-only" : ""}`);
@@ -589,10 +599,11 @@ export const actions = {
     set(toast(next, `Plan created: ${input.title}`));
     if (input.newWorkbench) {
       actions.createWorkbench({
-        name: input.workbench, mode: "run", grants: input.setup.grants, github: "app", allow: input.setup.hosts,
-        logOnly: !!input.setup.logOnly, credentials: input.setup.credentials,
+        name: input.workbench, mode: "headless", grants: input.setup.grants, github: "app", allow: input.setup.hosts,
+        logOnly: !!input.setup.logOnly, credentials: input.setup.credentials, plan: id,
       });
     } else {
+      set({ ...state, workbenches: state.workbenches.map((w) => (w.name === input.workbench ? { ...w, plan: id } : w)) });
       applySetup(input.workbench, input.setup);
     }
     return id;
@@ -608,17 +619,48 @@ export const actions = {
   updatePlanSetup(planId: string, setup: WorkbenchSpec) {
     const plan = state.plans.find((p) => p.id === planId);
     if (!plan) return;
+    const linked = state.workbenches.filter((w) => w.plan === planId).map((w) => w.name);
     let next: State = { ...state, plans: state.plans.map((p) => (p.id === planId ? { ...p, recommended: setup } : p)) };
-    next = withAudit(next, "you", "changed plan setup", plan.title, `applied to ${plan.workbench}`);
-    set(toast(next, `Setup saved and applied to ${plan.workbench}`));
-    applySetup(plan.workbench, setup);
+    next = withAudit(next, "you", "changed plan setup", plan.title, linked.length ? `applied to ${linked.join(", ")}` : "no linked workbenches");
+    set(toast(next, linked.length ? `Setup saved and applied to ${linked.join(", ")}` : "Setup saved"));
+    linked.forEach((w) => applySetup(w, setup));
+  },
+
+  /** Link a standalone workbench to a plan; its setup is replaced by the plan's. */
+  linkWorkbench(wb: string, planId: string) {
+    const plan = state.plans.find((p) => p.id === planId);
+    const w = state.workbenches.find((x) => x.name === wb);
+    if (!plan || !w) return;
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((x) => (x.name === wb ? { ...x, plan: planId } : x)),
+      plans: state.plans.map((p) => (p.id === planId && w.mode === "headless" && !p.workbench ? { ...p, workbench: wb } : p)),
+    };
+    next = withAudit(next, "you", "linked workbench to plan", `${wb} → ${plan.title}`, "setup replaced by the plan's");
+    set(toast(next, `${wb} now uses ${plan.title}'s setup`));
+    if (plan.recommended) applySetup(wb, plan.recommended);
+  },
+
+  /** Unlink: the workbench keeps its current setup as its own. */
+  unlinkWorkbench(wb: string) {
+    const w = state.workbenches.find((x) => x.name === wb);
+    const plan = state.plans.find((p) => p.id === w?.plan);
+    if (!w || !plan) return;
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((x) => (x.name === wb ? { ...x, plan: undefined, credentials: x.credentials.map((c) => ({ ...c, addedBy: "user" as const })) } : x)),
+      plans: state.plans.map((p) => (p.id === plan.id && p.workbench === wb ? { ...p, workbench: "" } : p)),
+    };
+    next = withAudit(next, "you", "unlinked workbench from plan", `${wb} ✕ ${plan.title}`,
+      plan.workbench === wb ? "plan has no headless workbench now" : undefined);
+    set(toast(next, `${wb} is standalone now`));
   },
 
   /** Run an issue now in its plan's workbench, with the approved version. */
   runIssue(planId: string, number: number) {
     const plan = state.plans.find((p) => p.id === planId);
     const issue = plan?.issues.find((i) => i.number === number);
-    if (!plan || !issue?.approved) return undefined;
+    if (!plan || !issue?.approved || !plan.workbench) return undefined;
     const id = actions.startRun(plan.workbench, issue.repo, number, issue.approved.content.title);
     set(mapIssue(state, planId, number, (i) => ({ ...i, state: "running", runId: id })));
     return id;

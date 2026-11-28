@@ -187,7 +187,9 @@ export function PlanDetail({ id }: { id: string }) {
           </div>
         </div>
         <p className="muted small">
-          <a href={`https://github.com/${plan.parent.repo}/issues/${plan.parent.number}`} target="_blank" rel="noreferrer">{shortRepo(plan.parent.repo)}#{plan.parent.number}</a> · Project “{plan.project}” · workbench <a href={href({ name: "workbench", wb: plan.workbench, tab: "overview" })}>{plan.workbench}</a> · {done}/{plan.issues.length} done · {tokens(actual)} of {tokens(est)} estimated
+          <a href={`https://github.com/${plan.parent.repo}/issues/${plan.parent.number}`} target="_blank" rel="noreferrer">{shortRepo(plan.parent.repo)}#{plan.parent.number}</a> · Project “{plan.project}” · {plan.workbench
+            ? <>runs in <a href={href({ name: "workbench", wb: plan.workbench, tab: "overview" })}>{plan.workbench}</a></>
+            : <span className="warn-text">no headless workbench</span>} · {done}/{plan.issues.length} done · {tokens(actual)} of {tokens(est)} estimated
         </p>
         {plan.note && <p className="small warn-text">{plan.note}</p>}
       </header>

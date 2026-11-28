@@ -91,12 +91,14 @@ export function IssueDetail({ planId, number }: { planId: string; number: number
 
       <Section title="Run">
         <Card>
-          <p className="small">Runs in workbench <a href={href({ name: "workbench", wb: plan.workbench, tab: "overview" })}>{plan.workbench}</a> with the <strong>approved</strong> version of this issue{issue.recommended ? ", plus this issue's setup additions for that run only" : ""}.</p>
+          {plan.workbench
+            ? <p className="small">Runs in workbench <a href={href({ name: "workbench", wb: plan.workbench, tab: "overview" })}>{plan.workbench}</a> with the <strong>approved</strong> version of this issue{issue.recommended ? ", plus this issue's setup additions for that run only" : ""}.</p>
+            : <p className="small warn-text">This plan has no headless workbench. Link or create one in <a href={href({ name: "plan-settings", id: plan.id })}>plan settings</a>.</p>}
           <p className="small muted">
             Scheduler: {sched.ok ? "will pick it up when its turn comes and quota allows." : `won't start it (${sched.why}).`}
           </p>
           <div className="actions">
-            <button className="btn primary" disabled={!issue.approved || issue.state === "running" || issue.state === "done"}
+            <button className="btn primary" disabled={!plan.workbench || !issue.approved || issue.state === "running" || issue.state === "done"}
               onClick={() => { const id = actions.runIssue(plan.id, issue.number); if (id) go({ name: "run", id }); }}>
               <Icon name="play" size={15} /> Run now
             </button>

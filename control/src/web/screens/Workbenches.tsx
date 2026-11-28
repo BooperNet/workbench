@@ -15,6 +15,7 @@ import { actions, useStore } from "../store";
 export function WorkbenchList() {
   const wbs = useStore((s) => s.workbenches);
   const runs = useStore((s) => s.runs);
+  const plans = useStore((s) => s.plans);
   return (
     <div className="screen">
       <header className="screen-head row between">
@@ -33,17 +34,19 @@ export function WorkbenchList() {
               <div className="row between">
                 <div className="row gap-s">
                   <strong className="wb-name">{w.name}</strong>
-                  <Pill tone="neutral">{w.mode === "rc" ? "Interactive" : "Runs"}</Pill>
+                  <Pill tone="neutral">{w.mode === "interactive" ? "Interactive" : "Headless"}</Pill>
                 </div>
                 <WorkbenchPill state={w.state} />
               </div>
-              <div className="small muted ellipsis">{w.repos.map(shortRepo).join(" · ")}</div>
+              <div className="small muted ellipsis">
+                {w.plan ? <><Icon name="plan" size={12} /> {plans.find((p) => p.id === w.plan)?.title ?? w.plan}</> : "Standalone"} · {w.repos.map(shortRepo).join(" · ")}
+              </div>
               {current ? (
                 <div className="small">
                   <span className="live-dot" /> #{current.issue} {current.issueTitle}
                   <span className="muted"> · {duration(current.started)}</span>
                 </div>
-              ) : w.mode === "rc" ? (
+              ) : w.mode === "interactive" ? (
                 <div className="small muted">{w.loggedIn ? "Remote Control ready" : "Needs claude.ai login"}</div>
               ) : last ? (
                 <div className="small muted">Last: #{last.issue} · {runLabel(last.status).toLowerCase()} · {relTime(last.finished ?? last.started)}</div>
@@ -77,6 +80,7 @@ export function WorkbenchDetail({ name, tab }: { name: string; tab: Extract<Rout
   const w = useStore((s) => s.workbenches.find((x) => x.name === name));
   const runs = useStore((s) => s.runs.filter((r) => r.workbench === name));
   const [runSheet, setRunSheet] = useState(false);
+  const plan = useStore((s) => s.plans.find((p) => p.id === w?.plan));
   if (!w) return <div className="screen"><Empty>No workbench named {name}. <a href="#/workbenches">Back</a></Empty></div>;
   const current = runs.find((r) => r.id === w.currentRunId);
   return (
@@ -84,14 +88,21 @@ export function WorkbenchDetail({ name, tab }: { name: string; tab: Extract<Rout
       <header className="screen-head">
         <a className="back" href={href({ name: "workbenches" })}><Icon name="back" size={16} /> Workbenches</a>
         <div className="row between wrap gap-s">
-          <h1 className="row gap-s">{w.name} <WorkbenchPill state={w.state} /></h1>
+          <div>
+            <h1 className="row gap-s">{w.name} <WorkbenchPill state={w.state} /></h1>
+            <p className="small muted">
+              {w.mode === "headless" ? "Headless" : "Interactive"} · {plan
+                ? <>plan <a href={href({ name: "plan", id: plan.id })}>{plan.title}</a>{plan.workbench === w.name && " (scheduler)"}</>
+                : "standalone"}
+            </p>
+          </div>
           <div className="row gap-s">
-            {w.mode === "run" && (
+            {w.mode === "headless" && (
               <button className="btn primary" disabled={!!current || w.state === "stopped"} onClick={() => setRunSheet(true)}>
                 <Icon name="play" size={15} /> Run issue
               </button>
             )}
-            {w.mode === "rc" && (
+            {w.mode === "interactive" && (
               <a className="btn primary" href={href({ name: "console", wb: w.name })}>
                 <Icon name="terminal" size={15} /> {w.loggedIn ? "Console" : "Log in"}
               </a>
@@ -120,7 +131,7 @@ function Overview({ w, runs, current }: { w: Workbench; runs: Run[]; current?: R
           <div className="small muted">{duration(current.started)} · {current.turns} turns · {tokens(current.usage?.outputTokens ?? 0)} output tokens</div>
         </Card>
       )}
-      {w.mode === "rc" && !w.loggedIn && (
+      {w.mode === "interactive" && !w.loggedIn && (
         <Card className="callout">
           <p><Icon name="terminal" size={15} /> This workbench needs a claude.ai login before Remote Control can start.</p>
           <a className="btn primary" href={href({ name: "console", wb: w.name })}>Open login console</a>
@@ -145,7 +156,7 @@ function Overview({ w, runs, current }: { w: Workbench; runs: Run[]; current?: R
             {w.github !== "none" && <span>GH_TOKEN=wb-placeholder-github</span>}
             {w.credentials.map((c) => <span key={c.name}>{c.envVar} ← {c.name}</span>)}
           </span>],
-          ["Claude", w.mode === "rc" ? (w.loggedIn ? "claude.ai login (home volume)" : "Not logged in") : "setup-token (model requests only)"],
+          ["Claude", w.mode === "interactive" ? (w.loggedIn ? "claude.ai login (home volume)" : "Not logged in") : "setup-token (model requests only)"],
           ["Never allowed", "merge, settings, secrets, workflow runs, deployments, DELETE, push to main"],
         ]} />
       </Section>
@@ -181,8 +192,67 @@ function Settings({ w }: { w: Workbench }) {
   for (const c of creds) {
     if (w.credentials.some((b) => b.name === c.name)) c.hosts.forEach((h) => { if (!locked.has(h)) locked.set(h, c.name); });
   }
+  const plans = useStore((s) => s.plans);
+  const plan = plans.find((p) => p.id === w.plan);
+  const [linkTo, setLinkTo] = useState("");
+  const additions = plan ? w.allow.filter((a) => a.addedBy === "request" && !(plan.recommended?.hosts ?? []).includes(a.host)) : [];
+  const credAdditions = plan ? w.credentials.filter((c) => c.addedBy === "request") : [];
+  const setup = plan?.recommended;
   return (
     <>
+      <Section title="Plan">
+        {plan ? (
+          <Card className="rec">
+            <div className="row between gap-s">
+              <span className="small"><Icon name="plan" size={14} /> Setup from plan <a href={href({ name: "plan", id: plan.id })}><strong>{plan.title}</strong></a></span>
+              <a className="small" href={href({ name: "plan-settings", id: plan.id })}>Edit plan setup</a>
+            </div>
+            <ul className="tiny plain summary-list">
+              {(setup?.grants ?? []).map((g) => <li key={g.repo}><span className="mono">{shortRepo(g.repo)}</span>: {summary(g)}</li>)}
+              {(setup?.credentials ?? []).map((c) => <li key={c.name}>Env <span className="mono">{c.envVar}</span> ← {c.name}</li>)}
+              {(setup?.hosts.length ?? 0) > 0 && <li>Extra hosts: <span className="mono">{setup!.hosts.join(", ")}</span></li>}
+            </ul>
+            {(additions.length > 0 || credAdditions.length > 0) && (
+              <div className="tiny additions">
+                <strong>Additions on this workbench</strong>
+                <ul className="plain">
+                  {additions.map((a) => (
+                    <li key={a.host} className="row gap-s"><span className="mono grow">{a.host}</span>
+                      <span className="muted">approved request{a.expires && ` · expires ${relTime(a.expires)}`}</span>
+                      <button className="icon-btn" aria-label={`Remove ${a.host}`} onClick={() => actions.disallowHost(w.name, a.host)}><Icon name="x" size={13} /></button>
+                    </li>))}
+                  {credAdditions.map((c) => (
+                    <li key={c.name} className="row gap-s"><span className="mono grow">{c.envVar} ← {c.name}</span>
+                      <span className="muted">approved request{c.expires && ` · expires ${relTime(c.expires)}`}</span>
+                      <button className="icon-btn" aria-label={`Detach ${c.name}`} onClick={() => actions.detachCredential(w.name, c.name)}><Icon name="x" size={13} /></button>
+                    </li>))}
+                </ul>
+              </div>
+            )}
+            <div className="actions">
+              <button className="btn" onClick={() => actions.unlinkWorkbench(w.name)}>Unlink</button>
+            </div>
+            <p className="tiny muted">Unlinking keeps this setup as the workbench's own.{plan.workbench === w.name && " The plan then has no headless workbench until you link or create one."}</p>
+          </Card>
+        ) : (
+          <div className="form">
+            <p className="small muted">Standalone: this workbench has its own setup, below.</p>
+            <div className="row gap-s">
+              <select className="grow" value={linkTo} onChange={(e) => setLinkTo(e.target.value)} aria-label="Plan to link">
+                <option value="">Link to a plan…</option>
+                {plans.map((p) => {
+                  const taken = w.mode === "headless" && !!p.workbench;
+                  return <option key={p.id} value={p.id} disabled={taken}>{p.title}{taken ? ` (runs in ${p.workbench})` : ""}</option>;
+                })}
+              </select>
+              <button className="btn" disabled={!linkTo} onClick={() => { actions.linkWorkbench(w.name, linkTo); setLinkTo(""); }}>Link</button>
+            </div>
+            {linkTo && <small className="warn-text">Linking replaces this workbench's repositories, credentials and hosts with the plan's setup.</small>}
+          </div>
+        )}
+      </Section>
+
+      {!plan && <>
       <Section title="Network" action={w.logOnly ? <Pill tone="warn">log-only: everything allowed</Pill> : <Pill tone="ok">enforcing</Pill>}>
         <HostChecklist selected={w.allow.map((a) => a.host)} entries={w.allow} locked={locked}
           onToggle={(h, on) => (on ? actions.allowHost(w.name, h) : actions.disallowHost(w.name, h))}
@@ -190,18 +260,19 @@ function Settings({ w }: { w: Workbench }) {
         <p className="fine">Changes reach the gateway within a second, without restarting the workbench.</p>
       </Section>
 
-      <Section title="Recent egress" action={<a className="link" href={href({ name: "activity", tab: "egress" })}>All</a>}>
-        <EgressList entries={egress.slice(0, 5)} />
-      </Section>
-
       <Section title="Credentials">
         <CredentialList selected={w.credentials} github={w.github !== "none"}
           onToggle={(c, on) => (on ? actions.attachCredential(w.name, c.name, c.envVar) : actions.detachCredential(w.name, c.name))}
           onEnv={(n, v) => actions.renameCredentialEnv(w.name, n, v)} />
         <p className="fine">
-          Injection changes immediately. Environment variables reach {w.mode === "run" ? "the next run" : "the workbench after a restart (Stop, then Start below)"}.
+          Injection changes immediately. Environment variables reach {w.mode === "headless" ? "the next run" : "the workbench after a restart (Stop, then Start below)"}.
           Detaching an injected credential makes its placeholder worthless at once.
         </p>
+      </Section>
+      </>}
+
+      <Section title="Recent egress" action={<a className="link" href={href({ name: "activity", tab: "egress" })}>All</a>}>
+        <EgressList entries={egress.slice(0, 5)} />
       </Section>
 
       <Section title="Gateway">
@@ -215,7 +286,7 @@ function Settings({ w }: { w: Workbench }) {
 
       <Section title="Resources">
         <KeyVal items={[
-          ["Memory", `${w.memoryMb} MB per ${w.mode === "rc" ? "container" : "run"}`],
+          ["Memory", `${w.memoryMb} MB per ${w.mode === "interactive" ? "container" : "run"}`],
           ["Gateway", w.gateway],
           ["Created", relTime(w.created)],
           ["Networks", <span className="mono">wb-{w.name}, wb-{w.name}-egress</span>],

@@ -3,7 +3,7 @@
 
 export type Iso = string; // ISO 8601 timestamp
 
-export type WorkbenchMode = "run" | "rc";
+export type WorkbenchMode = "headless" | "interactive";
 export type GithubAuth = "app" | "pat" | "none";
 export type WorkbenchState = "starting" | "idle" | "running" | "blocked" | "stopped" | "error";
 
@@ -95,6 +95,8 @@ export interface Workbench {
   name: string;
   mode: WorkbenchMode;
   state: WorkbenchState;
+  /** Linked plan (setup comes from it), or undefined for a standalone workbench. */
+  plan?: string;
   repos: string[]; // "owner/name", same order as grants
   grants: RepoGrant[];
   credentials: CredentialBinding[];
@@ -305,6 +307,7 @@ export interface Plan {
   body: string; // the parent issue's Markdown
   parent: { repo: string; number: number };
   project: string; // GitHub Project name
+  /** The linked headless workbench the scheduler runs in ("" if none). */
   workbench: string;
   /**
    * Recommended workbench for this plan's issues. Stored in the control

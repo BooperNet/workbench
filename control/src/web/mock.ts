@@ -101,7 +101,7 @@ export const OPEN_ISSUES: Record<string, { number: number; title: string }[]> = 
 
 export const workbenches: Workbench[] = [
   {
-    name: "remote", mode: "run", state: "running", repos: ["BooperNet/phone-remote"],
+    name: "remote", mode: "headless", plan: "pl-1", state: "running", repos: ["BooperNet/phone-remote"],
     grants: [g("BooperNet/phone-remote", W)],
     credentials: [{ name: "sentry", envVar: "SENTRY_AUTH_TOKEN", addedBy: "user" }],
     github: "app", gateway: "running", memoryMb: 1024, created: ago(60 * 26), logOnly: false,
@@ -109,21 +109,21 @@ export const workbenches: Workbench[] = [
     currentRunId: "r-104",
   },
   {
-    name: "cp", mode: "run", state: "blocked", repos: ["BooperNet/workbench", "BooperNet/docs"],
+    name: "cp", mode: "headless", plan: "pl-2", state: "blocked", repos: ["BooperNet/workbench", "BooperNet/docs"],
     grants: [g("BooperNet/workbench", W), g("BooperNet/docs", { ...R, pullRequests: "none", actions: "none", checks: "none" })],
     credentials: [],
     github: "app", gateway: "running", memoryMb: 1024, created: ago(60 * 50), logOnly: false,
     allow: [],
   },
   {
-    name: "pair", mode: "rc", state: "idle", repos: ["BooperNet/hello"], github: "app",
+    name: "pair", mode: "interactive", state: "idle", repos: ["BooperNet/hello"], github: "app",
     grants: [g("BooperNet/hello", W)],
     credentials: [],
     gateway: "running", memoryMb: 1536, created: ago(60 * 3), logOnly: false, allow: [],
     loggedIn: false,
   },
   {
-    name: "scratch", mode: "run", state: "stopped", repos: ["BooperNet/hello"], github: "none",
+    name: "scratch", mode: "headless", state: "stopped", repos: ["BooperNet/hello"], github: "none",
     grants: [g("BooperNet/hello", { ...R, pullRequests: "none", issues: "none", actions: "none", checks: "none" })],
     credentials: [{ name: "cloudflare-api", envVar: "CF_API_TOKEN", addedBy: "user" }],
     gateway: "stopped", memoryMb: 1024, created: ago(60 * 24 * 6), logOnly: true, allow: [],

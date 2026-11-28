@@ -19,7 +19,7 @@ function specOf(w?: { grants: WorkbenchSpec["grants"]; allow: { host: string }[]
 }
 
 export function NewPlan() {
-  const workbenches = useStore((s) => s.workbenches.filter((w) => w.mode === "run"));
+  const workbenches = useStore((s) => s.workbenches.filter((w) => w.mode === "headless"));
   const projects = useStore((s) => [...new Set(s.plans.map((p) => p.project))]);
   const repos = MANAGED_REPOS.filter((m) => !m.excluded).map((m) => m.repo);
   const [title, setTitle] = useState("");
@@ -120,6 +120,7 @@ export function PlanSettings({ id }: { id: string }) {
 }
 
 function PlanSettingsForm({ plan }: { plan: Plan }) {
+  const linked = useStore((s) => s.workbenches.filter((w) => w.plan === plan.id));
   const [title, setTitle] = useState(plan.title);
   const [body, setBody] = useState(plan.body);
   const [project, setProject] = useState(plan.project);
@@ -134,7 +135,7 @@ function PlanSettingsForm({ plan }: { plan: Plan }) {
       <header className="screen-head">
         <a className="back" href={href({ name: "plan", id: plan.id })}><Icon name="back" size={16} /> {plan.title}</a>
         <h1>Plan settings</h1>
-        <p className="muted small">Parent issue <a href={`https://github.com/${plan.parent.repo}/issues/${plan.parent.number}`} target="_blank" rel="noreferrer">{shortRepo(plan.parent.repo)}#{plan.parent.number}</a> · workbench <a href={href({ name: "workbench", wb: plan.workbench, tab: "settings" })}>{plan.workbench}</a></p>
+        <p className="muted small">Parent issue <a href={`https://github.com/${plan.parent.repo}/issues/${plan.parent.number}`} target="_blank" rel="noreferrer">{shortRepo(plan.parent.repo)}#{plan.parent.number}</a></p>
       </header>
 
       <Section title="Plan">
@@ -150,8 +151,22 @@ function PlanSettingsForm({ plan }: { plan: Plan }) {
         </div>
       </Section>
 
+      <Section title="Linked workbenches" count={linked.length}>
+        {linked.length === 0 ? <p className="small muted">None. <a href={href({ name: "new-workbench" })}>Create one</a> and pick this plan, or link a standalone one from its settings.</p> : (
+          <ul className="list">
+            {linked.map((w) => (
+              <li key={w.name}><a className="list-row" href={href({ name: "workbench", wb: w.name, tab: "settings" })}>
+                <Icon name="bench" size={15} /><span className="mono grow">{w.name}</span>
+                <span className="small muted">{w.mode === "headless" ? "Headless" : "Interactive"}{plan.workbench === w.name && " · scheduler"}</span>
+              </a></li>
+            ))}
+          </ul>
+        )}
+        {!plan.workbench && <p className="small warn-text">No headless workbench: the scheduler has nowhere to run this plan's issues.</p>}
+      </Section>
+
       <Section title="Setup">
-        <p className="fine">What every run of this plan gets in <span className="mono">{plan.workbench}</span>. Saving applies it to the workbench at once; hosts approved by request stay until they expire. Single issues can add to it for their own runs.</p>
+        <p className="fine">What every linked workbench gets. Saving applies it to {linked.length ? linked.map((w) => w.name).join(", ") : "linked workbenches"} at once; hosts approved by request stay until they expire. Single issues can add to it for their own runs.</p>
         <SetupEditor spec={spec} setSpec={setSpec} />
         <Card className="summary">
           <ul className="tiny plain summary-list">
@@ -163,7 +178,7 @@ function PlanSettingsForm({ plan }: { plan: Plan }) {
         <div className="actions">
           <button className="btn" disabled={!setupDirty} onClick={() => setSpecState({ logOnly: false, ...saved })}>Discard</button>
           <button className="btn primary" disabled={!setupDirty || spec.grants.length === 0}
-            onClick={() => actions.updatePlanSetup(plan.id, spec)}>Save and apply to {plan.workbench}</button>
+            onClick={() => actions.updatePlanSetup(plan.id, spec)}>{linked.length ? `Save and apply to ${linked.map((w) => w.name).join(", ")}` : "Save"}</button>
         </div>
       </Section>
 

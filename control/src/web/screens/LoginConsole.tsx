@@ -23,7 +23,7 @@ export function LoginConsole({ wb }: { wb: string }) {
   useEffect(() => { termRef.current?.scrollTo({ top: termRef.current.scrollHeight }); }, [lines]);
 
   if (!w) return <div className="screen"><Empty>No workbench {wb}.</Empty></div>;
-  if (w.mode !== "rc") return <div className="screen"><Empty>{wb} runs non-interactively and uses a setup-token; it has no login.</Empty></div>;
+  if (w.mode !== "interactive") return <div className="screen"><Empty>{wb} is headless and uses a setup-token; it has no login.</Empty></div>;
 
   const fakeUrl = "https://claude.ai/oauth/authorize?code=true&client_id=…&state=7Yq…";
   const codeOk = /^[A-Za-z0-9_#-]{20,}$/.test(code.trim());

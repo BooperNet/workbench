@@ -5,7 +5,7 @@ import { IssuePill } from "../components/status";
 import { credentialHosts } from "../credentials";
 import { Card, Icon, Pill, Segmented } from "../components/ui";
 import { shortRepo } from "../format";
-import { recommendation, sameSpec, summary, tokenGroups } from "../grants";
+import { recommendation, summary, tokenGroups } from "../grants";
 import { MANAGED_REPOS, OPEN_ISSUES } from "../mock";
 import { go, href } from "../router";
 import { actions, baseHosts, useStore } from "../store";
@@ -73,59 +73,57 @@ function IssuePicker({ plans, value, onPick }: { plans: Plan[]; value?: IssueRef
 
 // --- Screen ---------------------------------------------------------------------
 
+const slug = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 20).replace(/-+$/, "");
+
 export function NewWorkbench() {
   const existing = useStore((s) => s.workbenches.map((w) => w.name));
   const plans = useStore((s) => s.plans);
-  const [mode, setMode] = useState<WorkbenchMode>("run");
+  const base = useStore(baseHosts);
+  const allCreds = useStore((s) => s.credentials);
+  const [mode, setMode] = useState<WorkbenchMode>("headless");
+  const [planId, setPlanId] = useState(""); // "" = standalone
   const [issue, setIssue] = useState<IssueRef>();
-  const [basePlan, setBasePlan] = useState<string>(""); // rc mode: plan to take the setup from
-  const [spec, setSpec] = useState<WorkbenchSpec>(EMPTY);
+  const [openOn, setOpenOn] = useState(""); // interactive + plan: issue to open on
+  const [spec, setSpecState] = useState<WorkbenchSpec>(EMPTY);
+  const setSpec = (f: (s: WorkbenchSpec) => WorkbenchSpec) => setSpecState(f);
   const [name, setName] = useState("");
   const [nameEdited, setNameEdited] = useState(false);
   const [startNow, setStartNow] = useState(true);
 
-  // What the plan (or the issue alone) recommends.
-  const rec = useMemo(() => {
-    if (mode === "run" && issue) return recommendation(issue.repo, issue.number, plans);
-    if (mode === "rc" && basePlan) {
-      const plan = plans.find((p) => p.id === basePlan);
-      if (plan?.recommended) return { spec: { logOnly: false, ...plan.recommended }, source: { plan } };
-    }
-    return undefined;
-  }, [mode, issue, basePlan, plans]);
+  const plan = plans.find((p) => p.id === planId);
+  const linkedSetup = plan?.recommended ?? EMPTY;
+  const effective = plan ? linkedSetup : spec;
+  const suggest = (n: string) => { if (!nameEdited) setName(n.slice(0, 20)); };
 
-  function apply(next: WorkbenchSpec, suggested?: string) {
-    setSpec({ ...next, grants: [...next.grants], hosts: [...next.hosts] });
-    if (!nameEdited && suggested) setName(suggested);
+  function choosePlan(id: string) {
+    setPlanId(id);
+    setIssue(undefined);
+    const p = plans.find((x) => x.id === id);
+    if (p) suggest(mode === "headless" ? slug(p.title) : `${slug(p.title).slice(0, 14).replace(/-+$/, "")}-pair`);
   }
-
+  function chooseMode(m: WorkbenchMode) {
+    setMode(m);
+    if (m === "headless" && plan?.workbench) setPlanId("");
+    setIssue(undefined);
+  }
   function pickIssue(i: IssueRef) {
     setIssue(i);
-    const r = recommendation(i.repo, i.number, plans);
-    apply(r.spec, `${shortRepo(i.repo)}-${i.number}`.slice(0, 20));
+    if (spec.grants.length === 0) setSpecState(recommendation(i.repo, i.number, []).spec);
+    suggest(`${shortRepo(i.repo)}-${i.number}`);
   }
-
-  const changed = rec ? !sameSpec(spec, rec.spec) : false;
-  const grantOf = (repo: string) => spec.grants.find((g) => g.repo === repo);
+  const issuePlan = issue ? plans.find((p) => p.issues.some((x) => x.repo === issue.repo && x.number === issue.number)) : undefined;
 
   const nameError = !name ? "" : !/^[a-z][a-z0-9-]{0,19}$/.test(name) ? "Lower-case letters, digits and dashes; max 20"
     : existing.includes(name) ? "Already exists" : "";
-  const issueRepoMissing = mode === "run" && issue && !grantOf(issue.repo);
   const problems = [
-    mode === "run" && !issue && "Pick the issue to work on",
     !name && "Give it a name",
     nameError,
-    spec.grants.length === 0 && "Pick at least one repository",
-    issueRepoMissing && "Include the issue's repository",
+    !plan && spec.grants.length === 0 && "Pick at least one repository",
+    !plan && issue && !spec.grants.some((g) => g.repo === issue.repo) && "Include the issue's repository",
+    plan && linkedSetup.grants.length === 0 && "The plan has no setup yet; set it up in plan settings first",
   ].filter(Boolean) as string[];
-  const tokens = tokenGroups(spec.grants);
-  const base = useStore(baseHosts);
-  const allCreds = useStore((s) => s.credentials);
-  const locked = new Map<string, string>();
-  for (const c of allCreds) {
-    if (spec.credentials.some((b) => b.name === c.name)) c.hosts.forEach((h) => { if (!locked.has(h)) locked.set(h, c.name); });
-  }
-  const credHostCount = credentialHosts(spec.credentials.map((c) => c.name), allCreds).filter((h) => !spec.hosts.includes(h)).length;
+  const tokens = tokenGroups(effective.grants);
+  const credHosts = credentialHosts(effective.credentials.map((c) => c.name), allCreds).filter((h) => !effective.hosts.includes(h)).length;
 
   return (
     <div className="screen">
@@ -139,50 +137,58 @@ export function NewWorkbench() {
         if (problems.length) return;
         actions.createWorkbench({
           name, mode, grants: spec.grants, github: "app", allow: spec.hosts, logOnly: !!spec.logOnly,
-          credentials: spec.credentials,
-          startIssue: mode === "run" && startNow ? issue : undefined,
+          credentials: spec.credentials, plan: planId || undefined,
+          startIssue: !plan && mode === "headless" && startNow ? issue : undefined,
         });
         go({ name: "workbench", wb: name, tab: "overview" });
       }}>
         <div className="field">
-          <span>What will it do?</span>
-          <Segmented label="Mode" value={mode} onChange={(m) => { setMode(m); }} options={[
-            { value: "run", label: "Work on an issue" }, { value: "rc", label: "Interactive" },
+          <span>Mode</span>
+          <Segmented label="Mode" value={mode} onChange={chooseMode} options={[
+            { value: "headless", label: "Headless" }, { value: "interactive", label: "Interactive" },
           ]} />
-          <small className="muted">{mode === "run"
-            ? "Runs Claude non-interactively on the issue in a fresh container. You review the PR."
-            : "A persistent Remote Control session you drive from the Claude app. Needs a claude.ai login."}</small>
+          <small className="muted">{mode === "headless"
+            ? "Runs Claude non-interactively on issues, a fresh container per run. You review the PRs."
+            : "A Remote Control session you drive from the Claude app. Needs a claude.ai login."}</small>
         </div>
 
-        {mode === "run" ? (
+        <label className="field">
+          <span>Plan</span>
+          <select value={planId} onChange={(e) => (e.target.value ? choosePlan(e.target.value) : setPlanId(""))}>
+            <option value="">Standalone: its own setup</option>
+            {plans.map((p) => {
+              const taken = mode === "headless" && !!p.workbench;
+              return <option key={p.id} value={p.id} disabled={taken}>{p.title}{taken ? ` (runs in ${p.workbench})` : ""}</option>;
+            })}
+          </select>
+          <small className="muted">{plan
+            ? mode === "headless"
+              ? "The plan's scheduler runs its ready, approved issues here. Setup comes from the plan."
+              : "Uses the plan's setup, for working on its issues by hand. The scheduler never uses it."
+            : mode === "headless"
+              ? "You start runs on issues yourself. A plan has one headless workbench; plans that have one can't be picked."
+              : "A general-purpose session with its own setup."}</small>
+        </label>
+
+        {!plan && mode === "headless" && (
           <div className="field">
-            <span>Issue</span>
+            <span>First issue (optional)</span>
             <IssuePicker plans={plans} value={issue} onPick={pickIssue} />
+            {issue && issuePlan && !issuePlan.workbench && (
+              <p className="small">This issue is in plan <strong>{issuePlan.title}</strong>. <button type="button" className="link" onClick={() => choosePlan(issuePlan.id)}>Link to the plan instead</button></p>
+            )}
           </div>
-        ) : (
-          <label className="field">
-            <span>Start from a plan's setup (optional)</span>
-            <select value={basePlan} onChange={(e) => {
-              setBasePlan(e.target.value);
-              const p = plans.find((x) => x.id === e.target.value);
-              if (p?.recommended) apply({ logOnly: false, ...p.recommended }, nameEdited ? undefined : `${p.workbench}-pair`);
-            }}>
-              <option value="">No plan, set it up by hand</option>
-              {plans.filter((p) => p.recommended).map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
-            </select>
-          </label>
         )}
 
-        {rec?.source && (
-          <Card className={`rec${changed ? " changed" : ""}`}>
-            <div className="row between gap-s">
-              <span className="small"><Icon name="plan" size={14} /> {changed ? "Changed from" : "Recommended by"} plan <strong>{rec.source.plan.title}</strong></span>
-              {changed && <button type="button" className="link small" onClick={() => apply(rec.spec)}>Reset</button>}
-            </div>
-            <p className="tiny muted">
-              The plan's setup, stored in the control plane{rec.source.issue?.recommended ? `, plus #${rec.source.issue.number}'s additions` : ""}. Everything below can be changed.
-            </p>
-          </Card>
+        {plan && mode === "interactive" && (
+          <label className="field">
+            <span>Open on an issue (optional)</span>
+            <select value={openOn} onChange={(e) => setOpenOn(e.target.value)}>
+              <option value="">No issue</option>
+              {plan.issues.filter((i) => i.state !== "done" && i.approved).map((i) => <option key={i.number} value={i.number}>#{i.number} {i.title}</option>)}
+            </select>
+            <small className="muted">Its approved text is written to <span className="mono">ISSUE.md</span> in the workspace.</small>
+          </label>
         )}
 
         <label className="field">
@@ -192,12 +198,27 @@ export function NewWorkbench() {
           {nameError && <small className="error">{nameError}</small>}
         </label>
 
-        <SetupEditor spec={spec} setSpec={setSpec} recommended={rec?.spec}
-          issueRepo={mode === "run" ? issue?.repo : undefined} />
+        {plan ? (
+          <Card className="rec">
+            <div className="row between gap-s">
+              <span className="small"><Icon name="plan" size={14} /> Setup from plan <strong>{plan.title}</strong></span>
+              <a className="small" href={href({ name: "plan-settings", id: plan.id })}>Edit in plan settings</a>
+            </div>
+            <ul className="tiny plain summary-list">
+              {linkedSetup.grants.map((g) => <li key={g.repo}><span className="mono">{shortRepo(g.repo)}</span>: {summary(g)}</li>)}
+              {linkedSetup.credentials.map((c) => <li key={c.name}>Env <span className="mono">{c.envVar}</span> ← {c.name}</li>)}
+              {linkedSetup.hosts.length > 0 && <li>Extra hosts: <span className="mono">{linkedSetup.hosts.join(", ")}</span></li>}
+              {linkedSetup.grants.length === 0 && <li>No setup yet.</li>}
+            </ul>
+            <p className="tiny muted">Changes to the plan's setup apply to every workbench linked to it.</p>
+          </Card>
+        ) : (
+          <SetupEditor spec={spec} setSpec={setSpec} issueRepo={issue?.repo} />
+        )}
 
-        {mode === "run" && issue && (
+        {!plan && mode === "headless" && issue && (
           <label className="setting">
-            <div><strong>Start the run right away</strong><p className="muted small">Otherwise the workbench waits; start it from its page or let the plan's scheduler pick it up.</p></div>
+            <div><strong>Start the run right away</strong><p className="muted small">Otherwise start it later from the workbench.</p></div>
             <input type="checkbox" className="switch" checked={startNow} onChange={(e) => setStartNow(e.target.checked)} />
           </label>
         )}
@@ -205,16 +226,13 @@ export function NewWorkbench() {
         <Card className="summary">
           <p className="small muted">Will create</p>
           <ul className="tiny plain summary-list">
-            <li><span className="mono">wb-{name || "…"}</span> internal network, gateway {spec.logOnly ? "log-only" : "enforcing"}, {base.length + spec.hosts.length + credHostCount} hosts</li>
-            {tokens.map((t) => (
-              <li key={t.key}>Token: {t.repos.map(shortRepo).join(", ")} — {summary({ repo: "", ...t.grant })}</li>
-            ))}
-            {spec.credentials.map((c) => {
-              const cred = allCreds.find((x) => x.name === c.name);
-              return <li key={c.name}>Env <span className="mono">{c.envVar}</span> — {cred?.name} ({cred?.delivery === "exposed" ? "real value" : "placeholder"})</li>;
-            })}
-            {mode === "rc" && <li>Interactive container, 1536 MB; log in from its console</li>}
-            {mode === "run" && issue && <li>{startNow ? "Then runs" : "Ready to run"} {shortRepo(issue.repo)}#{issue.number}</li>}
+            <li>{mode === "headless" ? "Headless" : "Interactive"} workbench <span className="mono">{name || "…"}</span>, {plan ? `linked to ${plan.title}` : "standalone"}</li>
+            <li>Internal network, gateway {effective.logOnly ? "log-only" : "enforcing"}, {base.length + effective.hosts.length + credHosts} hosts</li>
+            {tokens.map((t) => <li key={t.key}>Token: {t.repos.map(shortRepo).join(", ")} — {summary({ repo: "", ...t.grant })}</li>)}
+            {effective.credentials.map((c) => <li key={c.name}>Env <span className="mono">{c.envVar}</span> ← {c.name}</li>)}
+            {mode === "interactive" && <li>Interactive container, 1536 MB; log in from its console</li>}
+            {!plan && mode === "headless" && issue && <li>{startNow ? "Then runs" : "Ready to run"} {shortRepo(issue.repo)}#{issue.number}</li>}
+            {plan && mode === "headless" && <li>Becomes the scheduler's workbench for {plan.title}</li>}
           </ul>
         </Card>
 
@@ -222,7 +240,7 @@ export function NewWorkbench() {
         <div className="actions">
           <a className="btn" href={href({ name: "workbenches" })}>Cancel</a>
           <button className="btn primary" disabled={problems.length > 0}>
-            {mode === "run" && issue && startNow ? <><Icon name="play" size={15} /> Create and run</> : "Create"}
+            {!plan && mode === "headless" && issue && startNow ? <><Icon name="play" size={15} /> Create and run</> : "Create"}
           </button>
         </div>
       </form>
