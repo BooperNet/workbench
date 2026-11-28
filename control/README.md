@@ -17,7 +17,8 @@ npm run build      # dist/web
 | Route | What it shows |
 | --- | --- |
 | `#/inbox` | Everything waiting on you: agent requests (egress, credential, repo), blocked runs to answer, pending deployments, PRs to approve and merge |
-| `#/workbenches` | Workbench list; create form (repos, mode, GitHub access, extra hosts, log-only) |
+| `#/workbenches` | Workbench list |
+| `#/workbenches/new` | Create form: pick the issue (run mode), repos with per-repo permissions, extra hosts from a checklist of previously used ones, log-only. A plan's recommended setup fills the form and can be changed or reset |
 | `#/workbenches/<name>[/runs\|/network\|/settings]` | Overview, runs, live allowlist and egress, gateway mode, stop/start/destroy |
 | `#/runs/<id>` | Live run log (agent text, tool calls, gateway decisions), outcome, usage against the estimate, resume |
 | `#/plans`, `#/plans/<id>` | Plans from GitHub issues: dependency order, estimates and actuals, scheduler pause/resume, quota and interactive reserve |
@@ -38,6 +39,14 @@ Below 900 px there's a bottom tab bar; above it, a sidebar.
 - **The user approves as themselves.** PR merges and deployment approvals go
   through the user's GitHub identity, never the bot's. Merge is disabled
   while checks fail or are running.
+- **Per-repo permissions.** Each repo gets its own Code / Pull requests /
+  Issues / Actions / Checks access (presets: Read, Read & write, Custom).
+  Repos with the same permissions share one installation token; the gateway
+  picks the token by the repo a request targets. Actions and checks are
+  read-only, and excluded repos (infra) can't be picked.
+- **Plans recommend, you decide.** A plan's `workbench` block (and an issue's
+  additions) pre-fill the form; any change shows "Changed from plan" with a
+  reset.
 - **Quota applies only to scheduled work.** The usage panel shows the
   interactive reserve, the next issue's estimate, and whether the reading is
   reported or estimated.

@@ -4,8 +4,9 @@
 import { useRef, useSyncExternalStore } from "react";
 import type {
   AgentRequest, AllowEntry, AuditEntry, Decision, Deployment, EgressEntry, Plan, PullRequest,
-  Run, RunEvent, UsageReading, Workbench, WorkbenchMode, GithubAuth,
+  RepoGrant, Run, RunEvent, UsageReading, Workbench, WorkbenchMode, GithubAuth,
 } from "../shared/types";
+import { summary } from "./grants";
 import * as mock from "./mock";
 
 export interface State {
@@ -189,20 +190,24 @@ export const actions = {
   },
 
   createWorkbench(input: {
-    name: string; mode: WorkbenchMode; repos: string[]; github: GithubAuth; allow: string[]; logOnly: boolean;
+    name: string; mode: WorkbenchMode; grants: RepoGrant[]; github: GithubAuth; allow: string[]; logOnly: boolean;
+    startIssue?: { repo: string; number: number; title: string };
   }) {
+    const repos = input.grants.map((g) => g.repo);
     const wb: Workbench = {
-      name: input.name, mode: input.mode, state: "starting", repos: input.repos, github: input.github,
+      name: input.name, mode: input.mode, state: "starting", repos, grants: input.grants, github: input.github,
       gateway: "running", memoryMb: input.mode === "rc" ? 1536 : 1024, created: nowIso(),
       logOnly: input.logOnly, allow: input.allow.map((host) => ({ host, addedBy: "user" })),
       loggedIn: input.mode === "rc" ? false : undefined,
     };
     let next: State = { ...state, workbenches: [...state.workbenches, wb] };
     next = withAudit(next, "you", "created workbench", input.name,
-      `${input.mode}, ${input.repos.join(", ")}, github=${input.github}${input.logOnly ? ", log-only" : ""}`);
+      `${input.mode}, ${input.grants.map((g) => `${g.repo} (${summary(g)})`).join("; ")}, github=${input.github}${input.logOnly ? ", log-only" : ""}`);
     set(toast(next, `Creating ${input.name}…`));
     setTimeout(() => {
       set({ ...state, workbenches: state.workbenches.map((w) => (w.name === input.name ? { ...w, state: "idle" } : w)) });
+      const s = input.startIssue;
+      if (s) actions.startRun(input.name, s.repo, s.number, s.title);
     }, 1500);
   },
 

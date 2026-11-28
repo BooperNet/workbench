@@ -1,8 +1,8 @@
 // Mock data for the UI mockup. Timestamps are relative to page load so the
 // screens always look current.
 import type {
-  AgentRequest, AuditEntry, Deployment, EgressEntry, Plan, PullRequest, Run, RunEvent,
-  UsageReading, Workbench,
+  AgentRequest, AuditEntry, Deployment, EgressEntry, KnownHost, ManagedRepo, Plan, PullRequest,
+  RepoGrant, Run, RunEvent, UsageReading, Workbench,
 } from "../shared/types";
 
 const now = Date.now();
@@ -16,8 +16,26 @@ export const BASE_ALLOW = [
   "registry.npmjs.org", "pypi.org", "files.pythonhosted.org",
 ];
 
-export const MANAGED_REPOS = [
-  "BooperNet/hello", "BooperNet/docs", "BooperNet/phone-remote", "BooperNet/workbench",
+export const MANAGED_REPOS: ManagedRepo[] = [
+  { repo: "BooperNet/hello", private: false, description: "Minimal Python test service" },
+  { repo: "BooperNet/docs", private: true, description: "Design plans and operating docs" },
+  { repo: "BooperNet/phone-remote", private: true, description: "iPhone touchpad for the Mac" },
+  { repo: "BooperNet/workbench", private: true, description: "Agent session platform" },
+  { repo: "BooperNet/infra", private: false, description: "Terraform for boopernet.dev",
+    excluded: "PR workflows get secrets; kept out of workbenches until that's fixed" },
+];
+
+const W = { contents: "write", pullRequests: "write", issues: "write", actions: "read", checks: "read" } as const;
+const R = { contents: "read", pullRequests: "read", issues: "read", actions: "read", checks: "read" } as const;
+export const g = (repo: string, p: Omit<RepoGrant, "repo">): RepoGrant => ({ repo, ...p });
+
+/** Hosts used before by any workbench (approved requests, added by hand, plans). */
+export const KNOWN_HOSTS: KnownHost[] = [
+  { host: "cdn.jsdelivr.net", lastUsed: ago(60 * 4), usedBy: ["remote"], source: "approved request" },
+  { host: "boopernet-auth.cloudflareaccess.com", lastUsed: ago(60 * 20), usedBy: ["cp"], source: "plan" },
+  { host: "playwright.azureedge.net", lastUsed: ago(60 * 24 * 3), usedBy: ["remote"], source: "approved request" },
+  { host: "proxy.golang.org", lastUsed: ago(60 * 24 * 9), usedBy: ["scratch"], source: "added by you" },
+  { host: "api.cloudflare.com", lastUsed: ago(60 * 24 * 12), usedBy: ["scratch"], source: "added by you" },
 ];
 
 export const OPEN_ISSUES: Record<string, { number: number; title: string }[]> = {
@@ -43,22 +61,26 @@ export const OPEN_ISSUES: Record<string, { number: number; title: string }[]> = 
 export const workbenches: Workbench[] = [
   {
     name: "remote", mode: "run", state: "running", repos: ["BooperNet/phone-remote"],
+    grants: [g("BooperNet/phone-remote", W)],
     github: "app", gateway: "running", memoryMb: 1024, created: ago(60 * 26), logOnly: false,
     allow: [{ host: "cdn.jsdelivr.net", addedBy: "request", requestId: "rq-1", expires: ahead(60 * 20) }],
     currentRunId: "r-104",
   },
   {
     name: "cp", mode: "run", state: "blocked", repos: ["BooperNet/workbench", "BooperNet/docs"],
+    grants: [g("BooperNet/workbench", W), g("BooperNet/docs", { ...R, pullRequests: "none", actions: "none", checks: "none" })],
     github: "app", gateway: "running", memoryMb: 1024, created: ago(60 * 50), logOnly: false,
     allow: [],
   },
   {
     name: "pair", mode: "rc", state: "idle", repos: ["BooperNet/hello"], github: "app",
+    grants: [g("BooperNet/hello", W)],
     gateway: "running", memoryMb: 1536, created: ago(60 * 3), logOnly: false, allow: [],
     loggedIn: false,
   },
   {
     name: "scratch", mode: "run", state: "stopped", repos: ["BooperNet/hello"], github: "none",
+    grants: [g("BooperNet/hello", { ...R, pullRequests: "none", issues: "none", actions: "none", checks: "none" })],
     gateway: "stopped", memoryMb: 1024, created: ago(60 * 24 * 6), logOnly: true, allow: [],
   },
 ];
@@ -229,19 +251,30 @@ export const plans: Plan[] = [
   {
     id: "pl-1", title: "phone-remote polish", project: "phone-remote", workbench: "remote",
     scheduler: "running",
+    recommended: { grants: [g("BooperNet/phone-remote", W)], hosts: ["cdn.jsdelivr.net"] },
     issues: [
       { repo: "BooperNet/phone-remote", number: 12, title: "Scroll inertia feels sluggish on iOS 20", state: "done", blockedBy: [], priority: "P1", estimate: 50_000, actual: 38_900, acceptance: ["Fling distance matches native within 10%", "No dropped frames at 120 Hz"], runId: "r-102", pr: "https://github.com/BooperNet/phone-remote/pull/16" },
       { repo: "BooperNet/phone-remote", number: 14, title: "Show connection latency in the header", state: "running", blockedBy: [], priority: "P1", estimate: 60_000, acceptance: ["Header shows RTT in ms, updated every 5 s", "Unit test for RTT calculation"], runId: "r-104" },
-      { repo: "BooperNet/phone-remote", number: 15, title: "Add a keyboard shortcut bar", state: "waiting", blockedBy: [14], priority: "P2", estimate: 90_000, acceptance: ["Cmd, Opt, Ctrl, Esc, Tab, arrows", "Sticky modifiers"] },
+      { repo: "BooperNet/phone-remote", number: 15, title: "Add a keyboard shortcut bar", state: "waiting", blockedBy: [14], priority: "P2", estimate: 90_000, acceptance: ["Cmd, Opt, Ctrl, Esc, Tab, arrows", "Sticky modifiers"],
+        recommended: { hosts: ["playwright.azureedge.net"] } },
     ],
   },
   {
     id: "pl-2", title: "Control plane MVP", project: "Workbench Phase 3", workbench: "cp",
     scheduler: "paused", note: "Paused: #8 is blocked on your answer.",
+    recommended: {
+      grants: [
+        g("BooperNet/workbench", W),
+        g("BooperNet/docs", { contents: "read", pullRequests: "none", issues: "read", actions: "none", checks: "none" }),
+      ],
+      hosts: [],
+    },
     issues: [
       { repo: "BooperNet/workbench", number: 7, title: "Control plane: workbench lifecycle API", state: "done", blockedBy: [], priority: "P0", estimate: 120_000, actual: 131_500, acceptance: ["Create/start/stop/destroy via Podman API", "Same hardening as wb CLI"], runId: "r-101", pr: "https://github.com/BooperNet/workbench/pull/11" },
-      { repo: "BooperNet/workbench", number: 8, title: "Control plane: Access JWT middleware", state: "blocked", blockedBy: [], priority: "P0", estimate: 80_000, actual: 52_300, acceptance: ["Rejects requests without a valid Cf-Access-Jwt-Assertion", "Tests with a local JWKS"], runId: "r-103" },
-      { repo: "BooperNet/workbench", number: 9, title: "Control plane: PR list from GitHub", state: "waiting", blockedBy: [7, 8], priority: "P1", estimate: 70_000, acceptance: ["Lists open PRs across managed repos with checks"] },
+      { repo: "BooperNet/workbench", number: 8, title: "Control plane: Access JWT middleware", state: "blocked", blockedBy: [], priority: "P0", estimate: 80_000, actual: 52_300, acceptance: ["Rejects requests without a valid Cf-Access-Jwt-Assertion", "Tests with a local JWKS"], runId: "r-103",
+        recommended: { hosts: ["boopernet-auth.cloudflareaccess.com"] } },
+      { repo: "BooperNet/workbench", number: 9, title: "Control plane: PR list from GitHub", state: "waiting", blockedBy: [7, 8], priority: "P1", estimate: 70_000, acceptance: ["Lists open PRs across managed repos with checks"],
+        recommended: { grants: [g("BooperNet/phone-remote", { contents: "read", pullRequests: "read", issues: "none", actions: "none", checks: "read" })] } },
       { repo: "BooperNet/workbench", number: 10, title: "Control plane: audit log store", state: "ready", blockedBy: [7], priority: "P1", estimate: 40_000, acceptance: ["Append-only SQLite table", "Every state change recorded"] },
       { repo: "BooperNet/workbench", number: 3, title: "Rotate egress.jsonl", state: "deferred", blockedBy: [], priority: "P2", estimate: 25_000, acceptance: ["Daily rotation, 14 days kept"] },
     ],

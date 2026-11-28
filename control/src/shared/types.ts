@@ -7,11 +7,53 @@ export type WorkbenchMode = "run" | "rc";
 export type GithubAuth = "app" | "pat" | "none";
 export type WorkbenchState = "starting" | "idle" | "running" | "blocked" | "stopped" | "error";
 
+export type Access = "none" | "read" | "write";
+
+/** GitHub App permission scopes a workbench can be granted per repo. */
+export const SCOPES = ["contents", "pullRequests", "issues", "actions", "checks"] as const;
+export type Scope = (typeof SCOPES)[number];
+
+/**
+ * Per-repo permissions. The gateway mints one installation token per
+ * distinct permission set and picks it by the repo a request targets.
+ */
+export interface RepoGrant {
+  repo: string; // "owner/name"
+  contents: Access;
+  pullRequests: Access;
+  issues: Access;
+  actions: Access;
+  checks: Access;
+}
+
+/** What a workbench is created with; plans can recommend one. */
+export interface WorkbenchSpec {
+  grants: RepoGrant[];
+  hosts: string[]; // extra hosts beyond the shared base
+  logOnly?: boolean;
+}
+
+export interface ManagedRepo {
+  repo: string;
+  private: boolean;
+  description: string;
+  /** Set when the repo can't be given to workbenches, with the reason. */
+  excluded?: string;
+}
+
+export interface KnownHost {
+  host: string;
+  lastUsed: Iso;
+  usedBy: string[]; // workbench names
+  source: "approved request" | "added by you" | "plan";
+}
+
 export interface Workbench {
   name: string;
   mode: WorkbenchMode;
   state: WorkbenchState;
-  repos: string[]; // "owner/name"
+  repos: string[]; // "owner/name", same order as grants
+  grants: RepoGrant[];
   github: GithubAuth;
   /** Extra hosts on top of the shared base allowlist. */
   allow: AllowEntry[];
@@ -167,6 +209,8 @@ export interface PlanIssue {
   acceptance: string[];
   runId?: string;
   pr?: string;
+  /** Issue-level additions to the plan's recommendation (e.g. one extra host). */
+  recommended?: Partial<WorkbenchSpec>;
 }
 
 export interface Plan {
@@ -174,6 +218,11 @@ export interface Plan {
   title: string;
   project: string; // GitHub Project name
   workbench: string;
+  /**
+   * Recommended workbench for this plan's issues, from the `workbench` block
+   * in the plan's parent issue. Defaults in the create form; overridable.
+   */
+  recommended?: WorkbenchSpec;
   scheduler: "running" | "paused";
   issues: PlanIssue[];
   note?: string;

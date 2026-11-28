@@ -1,10 +1,12 @@
 import { useMemo, useState } from "react";
-import type { GithubAuth, Run, Workbench, WorkbenchMode } from "../../shared/types";
+import type { Run, Workbench } from "../../shared/types";
 import { EgressList } from "../components/EgressList";
 import { RunPill, runLabel, WorkbenchPill } from "../components/status";
 import { Card, Empty, Icon, KeyVal, Pill, Section, Segmented, Sheet } from "../components/ui";
+export { NewWorkbench } from "./NewWorkbench";
 import { duration, relTime, shortRepo, tokens, validHost } from "../format";
-import { BASE_ALLOW, MANAGED_REPOS, OPEN_ISSUES } from "../mock";
+import { summary, tokenGroups } from "../grants";
+import { BASE_ALLOW, OPEN_ISSUES } from "../mock";
 import { go, href, type Route } from "../router";
 import { actions, useStore } from "../store";
 
@@ -125,11 +127,14 @@ function Overview({ w, runs, current }: { w: Workbench; runs: Run[]; current?: R
       )}
       <Section title="Repositories">
         <ul className="list">
-          {w.repos.map((r) => (
-            <li key={r} className="list-row"><Icon name="repo" size={15} /><span className="mono grow">{r}</span>
-              <span className="muted small">{w.github === "none" ? "read-only (public)" : "contents, PRs, issues"}</span></li>
+          {w.grants.map((g) => (
+            <li key={g.repo} className="list-row wrap-row"><Icon name="repo" size={15} /><span className="mono grow">{g.repo}</span>
+              <span className="muted small">{w.github === "none" ? "public reads only" : summary(g)}</span></li>
           ))}
         </ul>
+        {w.github !== "none" && (
+          <p className="fine">{tokenGroups(w.grants).length} installation token{tokenGroups(w.grants).length > 1 ? "s" : ""}: one per distinct permission set, picked by the gateway per request.</p>
+        )}
       </Section>
       <Section title="Credentials">
         <KeyVal items={[
@@ -275,101 +280,6 @@ function RunIssueForm({ w, onDone }: { w: Workbench; onDone: () => void }) {
           go({ name: "run", id });
         }}><Icon name="play" size={15} /> Start run</button>
       </div>
-    </div>
-  );
-}
-
-export function NewWorkbench() {
-  const existing = useStore((s) => s.workbenches.map((w) => w.name));
-  const [name, setName] = useState("");
-  const [mode, setMode] = useState<WorkbenchMode>("run");
-  const [repos, setRepos] = useState<string[]>([]);
-  const [github, setGithub] = useState<GithubAuth>("app");
-  const [hosts, setHosts] = useState("");
-  const [logOnly, setLogOnly] = useState(false);
-
-  const extra = hosts.split(/[\s,]+/).map((h) => h.trim().toLowerCase()).filter(Boolean);
-  const badHosts = extra.filter((h) => !validHost(h));
-  const nameError = !name ? "" : !/^[a-z][a-z0-9-]{0,19}$/.test(name) ? "Lower-case letters, digits and dashes; max 20"
-    : existing.includes(name) ? "Already exists" : "";
-  const canCreate = name && !nameError && repos.length > 0 && badHosts.length === 0;
-
-  return (
-    <div className="screen">
-      <header className="screen-head">
-        <a className="back" href={href({ name: "workbenches" })}><Icon name="back" size={16} /> Workbenches</a>
-        <h1>New workbench</h1>
-      </header>
-      <form className="form" onSubmit={(e) => {
-        e.preventDefault();
-        if (!canCreate) return;
-        actions.createWorkbench({ name, mode, repos, github, allow: extra, logOnly });
-        go({ name: "workbench", wb: name, tab: "overview" });
-      }}>
-        <label className="field">
-          <span>Name</span>
-          <input className="mono" value={name} onChange={(e) => setName(e.target.value.toLowerCase())}
-            placeholder="e.g. docs-bot" autoCapitalize="off" autoCorrect="off" spellCheck={false} />
-          {nameError && <small className="error">{nameError}</small>}
-        </label>
-        <div className="field">
-          <span>Mode</span>
-          <Segmented label="Mode" value={mode} onChange={setMode} options={[
-            { value: "run", label: "Runs from issues" }, { value: "rc", label: "Interactive (Remote Control)" },
-          ]} />
-          <small className="muted">{mode === "run"
-            ? "Each run is a fresh container with claude -p; you review the PR."
-            : "A persistent session you drive from the Claude app. Needs a claude.ai login."}</small>
-        </div>
-        <div className="field">
-          <span>Repositories</span>
-          <div className="chips">
-            {MANAGED_REPOS.map((r) => {
-              const on = repos.includes(r);
-              return (
-                <button type="button" key={r} className={`chip toggle${on ? " on" : ""}`} aria-pressed={on}
-                  onClick={() => setRepos(on ? repos.filter((x) => x !== r) : [...repos, r])}>
-                  {on && <Icon name="check" size={13} />} {shortRepo(r)}
-                </button>
-              );
-            })}
-          </div>
-          <small className="muted">Only repos the GitHub App is installed on. infra stays out while its PR workflows get secrets.</small>
-        </div>
-        <div className="field">
-          <span>GitHub access</span>
-          <Segmented label="GitHub access" value={github} onChange={setGithub} options={[
-            { value: "app", label: "App token" }, { value: "none", label: "None" },
-          ]} />
-          <small className="muted">{github === "app"
-            ? "Contents, PRs and issues (write) on the repos above; Actions and checks (read). Injected by the gateway."
-            : "Public reads only. The agent can't push or open PRs."}</small>
-        </div>
-        <label className="field">
-          <span>Extra hosts (optional)</span>
-          <textarea className="mono" rows={2} value={hosts} onChange={(e) => setHosts(e.target.value)}
-            placeholder="pypi.example.org, *.example.com" autoCapitalize="off" spellCheck={false} />
-          {badHosts.length > 0 ? <small className="error">Not valid: {badHosts.join(", ")}</small>
-            : <small className="muted">Added to the shared base of {BASE_ALLOW.length} hosts (Anthropic, GitHub, npm, PyPI).</small>}
-        </label>
-        <label className="setting">
-          <div><strong>Start in log-only mode</strong><p className="muted small">Allows everything and records it. Use to find out what a new workload needs.</p></div>
-          <input type="checkbox" className="switch" checked={logOnly} onChange={(e) => setLogOnly(e.target.checked)} />
-        </label>
-        <Card className="summary">
-          <p className="small muted">Will create</p>
-          <ul className="tiny mono plain">
-            <li>network wb-{name || "…"} (internal) + wb-{name || "…"}-egress</li>
-            <li>gateway wb-{name || "…"}-gw · {logOnly ? "log-only" : "enforcing"} · {BASE_ALLOW.length + extra.length} hosts</li>
-            <li>volumes wb-{name || "…"}-home, wb-{name || "…"}-workspace</li>
-            {mode === "rc" && <li>container wb-{name || "…"}-rc (1536 MB)</li>}
-          </ul>
-        </Card>
-        <div className="actions">
-          <a className="btn" href={href({ name: "workbenches" })}>Cancel</a>
-          <button className="btn primary" disabled={!canCreate}>Create</button>
-        </div>
-      </form>
     </div>
   );
 }

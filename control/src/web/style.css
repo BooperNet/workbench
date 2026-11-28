@@ -362,3 +362,37 @@ input:focus, textarea:focus, select:focus { outline: 2px solid color-mix(in srgb
 .t-ok { color: #7ee787; }
 .t-err { color: #ff7b72; }
 .steps { margin: 0; padding-left: 20px; display: grid; gap: 4px; }
+
+/* --- new workbench form ------------------------------------------------------ */
+
+.accent-text { color: var(--accent); }
+.picker { display: flex; flex-direction: column; gap: 8px; }
+.pick-row { width: 100%; text-align: left; border: 0; background: none; cursor: pointer; }
+.pick-row:hover { background: var(--surface-2); }
+.pick-row.on { background: var(--accent-bg); }
+.pick-row .grow { display: flex; flex-direction: column; gap: 2px; }
+.pick-title { font-weight: 550; }
+.picked { gap: 6px; }
+.rec { background: var(--accent-bg); border-color: transparent; box-shadow: none; gap: 4px; }
+.rec.changed { background: var(--surface-2); }
+
+.repos { list-style: none; margin: 0; padding: 0; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--border); overflow: hidden; }
+.repo-row + .repo-row { border-top: 1px solid var(--border); }
+.repo-row.on { background: color-mix(in srgb, var(--accent-bg) 35%, var(--surface)); }
+.repo-row.disabled { opacity: .55; }
+.repo-head { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; cursor: pointer; }
+.repo-row.disabled .repo-head { cursor: not-allowed; }
+.repo-head input[type=checkbox], .hosts input[type=checkbox] { width: 20px; height: 20px; margin: 1px 0 0; accent-color: var(--accent); flex: none; }
+.repo-name { font-weight: 600; font-size: 15px; }
+.repo-body { display: flex; flex-direction: column; gap: 8px; padding: 0 14px 14px 46px; }
+.repo-warn { padding: 0 14px 12px 46px; }
+.scopes { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border); }
+.scope-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.scope-row .segmented { flex: 0 1 220px; padding: 2px; }
+.scope-row .segmented button { padding: 5px 8px; font-size: 12.5px; }
+.hosts .list-row { align-items: flex-start; cursor: pointer; }
+.hosts .grow { display: flex; flex-direction: column; gap: 1px; }
+.host { overflow-wrap: anywhere; }
+.wrap-row { flex-wrap: wrap; row-gap: 2px; }
+.summary-list { line-height: 1.6; }
+input[type=search] { -webkit-appearance: none; appearance: none; }
