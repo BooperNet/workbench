@@ -31,7 +31,13 @@ async function api<T>(method: string, path: string, body?: unknown): Promise<T> 
   });
   const text = await res.text();
   let data: unknown;
-  try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text.slice(0, 200) }; }
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    // Not JSON: a proxy's error page (Cloudflare, Access login). Never show its HTML.
+    data = { error: `${res.status} ${res.statusText || "error"} from ${/<html/i.test(text) ? "the proxy" : "the server"}` };
+    if (res.ok) throw new ApiError(`unexpected response (${res.status}); reload the page`);
+  }
   if (!res.ok) throw new ApiError((data as { error?: string }).error ?? `${res.status}`);
   return data as T;
 }

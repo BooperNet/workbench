@@ -181,6 +181,7 @@ function BlockedCard({ run }: { run: Run }) {
 function PrCard({ pr }: { pr: PullRequest }) {
   const live = useStore((s) => s.live);
   const needsGithub = !!live && !live.me.github;
+  const own = !!live?.me.github && live.me.github.toLowerCase() === pr.author.toLowerCase();
   const [sendBack, setSendBack] = useState(false);
   const [comment, setComment] = useState("");
   const gh = `https://github.com/${pr.repo}/pull/${pr.number}`;
@@ -223,15 +224,15 @@ function PrCard({ pr }: { pr: PullRequest }) {
           ? <button className="btn" disabled={!comment.trim()}
               onClick={() => actions.reviewPr(pr.repo, pr.number, "send-back", comment.trim())}>Send back</button>
           : <button className="btn" onClick={() => setSendBack(true)}>Changes…</button>)}
-        {!sendBack && <button className="btn" onClick={() => actions.reviewPr(pr.repo, pr.number, "approve")}>Approve</button>}
+        {!sendBack && !own && <button className="btn" onClick={() => actions.reviewPr(pr.repo, pr.number, "approve")}>Approve</button>}
         <button className="btn primary" disabled={pr.checks === "failure" || pr.checks === "pending"}
           title={pr.checks === "failure" ? "Checks must pass before merging" : undefined}
           onClick={() => actions.reviewPr(pr.repo, pr.number, "merge")}>
-          Approve & merge
+          {own ? "Merge" : "Approve & merge"}
         </button>
       </div>
       )}
-      <p className="fine">Approves and merges as you through GitHub, never as the bot.</p>
+      <p className="fine">{own ? "Your own PR: GitHub doesn't allow approving it, so this merges it as you." : "Approves and merges as you through GitHub, never as the bot."}</p>
     </Card>
   );
 }

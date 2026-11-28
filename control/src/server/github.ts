@@ -33,6 +33,15 @@ interface UserSession {
   refreshExpires?: number;
 }
 
+/**
+ * Our status for a GitHub failure. Never 502/504: Cloudflare replaces those
+ * with its own HTML page, hiding the message. GitHub 5xx becomes 424.
+ */
+export function githubStatus(s: number): number {
+  if ([400, 401, 403, 404, 409, 422].includes(s)) return s;
+  return s >= 500 ? 424 : 400;
+}
+
 export interface OpenIssue { number: number; title: string; labels: string[] }
 
 /** Workbench/run that opened a PR, from run records (PR URL match). */
@@ -72,8 +81,13 @@ export class GitHub {
     const text = await res.text();
     if (!res.ok) {
       let msg = text.slice(0, 300);
-      try { msg = (JSON.parse(text) as { message?: string }).message ?? msg; } catch { /* keep */ }
-      throw new CommandError(`GitHub ${res.status}: ${msg}`, res.status === 404 ? 404 : 502);
+      try {
+        const j = JSON.parse(text) as { message?: string; errors?: (string | { message?: string })[] };
+        const more = (j.errors ?? []).map((e) => (typeof e === "string" ? e : e.message)).filter(Boolean).join("; ");
+        msg = [j.message, more].filter(Boolean).join(": ") || msg;
+      } catch { /* keep */ }
+      console.error(JSON.stringify({ level: 40, msg: "github error", status: res.status, path: path.split("?")[0], error: msg }));
+      throw new CommandError(`GitHub ${res.status}: ${msg}`, githubStatus(res.status));
     }
     return (text ? JSON.parse(text) : {}) as T;
   }
@@ -275,6 +289,11 @@ export class GitHub {
       method: "POST", body: JSON.stringify({ event, ...(body ? { body } : {}) }),
     });
     this.invalidate("pulls:");
+  }
+
+  async pullAuthor(repo: string, number: number): Promise<string> {
+    const p = await this.call<PullJson>(`/repos/${repo}/pulls/${number}`, await this.readToken());
+    return p.user.login;
   }
 
   async merge(email: string, repo: string, number: number): Promise<void> {
