@@ -1,55 +1,155 @@
 # workbench
 
-Trial of the agent session platform ([plan](https://github.com/BooperNet/docs/blob/main/agent-session-platform-plan.md))
-built on Claude Code **Remote Control**. Instead of a custom web UI, one persistent
-container runs `claude remote-control --spawn worktree`, and sessions are driven
-from claude.ai/code or the Claude mobile app. Each session gets its own git worktree.
+Isolated containers where Claude Code agents work on repositories with as much
+autonomy as is safe. This repo implements Phases 1 and 2 of the
+[plan](https://github.com/BooperNet/docs/blob/main/agent-session-platform-plan.md):
+a parameterised workbench, non-interactive runs started from GitHub issues, and
+a per-workbench **egress gateway** with a default-deny allowlist and credential
+injection. The `wb` CLI stands in for the control plane (Phase 3).
 
-The container only makes outbound HTTPS connections. It is not on the
-`boopernet-tunnel` network and has no Tunnel route or Access app.
+```text
+              wb-<name>  (internal network: no route out, no external DNS)
+┌──────────────────────────────────────┐
+│ wb-<name>-run-<id> / wb-<name>-rc    │      wb-<name>-egress
+│  HTTPS_PROXY=http://gateway:8080     │──▶ wb-<name>-gw ───────────▶ allowed hosts
+│  GH_TOKEN=wb-placeholder-github      │    mitmproxy + gateway.py
+│  trusts the gateway's CA             │    - allowlist (live reload)
+└──────────────────────────────────────┘    - TLS passthrough, except bound hosts
+                                             - placeholder → real token on GitHub
+                                             - deny rules, egress.jsonl
+```
+
+- The workbench can do anything inside its container. Its only way out is the
+  gateway; ignoring the proxy settings gets nowhere (`wb test` checks direct
+  IP, DNS, UDP and SSH leaks).
+- The gateway decrypts only hosts bound to a secret (GitHub). There it swaps
+  the placeholder in the `Authorization` header for a real credential, only
+  for the workbench's repositories, and refuses merges, settings, secrets,
+  workflow runs, deployments, `DELETE`s and pushes to `main`/`master`
+  (`GITHUB_DENY` in `bin/wb`). Everything else, including Anthropic traffic,
+  is passed through untouched.
+- GitHub credentials are either **GitHub App** installation tokens minted by
+  the gateway (scoped to the workbench's repos, refreshed hourly) or a
+  fine-grained PAT (fallback). The workbench never holds either.
+- Each workbench has its own networks, gateway, CA, volumes and allowlist.
+  Host state (policy, CA key, logs, run records) is in
+  `~/.local/share/boopernet-workbench` (`WB_HOME`), mode 0700; only the gateway
+  mounts it.
 
 ## Setup
 
 ```sh
-podman compose up -d --build
-
-# One-time claude.ai login (subscription auth; API keys don't work with Remote Control).
-# Run in the trial repo so its trust prompt is answered too.
-podman exec -it -w /workspace/trial workbench claude
-#   /login  → open the URL, paste the code back, accept "trust this folder", then /exit
-
-# Answer the first-run "Enable Remote Control?" prompt, then detach with Ctrl-b d.
-podman exec -it workbench tmux attach -t rc
+bin/wb build                 # workbench + gateway images
+bin/wb init                  # writes $WB_HOME/config.json, lists missing secrets
 ```
 
-The session shows up in claude.ai/code and the Claude app as **workbench**.
-Turn on push notifications with `/config` from any session.
+**Claude token** (non-interactive runs). `claude setup-token` creates a
+long-lived token that can only make model requests. It is given to run
+containers as `CLAUDE_CODE_OAUTH_TOKEN`; treat it as readable by the agent.
 
-## Working on a real repo
+```sh
+claude setup-token           # on the Mac, interactive
+bin/wb secret claude         # paste it, Ctrl-D (stored as Podman secret wb_claude_token)
+```
 
-The loop serves `/workspace/trial`, an empty seeded repo. To serve a real one,
-clone it into the workspace volume and point `WORKBENCH_DIR` at it in
-`compose.yaml` (`environment:`), then `podman compose up -d`.
+**GitHub App** (recommended). Create it under the org: *Settings → Developer
+settings → GitHub Apps → New GitHub App*.
 
-For push and PR access, `podman exec -it workbench gh auth login` with a
-fine-grained token limited to test repositories. Assume anything the agent runs
-can read that token and the claude.ai login (both live in the `home` volume).
+- Webhook: off. Where can it be installed: only this account.
+- Repository permissions: Contents **read & write**, Pull requests **read &
+  write**, Issues **read & write**, Actions read, Checks read, Metadata read.
+  Nothing else (no Workflows, Administration, Secrets, Environments).
+- Install it on **selected repositories** only (start with a test repo).
+- Generate a private key, then `bin/wb secret github-app-key < key.pem` and
+  delete the file (keep the original in Proton Pass).
+- In `$WB_HOME/config.json` set `github.auth` to `"app"`, `app_id` (App
+  settings page), `installation_id` (the number at the end of the
+  installation's settings URL), and the commit identity:
+  `git_name` = `<slug>[bot]`, `git_email` =
+  `<id>+<slug>[bot]@users.noreply.github.com`, where
+  `<id>` is `gh api '/users/<slug>[bot]' --jq .id`.
 
-## Operations
+The App's tokens only cover what the installation allows, and the gateway
+narrows each workbench's token to that workbench's repos. Workflow files can't
+be pushed (no Workflows permission).
+
+**PAT fallback.** A fine-grained PAT limited to test repos:
+`bin/wb secret github-pat`, then `"auth": "pat"`. The gateway still applies
+repo scoping and deny rules, but the PAT's own scope is shared by every
+workbench that uses it.
+
+**Repository rules.** Protect `main` on every repo a workbench gets: require a
+PR, an approval from you, and passing checks, with no bypass. The gateway's
+rules are a second line, not the only one. Keep repos whose PR workflows get
+secrets (for example `infra`) out of workbenches for now.
+
+## Use
+
+```sh
+bin/wb create demo --repo BooperNet/sandbox          # mode run, github from config
+bin/wb test demo                                      # leak and policy checks
+bin/wb run demo --issue '#3'                          # follow live; Ctrl-C detaches
+bin/wb runs demo                                      # outcome per run
+bin/wb resume demo <run-id> "Use the staging bucket." # answer a BLOCKED run
+```
+
+A run clones the workbench's repos into a fresh container, reads the issue,
+and runs `claude -p --output-format stream-json --dangerously-skip-permissions`
+with the [run prompt](image/scripts/run-system-prompt.md). The agent ends with
+`PR: <url>`, `BLOCKED: <need>` or `FAILED: <why>`; `wb` records that, the
+session id and the token usage in `runs/<id>/run.json`, next to the full
+`stream.jsonl`.
 
 | Task | Command |
 | --- | --- |
-| Watch the server | `podman exec -it workbench tmux attach -t rc` (detach: Ctrl-b d) |
-| Shell | `podman exec -it workbench bash` |
-| Update Claude Code | `podman compose build --pull --no-cache && podman compose up -d --force-recreate` |
-| Logs | `podman logs workbench` |
+| Allow / remove a host (live, ~1 s) | `bin/wb allow demo pypi.example.org` / `bin/wb disallow demo …` |
+| Measure what a workload needs | `bin/wb create x --log-only …`, run it, `bin/wb egress x --summary`, then `bin/wb policy x enforce` |
+| Egress log | `bin/wb egress demo [--denied] [-n 100]` |
+| Effective policy | `bin/wb show demo` |
+| After `bin/wb build` | `bin/wb recreate demo` |
+| Stop / start / remove | `bin/wb stop demo`, `bin/wb start demo`, `bin/wb destroy demo [--keep-logs]` |
 
-Auto-update is disabled because the root filesystem is read-only; rebuild to update.
+**Interactive workbench** (Remote Control behind the gateway):
 
-## Known gaps (trial)
+```sh
+bin/wb create pair --repo BooperNet/sandbox --mode rc
+podman exec -it -w /workspace/sandbox wb-pair-rc claude   # /login, trust folder, /exit
+podman exec -it wb-pair-rc tmux attach -t rc              # answer the RC prompt; Ctrl-b d
+```
 
-- No outbound allowlist yet (plan Phase 4).
-- No plan/scheduler; sessions are started by hand.
-- The Podman machine has 2 GB RAM; the container is capped at 1.5 GB.
-- Not yet in `infra/ops/stacks.conf`, so `up.sh`/`update.sh` don't manage it.
-  `restart: unless-stopped` still brings it back after a VM restart.
+Gateways and rc containers have `restart: unless-stopped`, so
+`podman-restart.service` brings them back after a VM restart.
+
+## Remote Control trial
+
+`compose.yaml` is the Phase 0 trial: one container named `workbench` with
+**no gateway** (direct outbound access). It uses the same image (`image/`)
+with `WORKBENCH_MODE=rc`. See git history for its setup notes; new interactive
+work should use `bin/wb create --mode rc` instead.
+
+## Tests
+
+```sh
+make test     # gateway addon + wb CLI, both inside the gateway image
+bin/wb test <name>   # live leak/policy checks against a running workbench
+```
+
+## Known limits
+
+- **Injection stops theft, not misuse.** Within its repos the agent can do
+  whatever the token allows and the deny rules don't block. GraphQL is only
+  filtered by mutation name.
+- Request bodies over 20 MB are streamed and can't be inspected, so body rules
+  fail closed: a git push larger than 20 MB is refused.
+- The allowlist filters by domain (CONNECT target). Domain fronting through an
+  allowed CDN host isn't prevented.
+- Only HTTPS on 443 and HTTP on 80. No SSH, so use HTTPS remotes.
+- `api.anthropic.com` and `claude.ai` are always reachable; an agent could
+  send data to another Claude account. Accepted for now.
+- The egress log grows without rotation (Phase 7).
+- The Podman machine has 2 GiB. A run container is capped at 1 GiB and an rc
+  container at 1.5 GiB; more than one or two concurrent workbenches needs more
+  RAM.
+- Policy is pushed into the gateway with `podman exec` because the Podman
+  machine's virtiofs serves stale file content to long-running processes for
+  a few seconds. The control plane will do the same through the Podman API.
