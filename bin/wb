@@ -17,6 +17,7 @@ workbenches through this CLI and shares $WB_HOME with it:
   config.json        App IDs, commit identity, resources
   rules.json         network rules (base: every workbench; library: opt-in)
   credentials.json   stored credentials' metadata (values: Podman secrets)
+  usage.json         newest reading of the Claude subscription's usage windows
   workbenches/<name>/workbench.json, gateway/policy.json, ca/, logs/, runs/
   workbenches/<name>/logs/requests.jsonl   agents' access requests (gateway writes)
   workbenches/<name>/requests.json         the user's decisions on them
@@ -30,7 +31,9 @@ policy); `wb sweep` cleans up after them and after runs that ended.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
+import math
 import os
 import re
 import secrets as pysecrets
@@ -918,6 +921,120 @@ def summarize_stream(lines: list[str]) -> dict:
     return summary
 
 
+# --------------------------------------------------------------------------
+# subscription usage
+
+# Can't clash with a workbench: their names start with a letter.
+PROBE = "_usage"
+PROBE_HOSTS = ["api.anthropic.com"]
+USAGE_WINDOWS = ("five_hour", "seven_day")
+
+
+def usage_path() -> Path:
+    return WB_HOME / "usage.json"
+
+
+def parse_usage(lines: list[str]) -> dict | None:
+    """The last complete usage reading in a stream-json log, or None.
+
+    Claude Code's ``rate_limit_event`` isn't documented and may change, so
+    anything missing or odd makes the event unusable. Callers must treat None
+    as "unknown", never as "nothing used". Broken lines are skipped: events
+    have been seen written into the middle of other lines.
+    """
+    reading = None
+    for line in lines:
+        if "rate_limit_event" not in line:
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        info = ev.get("rate_limit_info") if isinstance(ev, dict) else None
+        if not isinstance(info, dict) or ev.get("type") != "rate_limit_event":
+            continue
+        raw = info.get("unifiedWindows")
+        windows = {}
+        for name in USAGE_WINDOWS:
+            w = raw.get(name) if isinstance(raw, dict) else None
+            used, resets = (w.get("utilization"), w.get("resetsAt")) if isinstance(w, dict) else (None, None)
+            if type(used) not in (int, float) or not math.isfinite(used) or not 0 <= used <= 10 \
+                    or type(resets) is not int or not 0 < resets < 10**11:
+                break
+            windows[name] = {"used": used, "resetsAt": iso(resets),
+                             "status": str(w.get("status", ""))[:40]}
+        # A newer event we can't read makes the older one out of date too.
+        reading = {"status": str(info.get("status", ""))[:40], "windows": windows} \
+            if len(windows) == len(USAGE_WINDOWS) else None
+    return reading
+
+
+def save_usage(reading: dict | None, at: str, source: str) -> None:
+    """Keep the newest reading. `at` is the earliest it can have been taken."""
+    if reading is None:
+        return
+    try:
+        if usage_path().exists() and read_json(usage_path()).get("at", "") >= at:
+            return
+    except ValueError:
+        pass  # unreadable: replace it
+    write_json(usage_path(), {"at": at, "source": source, **reading})
+    usage_path().chmod(0o600)
+
+
+def probe_usage(cfg: dict) -> dict:
+    """Get a reading with a one-turn Claude run that can't do anything else.
+
+    It has no tools, MCP servers, settings, volumes, repositories or
+    credentials (except the Claude token), and its own short-lived gateway
+    that only allows Anthropic's API.
+    """
+    need_secret(SECRET_CLAUDE)
+    WB_HOME.mkdir(parents=True, exist_ok=True)
+    with (WB_HOME / "usage.lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            raise WbError("a usage check is already running") from e
+        wb = {"name": PROBE, "mode": "run", "github": "none"}
+        remove_probe()  # left over if an earlier check was killed
+        try:
+            write_json(wb_dir(PROBE) / "gateway" / "policy.json", {
+                "workbench": PROBE, "mode": "enforce", "allow": PROBE_HOSTS, "secrets": []})
+            ensure_networks(PROBE)
+            start_gateway(cfg, wb)
+            at = now_iso()
+            ca = wb_dir(PROBE) / "ca" / "mitmproxy-ca-cert.pem"
+            proc = podman(
+                "run", "--rm", "--name", f"wb-{PROBE}-check", "--label", f"{LABEL}={PROBE}",
+                "--timeout", "90", *hardening(), "--memory", "512m", "--cpus", "1",
+                "--network", f"wb-{PROBE}",
+                "--tmpfs", "/tmp:size=64m", "--tmpfs", "/home/agent:size=64m,U",
+                "--tmpfs", "/workspace:size=8m,U",
+                "-v", f"{ca}:/etc/workbench/gateway-ca.pem:ro",
+                "--secret", f"{SECRET_CLAUDE},type=env,target=CLAUDE_CODE_OAUTH_TOKEN",
+                *workbench_env(cfg, {**wb, "repos": []}, "run"), WORKBENCH_IMAGE,
+                "claude", "-p", "--output-format", "stream-json", "--verbose",
+                "--model", "haiku", "--tools", "", "--strict-mcp-config",
+                "--setting-sources", "", "--disable-slash-commands",
+                "--no-session-persistence", "--system-prompt", "Reply with: ok", "ok",
+                check=False)
+        finally:
+            remove_probe()
+    reading = parse_usage(proc.stdout.splitlines())
+    if reading is None:
+        raise WbError(f"the usage check got no usable reading (exit {proc.returncode})")
+    save_usage(reading, at, "check")
+    return read_json(usage_path())
+
+
+def remove_probe() -> None:
+    for c in (f"wb-{PROBE}-check", f"wb-{PROBE}-gw"):
+        podman("rm", "-f", "--ignore", c, check=False)
+    for net in (f"wb-{PROBE}", f"wb-{PROBE}-egress"):
+        podman("network", "rm", "-f", net, check=False)
+
+
 def run_dir(name: str, run_id: str) -> Path:
     return wb_dir(name) / "runs" / run_id
 
@@ -943,6 +1060,7 @@ def collect_run(name: str, run_id: str) -> dict:
             meta["status"] = "failed"
     else:
         meta["status"] = "running"
+    save_usage(parse_usage(logs.stdout.splitlines()), meta["started"], "run")
     write_json(d / "run.json", meta)
     return meta
 
@@ -1292,6 +1410,21 @@ def cmd_apply(args: argparse.Namespace) -> None:
         except WbError as e:
             out[n] = f"error: {e}"
     print(json.dumps(out) if args.json else "\n".join(f"{k}: {v}" for k, v in out.items()))
+
+
+def cmd_usage(args: argparse.Namespace) -> None:
+    if args.check:
+        reading = probe_usage(load_config())
+    elif usage_path().exists():
+        reading = read_json(usage_path())
+    else:
+        raise WbError("no usage reading yet (get one with --check)")
+    if args.json:
+        print(json.dumps(reading))
+        return
+    print(f"read at {reading['at']} ({reading['source']}), status {reading['status']}")
+    for name, w in reading["windows"].items():
+        print(f"  {name:10} {w['used']:.0%} used, resets {w['resetsAt']}")
 
 
 def cmd_requests(args: argparse.Namespace) -> None:
@@ -1805,6 +1938,12 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--decisions", action="store_true",
                    help="only resume if there are new decisions on the run's requests")
     s.set_defaults(func=cmd_resume)
+
+    s = sub.add_parser("usage", help="show the newest Claude usage reading")
+    s.add_argument("--check", action="store_true",
+                   help="get a new one with a tiny Claude run (uses a little quota)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_usage)
 
     s = sub.add_parser("requests", help="list agents' access requests")
     s.add_argument("name")

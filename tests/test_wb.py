@@ -784,6 +784,101 @@ class AgentRequests(unittest.TestCase):
         self.assertEqual(s, {"status": "unknown", "detail": "cannot resume: gone"})
 
 
+def limits(five=0.83, seven=0.23, **info):
+    reset = 1795909200
+    return json.dumps({"type": "rate_limit_event", "rate_limit_info": {
+        "status": "allowed", "unifiedWindows": {
+            "five_hour": {"utilization": five, "resetsAt": reset, "status": "allowed"},
+            "seven_day": {"utilization": seven, "resetsAt": reset, "status": "allowed"}},
+        **info}})
+
+
+class Usage(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.patch = mock.patch.object(wb, "WB_HOME", Path(self.tmp.name))
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        self.tmp.cleanup()
+
+    def test_last_reading_wins_and_broken_lines_are_skipped(self):
+        r = wb.parse_usage([limits(0.1), '{"type":"assistant"' + limits(0.5), "[]",
+                            limits(1, 0)])
+        self.assertEqual((r["windows"]["five_hour"]["used"], r["windows"]["seven_day"]["used"]),
+                         (1, 0))
+        self.assertEqual(r["windows"]["five_hour"]["resetsAt"], wb.iso(1795909200))
+        self.assertIsNone(wb.parse_usage([]))
+
+    def test_anything_odd_is_unknown_not_zero(self):
+        for bad in (None, "0.5", True, -0.1, 11, float("nan"), float("inf")):
+            self.assertIsNone(wb.parse_usage([limits(bad)]), bad)
+            self.assertIsNone(wb.parse_usage([limits(0.5, bad)]), bad)
+        windows = {"five_hour": {"utilization": 0.1, "resetsAt": 1795909200}}
+        for raw in (None, [], {}, "x", windows, {**windows, "seven_day": {"utilization": 0.1}},
+                    {**windows, "seven_day": {"utilization": 0.1, "resetsAt": "soon"}},
+                    {**windows, "seven_day": {"utilization": 0.1, "resetsAt": 10**12}}):
+            # Not even if an older event was fine.
+            self.assertIsNone(wb.parse_usage([limits(), limits(unifiedWindows=raw)]), raw)
+
+    def test_only_a_newer_reading_replaces_the_saved_one(self):
+        at = lambda: wb.read_json(wb.usage_path())["at"]
+        new, old = wb.parse_usage([limits(0.5)]), wb.parse_usage([limits(0.1)])
+        wb.save_usage(new, "2026-11-29T12:00:00Z", "check")
+        wb.save_usage(old, "2026-11-29T11:00:00Z", "run")
+        wb.save_usage(None, "2026-11-29T13:00:00Z", "run")
+        self.assertEqual(at(), "2026-11-29T12:00:00Z")
+        self.assertEqual(wb.usage_path().stat().st_mode & 0o777, 0o600)
+        wb.usage_path().write_text("{broken")
+        wb.save_usage(old, "2026-11-29T11:00:00Z", "run")
+        self.assertEqual(at(), "2026-11-29T11:00:00Z")
+
+    def probe(self, stdout):
+        calls = []
+
+        def podman(*args, **kw):
+            calls.append(args)
+            return SimpleNamespace(returncode=0, stdout=stdout if args[0] == "run" else "",
+                                   stderr="")
+        with mock.patch.object(wb, "podman", podman), \
+                mock.patch.object(wb, "need_secret"), \
+                mock.patch.object(wb, "ensure_networks"), \
+                mock.patch.object(wb, "start_gateway"):
+            try:
+                return wb.probe_usage(CFG), calls
+            except wb.WbError as e:
+                return e, calls
+
+    def test_probe_is_locked_down(self):
+        reading, calls = self.probe(limits(0.4))
+        self.assertEqual((reading["source"], reading["windows"]["five_hour"]["used"]),
+                         ("check", 0.4))
+        [run] = [c for c in calls if c[0] == "run"]
+        for flag in ("--read-only", "--cap-drop", "--timeout", "--strict-mcp-config",
+                     "--no-session-persistence"):
+            self.assertIn(flag, run)
+        self.assertEqual(run[run.index("--tools") + 1], "")
+        self.assertEqual(run[run.index("--network") + 1], "wb-_usage")
+        self.assertEqual([run[i + 1].split(",")[0] for i, a in enumerate(run) if a == "--secret"],
+                         [wb.SECRET_CLAUDE])
+        mounts = [run[i + 1] for i, a in enumerate(run) if a == "-v"]
+        self.assertEqual(len(mounts), 1)
+        self.assertTrue(mounts[0].endswith("gateway-ca.pem:ro"))
+        self.assertFalse(any(a.startswith("GH_TOKEN=") for a in run))
+        policy = wb.read_json(wb.wb_dir("_usage") / "gateway" / "policy.json")
+        self.assertEqual((policy["allow"], policy["secrets"], policy["mode"]),
+                         (["api.anthropic.com"], [], "enforce"))
+        self.assertIsNone(wb.NAME_RE.match("_usage"))
+
+    def test_failed_probe_cleans_up_and_keeps_no_reading(self):
+        err, calls = self.probe("no events")
+        self.assertIsInstance(err, wb.WbError)
+        self.assertFalse(wb.usage_path().exists())
+        self.assertEqual(calls[-1], ("network", "rm", "-f", "wb-_usage-egress"))
+        self.assertIn(("rm", "-f", "--ignore", "wb-_usage-gw"), calls[-4:])
+
+
 SCRIPT = (ROOT / "image" / "scripts" / "run-issue.sh").read_text()
 
 
