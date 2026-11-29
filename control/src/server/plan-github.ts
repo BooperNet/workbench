@@ -79,10 +79,13 @@ const ITEMS = `query($id: ID!, $after: String) { node(id: $id) { ... on ProjectV
     estimate: fieldValueByName(name: "Estimate") { ... on ProjectV2ItemFieldNumberValue { number } }
   } } } } }`;
 
-const FIELDS = `query($id: ID!) { node(id: $id) { ... on ProjectV2 {
-  priority: field(name: "Priority") { __typename ... on ProjectV2SingleSelectField { id options { id name } } }
-  estimate: field(name: "Estimate") { __typename ... on ProjectV2Field { id dataType } }
-} } }`;
+// Listed, not looked up with field(name:): that is an error, not null, when
+// the field doesn't exist.
+const FIELDS = `query($id: ID!) { node(id: $id) { ... on ProjectV2 { id fields(first: 100) { ${PAGE} nodes {
+  ... on ProjectV2FieldCommon { name }
+  ... on ProjectV2SingleSelectField { id options { id name } }
+  ... on ProjectV2Field { id dataType }
+} } } } }`;
 
 export const refOf = (repo: string, number: number): IssueRef => `${repo}#${number}`;
 
@@ -193,14 +196,15 @@ export class PlanGitHub {
    * never changed.
    */
   async ensureFields(email: string, projectId: string): Promise<ProjectFields> {
-    type Fields = {
-      priority: { __typename: string; id?: string; options?: { id: string; name: string }[] } | null;
-      estimate: { __typename: string; id?: string; dataType?: string } | null;
-    };
+    type Field = { name?: string; id?: string; dataType?: string; options?: { id: string; name: string }[] };
     const read = async () => {
-      const d = await this.user<{ node: Fields | null }>(email, FIELDS, { id: projectId });
-      if (!d.node) throw new CommandError("GitHub can't find that Project", 404);
-      return d.node;
+      const d = await this.user<{ node: { id?: string; fields: Page<Field> } | null }>(email, FIELDS, { id: projectId });
+      if (!d.node?.id) throw new CommandError("GitHub can't find that Project", 404);
+      const { nodes, pageInfo } = d.node.fields;
+      // Otherwise a field we can't see would look missing.
+      if (pageInfo.hasNextPage || nodes.includes(null)) throw new CommandError("GitHub hid some of the Project's fields", 424);
+      const named = (name: string) => nodes.find((f) => f?.name === name) ?? undefined;
+      return { priority: named("Priority"), estimate: named("Estimate") };
     };
     let f = await read();
     if (!f.priority || !f.estimate) {

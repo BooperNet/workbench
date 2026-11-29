@@ -125,13 +125,18 @@ describe("writing", () => {
   });
 
   const options = ["P0", "P1", "P2", "Later"].map((name) => ({ id: `opt-${name}`, name }));
-  const good = { priority: { __typename: "ProjectV2SingleSelectField", id: "F_p", options }, estimate: { __typename: "ProjectV2Field", id: "F_e", dataType: "NUMBER" } };
+  const good = { priority: { name: "Priority", id: "F_p", options }, estimate: { name: "Estimate", id: "F_e", dataType: "NUMBER" } };
+  const title = { name: "Title", id: "F_t", dataType: "TITLE" };
+  const fieldList = (...nodes: unknown[]) => ({ data: { node: { id: "PVT", fields: { pageInfo: last, nodes: [title, ...nodes] } } } });
+  /** As GitHub does: looking up a field that doesn't exist is an error. */
+  const lookup = (c: Call) => (String(c.body!.query).includes("field(name:")
+    ? { data: null, errors: [{ type: "NOT_FOUND", message: "Could not resolve to a field" }] } : undefined);
 
   it("creates missing Project fields and uses existing ones", async () => {
     let made = 0;
     const { plans } = setup((c) => {
       if (String(c.body!.query).startsWith("mutation")) { made++; return { data: { createProjectV2Field: {} } }; }
-      return { data: { node: made ? good : { priority: null, estimate: null } } };
+      return lookup(c) ?? (made ? fieldList(good.priority, good.estimate) : fieldList());
     });
     const f = await plans.ensureFields("me", "PVT");
     expect(f).toMatchObject({ priority: { id: "F_p", options: { P0: "opt-P0", P2: "opt-P2" } }, estimate: { id: "F_e" } });
@@ -143,12 +148,20 @@ describe("writing", () => {
   it("never changes a field that doesn't fit", async () => {
     for (const bad of [
       { ...good, priority: { ...good.priority, options: options.slice(1) } },
-      { ...good, priority: { __typename: "ProjectV2Field" } },
+      { ...good, priority: { name: "Priority", id: "F_p", dataType: "TEXT" } },
       { ...good, estimate: { ...good.estimate, dataType: "TEXT" } },
     ]) {
-      const { plans, calls } = setup(() => ({ data: { node: bad } }));
+      const { plans, calls } = setup((c) => lookup(c) ?? fieldList(bad.priority, bad.estimate));
       await expect(plans.ensureFields("me", "PVT")).rejects.toThrow("field must be");
       expect(calls.some((c) => String(c.body!.query).startsWith("mutation"))).toBe(false);
+    }
+  });
+
+  it("creates no fields if it can't see all of them", async () => {
+    for (const fields of [{ pageInfo: last, nodes: [title, null] }, { pageInfo: { hasNextPage: true, endCursor: "x" }, nodes: [title] }]) {
+      const { plans, calls } = setup(() => ({ data: { node: { id: "PVT", fields } } }));
+      await expect(plans.ensureFields("me", "PVT")).rejects.toThrow("hid some");
+      expect(calls).toHaveLength(1);
     }
   });
 
