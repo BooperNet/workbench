@@ -519,7 +519,8 @@ class Requests(Base):
         self.assertEqual((note.status_code, note.content), (202, b""))
         tools = json.loads((await self.rpc("tools/list")).content)["result"]["tools"]
         self.assertEqual([t["name"] for t in tools], [
-            "request_egress", "request_secret", "request_repo", "check_requests", "report_status"])
+            "request_egress", "list_credentials", "request_secret", "request_repo",
+            "check_requests", "report_status"])
 
     async def test_bad_http(self):
         self.assertEqual((await self.post(b"", method="GET")).status_code, 405)
@@ -611,6 +612,47 @@ class Requests(Base):
         write_policy(self.policy, agent={"run": "r2"})
         self.addon.reload(force=True)
         self.assertEqual((await self.tool("check_requests"))[0], "No requests in this run.")
+
+    def creds_policy(self, **over):
+        row = {"description": "Errors", "scope": "read", "hosts": ["sentry.io"],
+               "delivery": "injected"}
+        write_policy(self.policy, attached={"sentry": "SENTRY_TOKEN"}, agent={
+            "run": "r1", "credentials": [{"name": "sentry", **row, "value": "s3cret"},
+                                         {"name": "stripe-test", **row}]}, **over)
+        self.addon.reload(force=True)
+
+    async def test_list_credentials(self):
+        self.assertIn("No stored credentials", (await self.tool("list_credentials"))[0])
+        self.creds_policy()
+        text, err = await self.tool("list_credentials")
+        self.assertFalse(err)
+        a, b = json.loads(text)
+        self.assertEqual((a["name"], a["attached"], a["variable"]),
+                         ("sentry", True, "SENTRY_TOKEN"))
+        self.assertEqual((b["name"], b["attached"], b["hosts"]),
+                         ("stripe-test", False, ["sentry.io"]))
+        self.assertNotIn("variable", b)
+        self.assertNotIn("s3cret", text)  # only known fields are passed on
+
+    async def test_attached_follows_expiry(self):
+        after = {"workbench": "t", "allow": [], "secrets": [], "attached": {}}
+        self.creds_policy(until=time.time() + 0.2, after=after)
+        self.assertTrue(json.loads((await self.tool("list_credentials"))[0])[0]["attached"])
+        time.sleep(0.25)
+        self.addon.reload(force=True)
+        self.assertFalse(json.loads((await self.tool("list_credentials"))[0])[0]["attached"])
+
+    async def test_request_secret_avoids_dud_requests(self):
+        self.creds_policy()
+        text, err = await self.tool("request_secret", name="sentry", scope="s", reason="x")
+        self.assertFalse(err)
+        self.assertIn("already attached as SENTRY_TOKEN", text)
+        self.assertEqual(self.entries(), [])
+        text, _ = await self.tool("request_secret", name="stripe-test", scope="s", reason="x")
+        self.assertNotIn("No credential named", text)
+        text, _ = await self.tool("request_secret", name="stripe", scope="s", reason="x")
+        self.assertIn("No credential named stripe is stored", text)
+        self.assertEqual([e["name"] for e in self.entries()], ["stripe-test", "stripe"])
 
     async def test_status(self):
         self.assertFalse((await self.tool("report_status", state="working", summary="tests"))[1])

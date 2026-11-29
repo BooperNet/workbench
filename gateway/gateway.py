@@ -298,7 +298,8 @@ class Policy:
     connect_ports: list[int] = field(default_factory=lambda: [443])
     http_ports: list[int] = field(default_factory=lambda: [80])
     secrets: list[Secret] = field(default_factory=list)
-    # For the request API: {"run": id, "decisions": {id: {...}}, "closed": [ids]}
+    # For the request API: {"run": id, "decisions": {id: {...}}, "closed": [ids],
+    # "credentials": [metadata], "attached": {name: variable}}
     agent: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -333,7 +334,7 @@ class Policy:
             connect_ports=[int(p) for p in d.get("connect_ports", [443])],
             http_ports=[int(p) for p in d.get("http_ports", [80])],
             secrets=secrets,
-            agent=dict(d.get("agent") or {}),
+            agent={**(d.get("agent") or {}), "attached": dict(d.get("attached") or {})},
         )
 
     def secret_for(self, host: str) -> Secret | None:

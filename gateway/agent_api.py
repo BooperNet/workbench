@@ -63,11 +63,18 @@ TOOLS = [
      "inputSchema": _schema({
          "domain": _text("Exact host name (preferred), or *.example.com for its subdomains.", 253),
          "reason": REASON})},
+    {"name": "list_credentials",
+     "description": "List the user's stored credentials (never their values): what each is for, "
+                    "and whether it is attached to this workbench and under which variable. "
+                    "Look here before request_secret.",
+     "inputSchema": _schema({})},
     {"name": "request_secret",
-     "description": "Ask the user to attach a credential to this workbench. Never ask for, or "
-                    "send, a secret value.",
+     "description": "Ask the user to attach a credential to this workbench. Use the exact name "
+                    "from list_credentials. Only if none fits, suggest a new name; the user "
+                    "must then create that credential. Never ask for, or send, a secret value.",
      "inputSchema": _schema({
-         "name": _text("Short lower-case name with dashes, for example sentry-api.", 40),
+         "name": _text("Exact name from list_credentials, or a new lower-case name with dashes.",
+                       40),
          "scope": _text("The narrowest permissions that are enough.", MAX_SHORT),
          "reason": REASON})},
     {"name": "request_repo",
@@ -208,6 +215,21 @@ class AgentApi:
                 rows.append(row)
         return json.dumps(rows, indent=1) if rows else "No requests in this run."
 
+    @staticmethod
+    def _credentials(agent: dict[str, Any]) -> str:
+        attached = agent.get("attached") or {}
+        rows = []
+        for c in agent.get("credentials") or []:
+            row = {k: c.get(k) for k in ("name", "description", "scope", "hosts", "delivery")}
+            row["attached"] = c.get("name") in attached
+            if row["attached"]:
+                row["variable"] = attached[c["name"]]
+            rows.append(row)
+        if not rows:
+            return ("No stored credentials. GitHub access is separate: it uses GH_TOKEN and "
+                    "request_repo.")
+        return json.dumps(rows, indent=1)
+
     def call(self, name: str, args: dict[str, Any], agent: dict[str, Any], allowed: Any) -> str:
         tool = next((t for t in TOOLS if t["name"] == name), None)
         if tool is None:
@@ -217,6 +239,8 @@ class AgentApi:
             raise ToolError(f"unknown argument {sorted(extra)[0][:40]}")
         if name == "check_requests":
             return self._check(agent)
+        if name == "list_credentials":
+            return self._credentials(agent)
         if name == "report_status":
             state = args.get("state")
             if state not in STATES:
@@ -240,7 +264,15 @@ class AgentApi:
             if not CRED_RE.match(cred) or cred == "github":
                 raise ToolError("name must be lower-case letters, digits and dashes, not 'github'")
             scope = clean(args.get("scope"), "scope", MAX_SHORT)
-            return self._request(agent, {"kind": "secret", "name": cred, "scope": scope}, reason)
+            attached = agent.get("attached") or {}
+            if cred in attached:
+                return (f"{cred} is already attached as {attached[cred]}. If that variable isn't "
+                        "set, it arrives with the run's next round.")
+            text = self._request(agent, {"kind": "secret", "name": cred, "scope": scope}, reason)
+            if not any(c.get("name") == cred for c in agent.get("credentials") or []):
+                text += (f" No credential named {cred} is stored, so the user has to create it "
+                         "first. If one in list_credentials fits, request that one instead.")
+            return text
         repo = clean(args.get("repo"), "repo", 140)
         if not REPO_RE.match(repo):
             raise ToolError("repo must be OWNER/NAME")

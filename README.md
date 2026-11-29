@@ -46,11 +46,16 @@ missing access, and their runs resume after your decision (Phase 4).
   workbench, and a library workbenches opt into.
 - **Agent requests.** An agent that is missing access asks for it with MCP
   tools (`request_egress`, `request_secret`, `request_repo`, plus
-  `check_requests` and `report_status`). The gateway itself answers them at
+  `list_credentials`, `check_requests` and `report_status`). The gateway itself answers them at
   `http://workbench.internal/mcp` ([`agent_api.py`](gateway/agent_api.py)) and
   records them in `logs/requests.jsonl`. Nothing is forwarded, so a workbench
   has no path to the control plane and needs no token: its gateway identifies
   it. Requests are validated and capped (10 pending, 50 a day).
+- **Agents know which credentials exist.** `list_credentials` shows every
+  stored credential's name, description, scope, hosts and delivery, and whether
+  it is attached and under which variable, so agents can ask for the right one
+  by its exact name. It never shows values. Every workbench sees the whole
+  list, so don't put anything sensitive in those fields.
 - **Approved requests are additions** on top of the setup. An approval can only
   be what was asked or narrower, and always has an expiry: the end of the run,
   1h, 24h, 7d or never. Changing the setup doesn't change them. Run-only

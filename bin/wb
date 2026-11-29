@@ -545,6 +545,11 @@ def build_policy(cfg: dict, wb: dict) -> dict:
         "closed": sorted(decided),
         "decisions": {i: {k: d[k] for k in ("state", "granted", "expires", "note") if d.get(k)}
                       for i, d in recent},
+        # What agents may know about stored credentials, so they can ask for
+        # the right one by name. Built field by field: never a value.
+        "credentials": [{"name": n, "description": c.get("description", ""),
+                         "scope": c.get("scope", ""), "hosts": c.get("hosts", []),
+                         "delivery": c["delivery"]} for n, c in sorted(load_creds().items())],
     }
     return policy
 
@@ -567,6 +572,8 @@ def plain_policy(cfg: dict, wb: dict) -> dict:
         "workbench": wb["name"],
         "mode": "log" if wb.get("log_only") else "enforce",
         "allow": allow,
+        # Part of each step of the policy, so it follows expiry.
+        "attached": {b["name"]: b["envVar"] for b, _ in bound_creds(wb)},
         "secrets": [],
     }
     auth = wb.get("github", "none")
@@ -1339,6 +1346,7 @@ def cmd_cred(args: argparse.Namespace) -> None:
         podman("secret", "rm", cred_secret(name), check=False)
     save_creds(creds)
     # Detach a deleted credential everywhere; re-apply wherever it is used.
+    # Every other workbench only gets the new list of stored credentials.
     cfg = load_config()
     root = WB_HOME / "workbenches"
     users = []
@@ -1348,6 +1356,10 @@ def cmd_cred(args: argparse.Namespace) -> None:
         w = load_wb(d.name)
         if not any(b["name"] == name for b in
                    [*w["credentials"], *(a for a in w["additions"] if a["kind"] == "secret")]):
+            try:
+                write_policy(cfg, w)
+            except WbError as e:
+                print(f"wb: {d.name}: {e}", file=sys.stderr)
             continue
         if args.action == "rm":
             w["credentials"] = [b for b in w["credentials"] if b["name"] != name]

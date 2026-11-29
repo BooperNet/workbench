@@ -598,6 +598,35 @@ class AgentRequests(unittest.TestCase):
         w["active_run"] = OTHER
         self.assertEqual(wb.gateway_secret_set(w), "")
 
+    def test_agents_see_stored_credentials_but_no_values(self):
+        wb.save_creds({
+            "sentry": {"envVar": "SENTRY", "delivery": "injected", "hosts": ["sentry.io"],
+                       "description": "Errors", "scope": "read", "value": "s3cret"},
+            "db-url": {"envVar": "DB", "delivery": "exposed", "hosts": []}})
+        p = self.policy()
+        self.assertEqual([c["name"] for c in p["agent"]["credentials"]], ["db-url", "sentry"])
+        self.assertEqual(p["agent"]["credentials"][1], {
+            "name": "sentry", "description": "Errors", "scope": "read",
+            "hosts": ["sentry.io"], "delivery": "injected"})
+        self.assertNotIn("s3cret", json.dumps(p))
+        self.assertEqual(p["attached"], {})
+        self.decide(self.ask(kind="secret", name="sentry", scope="read"),
+                    approve=True, expiry="1h")
+        p = self.policy()
+        self.assertEqual((p["attached"], p["after"]["attached"]), ({"sentry": "SENTRY"}, {}))
+
+    def test_credential_changes_reach_workbenches_that_dont_use_them(self):
+        meta = json.dumps({"envVar": "SENTRY", "hosts": ["sentry.io"]})
+        for action, stdin, names in (("add", "v4lue", ["sentry"]), ("rm", "", [])):
+            with mock.patch.object(wb, "podman", return_value=SimpleNamespace(
+                    returncode=1, stdout="", stderr="")), \
+                    mock.patch.object(sys, "stdin", io.StringIO(stdin)), \
+                    redirect_stdout(io.StringIO()):
+                wb.cmd_cred(SimpleNamespace(action=action, name="sentry", meta=meta))
+            raw = (wb.wb_dir("t") / "gateway" / "policy.json").read_text()
+            self.assertEqual([c["name"] for c in json.loads(raw)["agent"]["credentials"]], names)
+            self.assertNotIn("v4lue", raw)
+
     def test_ended_run_closes_its_requests(self):
         rid = self.ask()
         self.run_status(RUN, "done")
