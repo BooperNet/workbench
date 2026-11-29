@@ -16,7 +16,7 @@ function warnings(r: AgentRequest): string[] {
   }
   if (r.kind === "repo" && r.permission === "write") w.push("Write lets the agent push branches and open PRs there.");
   if (r.kind === "egress" && r.domain.startsWith("*.")) w.push("Wildcard: covers every subdomain. Narrow it if you can.");
-  if (r.kind === "secret") w.push("The gateway injects it; the agent never sees the value but can use it on these hosts.");
+  if (r.kind === "secret") w.push("The agent can use everything the stored credential allows, whatever scope it asked for.");
   return w;
 }
 
@@ -31,8 +31,9 @@ function RequestCard({ r }: { r: AgentRequest }) {
   const run = useStore((s) => s.runs.find((x) => x.id === r.runId));
   const k = KIND[r.kind];
   const warns = warnings(r);
-  // No one-tap approval for wildcards, credentials or repo access.
-  const risky = warns.length > 0;
+  // No one-tap approval for wildcards, credentials or repo access, or when
+  // there is no run for the access to end with.
+  const risky = warns.length > 0 || r.kind !== "egress" || !r.runId;
   return (
     <Card className="request">
       <div className="row between">
@@ -41,7 +42,7 @@ function RequestCard({ r }: { r: AgentRequest }) {
       </div>
       <div className="target mono">
         {r.kind === "egress" && r.domain}
-        {r.kind === "secret" && <>{r.name}<span className="target-sub">{r.scope} · on {r.hosts.join(", ")}</span></>}
+        {r.kind === "secret" && <>{r.name}<span className="target-sub">{r.hosts.length ? `stored, for ${r.hosts.join(", ")}` : "not stored, or has no hosts"}</span></>}
         {r.kind === "repo" && <>{r.repo}<span className="target-sub">{r.permission}</span></>}
       </div>
       <div className="row gap-s wrap small">
@@ -50,6 +51,7 @@ function RequestCard({ r }: { r: AgentRequest }) {
         </a>
         {run && <a className="chip" href={href({ name: "run", id: run.id })}>run {run.id} · {runRef(run)}</a>}
       </div>
+      {r.kind === "secret" && <Untrusted label="Scope the agent asked for">{r.scope}</Untrusted>}
       <Untrusted>{r.reason}</Untrusted>
       {warns.map((w) => <p key={w} className="warn-line"><Icon name="alert" size={14} /> {w}</p>)}
       <div className="actions">
@@ -99,7 +101,8 @@ function SecretEffect({ r }: { r: Extract<AgentRequest, { kind: "secret" }> }) {
 function DecideForm({ r, onDone }: { r: AgentRequest; onDone: () => void }) {
   const requested = r.kind === "egress" ? r.domain : r.kind === "repo" ? r.permission : r.scope;
   const [value, setValue] = useState(requested);
-  const [expiry, setExpiry] = useState<Expiry>("run");
+  const [expiry, setExpiry] = useState<Expiry>(r.runId ? "run" : "1h");
+  const missing = useStore((s) => r.kind === "secret" && !s.credentials.some((c) => c.name === r.name));
   const [note, setNote] = useState("");
   const egressError = r.kind === "egress" && (!validHost(value) || !withinPattern(value, r.domain))
     ? `Must be ${r.domain} or narrower` : undefined;
@@ -126,19 +129,19 @@ function DecideForm({ r, onDone }: { r: AgentRequest; onDone: () => void }) {
       <div className="field">
         <span>Expires</span>
         <Segmented label="Expiry" value={expiry} onChange={setExpiry}
-          options={(["run", "1h", "24h", "7d", "never"] as Expiry[]).map((v) => ({
+          options={(["run", "1h", "24h", "7d", "never"] as Expiry[]).filter((v) => v !== "run" || r.runId).map((v) => ({
             value: v, label: v === "run" ? "This run" : v === "never" ? "Never" : v,
           }))} />
         <small className="muted">Access lasts {EXPIRY_LABEL[expiry]}.</small>
       </div>
       <label className="field">
         <span>Note to the agent (optional)</span>
-        <textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} />
+        <textarea rows={2} maxLength={1000} value={note} onChange={(e) => setNote(e.target.value)} />
       </label>
       <div className="actions">
         <button type="button" className="btn danger"
           onClick={() => { actions.decide(r.id, { approve: false, note: note || undefined }); onDone(); }}>Deny</button>
-        <button type="button" className="btn primary" disabled={!!egressError}
+        <button type="button" className="btn primary" disabled={!!egressError || missing}
           onClick={() => {
             actions.decide(r.id, { approve: true, expiry, narrowed: value !== requested ? value : undefined, note: note || undefined });
             onDone();
@@ -152,6 +155,7 @@ function DecideForm({ r, onDone }: { r: AgentRequest; onDone: () => void }) {
 
 function BlockedCard({ run }: { run: Run }) {
   const [answer, setAnswer] = useState("");
+  const waiting = useStore((s) => s.requests.filter((r) => r.state === "pending" && r.runId === run.id && r.workbench === run.workbench).length);
   return (
     <Card className="blocked">
       <div className="row between">
@@ -162,6 +166,7 @@ function BlockedCard({ run }: { run: Run }) {
       </div>
       <p className="title">{run.issueTitle}</p>
       <Untrusted label="Agent's question">{run.detail ?? ""}</Untrusted>
+      {waiting > 0 && <p className="small">Resumes by itself when you have decided on its {waiting === 1 ? "request" : `${waiting} requests`} above.</p>}
       <label className="field">
         <span>Your answer</span>
         <textarea rows={3} value={answer} placeholder="The run resumes in the same session with this message."
@@ -357,7 +362,7 @@ export function Inbox() {
           <ul className="list">
             {decided.map((r) => (
               <li key={r.id} className="list-row">
-                <Pill tone={r.state === "approved" ? "ok" : "danger"}>{r.state}</Pill>
+                <Pill tone={r.state === "approved" ? "ok" : r.state === "expired" ? "warn" : "danger"}>{r.state}</Pill>
                 <span className="mono grow ellipsis">
                   {r.kind === "egress" ? (r.decision?.narrowed ?? r.domain) : r.kind === "repo" ? r.repo : r.name}
                 </span>

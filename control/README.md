@@ -1,6 +1,6 @@
 # Workbench control plane
 
-Phone-first control panel for workbenches (plan Phase 3): a Fastify API
+Phone-first control panel for workbenches (plan Phases 3-4): a Fastify API
 (`src/server/`) and a React client (`src/web/`), served together at
 `https://workbench.boopernet.dev` behind Cloudflare Access.
 
@@ -12,10 +12,11 @@ bot's.
 
 **Live today:** standalone headless workbenches (create with per-repo
 permissions, hosts and credentials; start, stop, destroy; log-only), runs
-(start on an issue, live log, stop, resume a blocked run), network rules,
+(start on an issue, live log, stop, resume a blocked run), agent requests
+(approve, narrow, deny, revoke; blocked runs resume by themselves), phone
+notifications, network rules,
 credentials, PR approve / merge / send back, the audit log and egress.
-**Still mock data** (`?mock`, or when no server answers): agent requests
-(Phase 4), plans and the scheduler (Phase 5), interactive workbenches and
+**Still mock data** (`?mock`, or when no server answers): plans and the scheduler (Phase 5), interactive workbenches and
 deployments (Phase 6). In live mode those parts are hidden or empty.
 
 ```sh
@@ -31,7 +32,33 @@ In dev, `GITHUB_DEV_TOKEN=$(gh auth token) npm run dev:server` stands in
 for both the App and your OAuth token (refused unless `AUTH_MODE=dev`).
 Without it, GitHub parts show an error banner. Open `?mock` for the mockup.
 
+## Agent requests
+
+Every 5 seconds the server reads new requests from `$WB_HOME`, adds them to
+the audit log, and runs `wb sweep` where something could have expired.
+Decisions go through `wb decide`, which checks again that they only narrow
+what was asked. When a run is blocked and all its requests are decided
+(approved or denied), the server resumes it, unless the workbench is stopped or
+busy. After five failed attempts it shows an error in the Inbox instead.
+
+**Phone notifications** use [ntfy](https://ntfy.sh) and are off until you turn
+them on under **Activity**:
+
+1. Choose **Turn on**. The server generates a random topic.
+2. Install the ntfy app and subscribe to the topic shown there.
+3. Choose **Send test**.
+
+The topic is the only protection, so treat it like a password. **New topic**
+replaces it. Messages hold only the workbench name and the kind of event (for
+example `demo: network access request`), never agent text, and no link. The
+ntfy server can read them. Set `NTFY_SERVER` (https) to use another server.
+The topic is stored in `$WB_HOME/control/notify.json` (mode 0600).
+
 ## Deploy
+
+Changes to the agent tools or the gateway also need new images: run
+`bin/wb build`, then `bin/wb recreate <name>` for each workbench (not while a
+run is in progress).
 
 `compose.yaml` runs the image (`Containerfile`, built from the repo root)
 read-only, with no capabilities, on `boopernet-tunnel` as
@@ -67,7 +94,7 @@ Access email list), `wb_github_app_key`, `wb_github_client_secret`.
 | --- | --- | --- |
 | `/healthz` | none | liveness |
 | `/api/state` | Access JWT | everything the UI shows, one snapshot (polled every 5 s) |
-| `/api/...` writes | Access JWT + exact `Origin` | workbenches, runs, rules, credentials, PR reviews |
+| `/api/...` writes | Access JWT + exact `Origin` | workbenches, runs, request decisions, notifications, rules, credentials, PR reviews |
 | `/auth/github/start`, `/callback` | Access JWT | connect your GitHub account (OAuth state checked; only `GITHUB_ALLOWED_LOGIN`) |
 
 ## Screens

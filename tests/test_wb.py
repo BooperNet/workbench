@@ -3,10 +3,18 @@ default GitHub deny rules are checked against the gateway's real matcher)."""
 
 import importlib.machinery
 import importlib.util
+import io
 import json
+import os
+import subprocess
 import sys
+import tempfile
+import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "gateway"))
@@ -440,6 +448,304 @@ class BuildPrune(unittest.TestCase):
         wb.cmd_build(ns)
         self.assertEqual(self.prunes(), [])
         self.assertEqual(len([c for c in self.calls if c[0] == "build"]), 2)
+
+
+RUN = "20261129-100000-aaaa"
+OTHER = "20261129-110000-bbbb"
+
+
+class AgentRequests(unittest.TestCase):
+    """Decisions, additions and their expiry, on a real state directory."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        home = Path(self.tmp.name)
+        self.patches = [
+            mock.patch.object(wb, "WB_HOME", home),
+            mock.patch.object(wb, "CONFIG_PATH", home / "config.json"),
+            mock.patch.object(wb, "RULES_PATH", home / "rules.json"),
+            mock.patch.object(wb, "CREDS_PATH", home / "credentials.json"),
+            mock.patch.object(wb, "apply_live", return_value="live"),
+        ]
+        for p in self.patches:
+            p.start()
+        wb.save_wb({"name": "t", "mode": "run", "github": "none", "active_run": RUN,
+                    "allow": ["kept.example.com"], "credentials": [], "log_only": False,
+                    "grants": [wb.validate_grant({"repo": "O/a", "contents": "read"})]})
+        self.run_status(RUN, "running")
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def run_status(self, run, status, **extra):
+        wb.write_json(wb.run_dir("t", extra.get("id", run)) / "run.json",
+                      {"id": run, "workdir_run": run, "status": status, **extra})
+
+    def ask(self, rid="rq-00000001", run=RUN, **what):
+        path = wb.wb_dir("t") / "logs" / "requests.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        what = what or {"kind": "egress", "domain": "*.example.org"}
+        with path.open("a") as f:
+            f.write(json.dumps({"event": "request", "id": rid, "run": run, "reason": "r",
+                                "ts": wb.now_iso(), **what}) + "\n")
+        return rid
+
+    def seen(self, rid):
+        with (wb.wb_dir("t") / "logs" / "requests.jsonl").open("a") as f:
+            f.write(json.dumps({"event": "seen", "id": rid}) + "\n")
+
+    def decide(self, rid, **decision):
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(decision))), \
+                redirect_stdout(out):
+            wb.cmd_decide(SimpleNamespace(name="t", id=rid))
+        return json.loads(out.getvalue())
+
+    def sweep(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            wb.cmd_sweep(SimpleNamespace(names=[]))
+        return json.loads(out.getvalue())
+
+    def policy(self):
+        return wb.build_policy(wb.load_config(), wb.load_wb("t"))
+
+    def refused(self, rid, **decision):
+        with self.assertRaises(wb.WbError):
+            self.decide(rid, approve=True, **decision)
+        self.assertEqual(wb.load_wb("t")["additions"], [])
+        self.assertEqual(wb.load_decisions("t"), {})
+
+    def test_narrowed_host_with_time(self):
+        rid = self.ask()
+        out = self.decide(rid, approve=True, narrowed="api.example.org", expiry="1h", note="ok")
+        self.assertEqual((out["granted"], out["applied"]), ("api.example.org", "live"))
+        p = self.policy()
+        self.assertIn("api.example.org", p["allow"])
+        self.assertNotIn("*.example.org", p["allow"])
+        self.assertAlmostEqual(p["until"], time.time() + 3600, delta=5)
+        self.assertNotIn("api.example.org", p["after"]["allow"])
+        self.assertIn("kept.example.com", p["after"]["allow"])
+        self.assertEqual(p["agent"]["decisions"][rid]["note"], "ok")
+        # The setup itself is unchanged.
+        self.assertEqual(wb.load_wb("t")["allow"], ["kept.example.com"])
+        with self.assertRaises(wb.WbError):
+            self.decide(rid, approve=False)
+
+    def test_never_wider(self):
+        rid = self.ask()
+        for host in ("example.org", "evilexample.org", "*.org", "other.com", "nope"):
+            self.refused(rid, narrowed=host, expiry="1h")
+        for expiry in (None, "forever", "2h"):
+            self.refused(rid, expiry=expiry)
+        repo = self.ask("rq-00000002", kind="repo", repo="O/b", permission="read")
+        self.refused(repo, narrowed="write", expiry="run")
+        self.refused(repo, narrowed="none", expiry="run")
+        norun = self.ask("rq-00000003", run=None)
+        self.refused(norun, expiry="run")
+        with self.assertRaises(wb.WbError):
+            self.decide("rq-99999999", approve=True, expiry="run")
+
+    def test_host_within(self):
+        self.assertTrue(wb.host_within("*.a.example.org", "*.example.org"))
+        self.assertTrue(wb.host_within("a.example.org", "*.example.org"))
+        self.assertFalse(wb.host_within("example.org", "*.example.org"))
+        self.assertFalse(wb.host_within("*.example.org", "a.example.org"))
+
+    def test_run_access_only_while_that_run_is_current(self):
+        self.decide(self.ask(), approve=True, expiry="run")
+        self.assertIn("*.example.org", self.policy()["allow"])
+        w = wb.load_wb("t")
+        w["active_run"] = OTHER
+        self.assertNotIn("*.example.org", wb.build_policy(wb.load_config(), w)["allow"])
+        # Blocked runs keep it; ended runs lose it.
+        self.run_status(RUN, "blocked")
+        self.assertEqual(self.sweep(), {})
+        self.run_status(RUN, "pr-opened")
+        self.assertEqual(self.sweep()["t"]["removed"], ["rq-00000001"])
+        self.assertEqual(wb.load_wb("t")["additions"], [])
+
+    def test_denied_changes_no_access(self):
+        rid = self.ask()
+        before = self.policy()["allow"]
+        self.decide(rid, approve=False, note="no")
+        self.assertEqual(self.policy()["allow"], before)
+        self.assertEqual(wb.load_requests("t")[0]["state"], "denied")
+
+    def test_repo_upgrade_merges_and_expires(self):
+        self.decide(self.ask(kind="repo", repo="o/A", permission="write"),
+                    approve=True, expiry="24h")
+        w = wb.load_wb("t")
+        [g] = wb.effective(w)["grants"]
+        self.assertEqual((g["repo"], g["contents"], g["actions"]), ("O/a", "write", "read"))
+        [later] = wb.effective(w, time.time() + 90000)["grants"]
+        self.assertEqual((later["contents"], later["issues"]), ("read", "none"))
+        self.assertEqual(w["grants"][0]["contents"], "read")
+
+    def test_secret(self):
+        rid = self.ask(kind="secret", name="sentry", scope="read")
+        self.refused(rid, expiry="run")  # nothing stored under that name
+        wb.save_creds({"sentry": {"envVar": "SENTRY", "delivery": "injected",
+                                  "hosts": ["sentry.io"], "header": "Authorization"}})
+        self.refused(rid, expiry="run", narrowed="x")
+        self.decide(rid, approve=True, expiry="run")
+        w = wb.load_wb("t")
+        self.assertEqual([s["name"] for s in self.policy()["secrets"]], ["sentry"])
+        self.assertIn("SENTRY=wb-placeholder-sentry", wb.workbench_env(CFG, w, "run"))
+        self.assertTrue(wb.gateway_secret_set(w).startswith("sentry@"))
+        w["active_run"] = OTHER
+        self.assertEqual(wb.gateway_secret_set(w), "")
+
+    def test_ended_run_closes_its_requests(self):
+        rid = self.ask()
+        self.run_status(RUN, "done")
+        with self.assertRaises(wb.WbError):
+            self.decide(rid, approve=True, expiry="1h")
+        self.assertEqual(self.sweep()["t"]["expired"], [rid])
+        self.assertEqual(wb.load_requests("t")[0]["state"], "expired")
+        self.assertIn(rid, self.policy()["agent"]["closed"])
+        self.assertEqual(self.sweep(), {})
+
+    def test_revoke(self):
+        rid = self.ask()
+        self.decide(rid, approve=True, expiry="never")
+        self.assertNotIn("until", self.policy())
+        with redirect_stdout(io.StringIO()):
+            wb.cmd_revoke(SimpleNamespace(name="t", id=rid))
+        self.assertNotIn("*.example.org", self.policy()["allow"])
+
+    def test_delivered_when_the_agent_saw_it(self):
+        a = self.ask()
+        b = self.ask("rq-00000002", kind="repo", repo="O/b", permission="read")
+        self.decide(a, approve=True, expiry="run")
+        self.decide(b, approve=True, expiry="run")
+        self.seen(a)
+        self.seen(b)
+        self.assertEqual([r["delivered"] for r in wb.load_requests("t")], [True, False])
+
+    def resume(self, **over):
+        self.run_status(RUN, "blocked", repo="O/a", session_id="s1", container="c")
+        args = {"name": "t", "run": RUN, "message": [], "stdin": False, "decisions": True,
+                "json": True, "detach": True, **over}
+        with mock.patch.object(wb, "collect_run",
+                               lambda n, r: wb.read_json(wb.run_dir(n, r) / "run.json")), \
+                mock.patch.object(wb, "start_run", return_value={"id": "x"}) as start, \
+                redirect_stdout(io.StringIO()):
+            wb.cmd_resume(SimpleNamespace(**args))
+        return start.call_args.args[3][-1]
+
+    def test_resume_tells_the_agent_once(self):
+        with self.assertRaises(wb.WbError):
+            self.resume()
+        self.decide(self.ask(), approve=True, narrowed="api.example.org", expiry="run", note="ok")
+        self.decide(self.ask("rq-00000002", kind="repo", repo="O/b", permission="read"),
+                    approve=False)
+        msg = self.resume()
+        self.assertIn("approved as api.example.org, for this run. Note from the user: ok", msg)
+        self.assertIn("read access to O/b: denied", msg)
+        with self.assertRaises(wb.WbError):
+            self.resume()
+        self.assertEqual(self.resume(decisions=False, message=["go", "on"]), "go on")
+
+    def test_thread_status_is_the_latest_round(self):
+        self.run_status(RUN, "blocked")
+        wb.write_json(wb.run_dir("t", OTHER) / "run.json",
+                      {"id": OTHER, "workdir_run": RUN, "status": "done"})
+        self.assertEqual(wb.thread_status("t"), {RUN: "done"})
+
+    @unittest.skipIf(gateway is None, "needs the gateway image (mitmproxy)")
+    def test_gateway_loads_the_whole_chain(self):
+        for i, exp in enumerate(("1h", "24h", "7d", "never")):
+            self.decide(self.ask(f"rq-0000001{i}", kind="egress", domain=f"h{i}.example.org"),
+                        approve=True, expiry=exp)
+        p, now = self.policy(), time.time()
+        for hours, hosts in ((0, "0123"), (2, "123"), (25, "23"), (170, "3")):
+            got = gateway.Policy.from_dict(gateway.current_policy(p, now + hours * 3600))
+            self.assertEqual("".join(i for i in "0123"
+                                     if got.host_allowed(f"h{i}.example.org")), hosts)
+            self.assertEqual(got.agent["run"], RUN)
+
+    def test_script_error_becomes_the_outcome(self):
+        s = wb.summarize_stream(['{"type":"workbench","msg":"cannot resume: gone","error":true}'])
+        self.assertEqual(s, {"status": "unknown", "detail": "cannot resume: gone"})
+
+
+SCRIPT = (ROOT / "image" / "scripts" / "run-issue.sh").read_text()
+
+
+def have(*tools):
+    return all(subprocess.run(["sh", "-c", f"command -v {t}"], capture_output=True).returncode == 0
+               for t in tools)
+
+
+@unittest.skipUnless(have("bash", "git", "jq"), "needs bash, git and jq")
+class Checkouts(unittest.TestCase):
+    """run-issue.sh's pruning and restore, with real git and no network."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.runs = self.root / "runs"
+        self.runs.mkdir()
+        for name in ("a", "b"):
+            src = self.root / "remote" / "O" / f"{name}.git"
+            subprocess.run(["git", "init", "-q", str(src)], check=True)
+            subprocess.run(["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=t@t",
+                            "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def sh(self, code, **env):
+        # The functions only: everything up to the command dispatch.
+        head = SCRIPT.split("\ncase $cmd in\n")[0]
+        head = head.replace("runs=/workspace/runs", f"runs={self.runs}")
+        head = head.replace('"$(cat /usr/local/share/workbench/run-system-prompt.md)"', '""')
+        return subprocess.run(
+            ["bash", "-c", head + "\n" + code, "run-issue.sh", "resume", "O/a"],
+            text=True, capture_output=True,
+            env={**os.environ, "WB_RUN_ID": "cur", "WB_RUNS_KEEP": "2", "WB_REPOS": "O/a O/b",
+                 "GIT_CONFIG_COUNT": "1", "GIT_TERMINAL_PROMPT": "0",
+                 "GIT_CONFIG_KEY_0": f"url.{self.root}/remote/.insteadOf",
+                 "GIT_CONFIG_VALUE_0": "https://github.com/", **env})
+
+    def test_prune_keeps_resumable_runs(self):
+        for i, n in enumerate(["old", "blocked", "r1", "r2", "r3"]):
+            (self.runs / n).mkdir()
+            os.utime(self.runs / n, (1000 + i, 1000 + i))
+        r = self.sh("prune_checkouts", WB_KEEP_RUNS="blocked")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(p.name for p in self.runs.iterdir()), ["blocked", "r2", "r3"])
+
+    def test_missing_checkout_is_cloned_and_reported(self):
+        r = self.sh('restore; echo "$restored"')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.runs / "cur" / "a" / ".git").exists())
+        self.assertTrue((self.runs / "cur" / "b" / ".git").exists())
+        self.assertIn("Uncommitted and unpushed work is lost", r.stdout)
+
+    def test_existing_checkout_is_untouched_and_new_repo_added(self):
+        self.sh("WB_REPOS=O/a; restore")
+        (self.runs / "cur" / "a" / "wip").write_text("x")
+        r = self.sh('restore; echo "$restored"')
+        self.assertNotIn("lost", r.stdout)
+        self.assertIn("O/b was cloned", r.stdout)
+        self.assertTrue((self.runs / "cur" / "a" / "wip").exists())
+
+    def test_clear_failures(self):
+        r = self.sh(f'repo=O/gone; dir={self.runs}/cur/gone; restore')
+        self.assertEqual(r.returncode, 1)
+        last = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertTrue(last["error"])
+        self.assertIn("cannot resume", last["msg"])
+        bad = self.runs / "cur" / "junk"
+        bad.mkdir(parents=True)
+        (bad / "file").write_text("x")
+        r = self.sh(f"dir={bad}; restore")
+        self.assertIn("not a git checkout", r.stdout)
+        self.assertEqual(r.returncode, 1)
 
 
 if __name__ == "__main__":

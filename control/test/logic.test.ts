@@ -14,12 +14,13 @@ describe("host rules", () => {
 
   it("only narrows, never widens", () => {
     expect(withinPattern("boopernet-auth.cloudflareaccess.com", "*.cloudflareaccess.com")).toBe(true);
-    expect(withinPattern("cloudflareaccess.com", "*.cloudflareaccess.com")).toBe(true);
+    expect(withinPattern("cloudflareaccess.com", "*.cloudflareaccess.com")).toBe(false);
+    expect(withinPattern("*.cloudflareaccess.com", "*.cloudflareaccess.com")).toBe(true);
     expect(withinPattern("*.a.cloudflareaccess.com", "*.cloudflareaccess.com")).toBe(true);
     expect(withinPattern("evilcloudflareaccess.com", "*.cloudflareaccess.com")).toBe(false);
     expect(withinPattern("*.com", "*.cloudflareaccess.com")).toBe(false);
     expect(withinPattern("other.com", "example.com")).toBe(false);
-    expect(narrowings("*.a.com")).toEqual(["*.a.com", "a.com", "www.a.com"]);
+    expect(narrowings("*.a.com")).toEqual(["*.a.com", "www.a.com"]);
   });
 });
 

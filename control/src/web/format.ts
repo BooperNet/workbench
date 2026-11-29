@@ -39,16 +39,17 @@ export function validHost(h: string): boolean {
 export function narrowings(domain: string): string[] {
   if (!domain.startsWith("*.")) return [domain];
   const base = domain.slice(2);
-  return [domain, base, `www.${base}`];
+  return [domain, `www.${base}`];
 }
 
-/** host is the pattern itself or covered by it (narrowing only, never widening). */
+/**
+ * host is the pattern itself or covered by it (narrowing only, never widening).
+ * As in the gateway, *.example.com doesn't cover example.com itself.
+ */
 export function withinPattern(host: string, pattern: string): boolean {
   if (host === pattern) return true;
   if (!pattern.startsWith("*.")) return false;
   const suffix = pattern.slice(1);
-  const base = pattern.slice(2);
-  if (host === base) return true;
   if (host.startsWith("*.")) return host.slice(1).endsWith(suffix);
   return host.endsWith(suffix) && host.length > suffix.length;
 }

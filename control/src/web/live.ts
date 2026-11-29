@@ -1,9 +1,9 @@
 // Live mode: talk to the control plane. boot() tries /api/state; when it
 // answers, server data replaces the live slices of the store and the actions
-// below replace the mock ones. Phases that aren't built yet (agent requests,
-// plans, deployments, interactive workbenches) stay empty in live mode.
+// below replace the mock ones. Phases that aren't built yet (plans,
+// deployments, interactive workbenches) stay empty in live mode.
 // `?mock` in the URL keeps the mockup.
-import type { AuditEntry, Credential, EgressEntry, ManagedRepo, NetworkRule, PullRequest, Run, RunEvent, Workbench, WorkbenchSpec } from "../shared/types";
+import type { AgentRequest, AuditEntry, Credential, EgressEntry, ManagedRepo, NetworkRule, NotifyInfo, PullRequest, Run, RunEvent, Workbench, WorkbenchSpec } from "../shared/types";
 import { actions, getState, setState, toast, type CreateInput, type State } from "./store";
 
 interface Snapshot {
@@ -11,6 +11,8 @@ interface Snapshot {
   me: { email: string; github?: string; canConnect: boolean };
   workbenches: Workbench[];
   runs: Run[];
+  requests: AgentRequest[];
+  notify: NotifyInfo;
   credentials: Credential[];
   rules: NetworkRule[];
   repos: ManagedRepo[];
@@ -48,6 +50,8 @@ function apply(snap: Snapshot): void {
     live: { me: snap.me, errors: snap.errors, at: Date.now(), busy: s.live?.busy ?? 0 },
     workbenches: snap.workbenches,
     runs: snap.runs,
+    requests: snap.requests,
+    notify: snap.notify,
     credentials: snap.credentials,
     rules: snap.rules,
     repos: snap.repos,
@@ -55,7 +59,7 @@ function apply(snap: Snapshot): void {
     egress: snap.egress,
     audit: snap.audit,
     // Not live yet (later phases).
-    requests: [], deployments: [], unplanned: [], plans: [],
+    deployments: [], unplanned: [], plans: [],
   }));
 }
 
@@ -99,6 +103,18 @@ function setup(name: string, patch: Partial<WorkbenchSpec>, pending: string, don
     pending: `${done}; applies when the workbench starts`,
     "next-run": `${done}; applies after the current run`,
   }[applied] ?? done));
+}
+
+/**
+ * The setup's own entries. Saving a setup replaces these lists, so approved
+ * requests must stay out of them or they would lose their expiry.
+ */
+const ownHosts = (w: Workbench) => w.allow.filter((a) => a.addedBy === "user").map((a) => a.host);
+const ownCredentials = (w: Workbench) =>
+  w.credentials.filter((c) => c.addedBy === "user").map(({ name, envVar }) => ({ name, envVar }));
+
+function revoke(name: string, id: string, what: string) {
+  return act("Revoking…", () => api("DELETE", `/api/workbenches/${enc(name)}/additions/${enc(id)}`), () => `${what} revoked`);
 }
 
 const notLive = (what: string) => () => { say(`${what} isn't live yet`); };
@@ -149,29 +165,37 @@ const liveActions: Partial<typeof actions> = {
   allowHost(name, host) {
     const w = wbOf(name);
     if (!w) return;
-    void setup(name, { hosts: [...new Set([...w.allow.map((a) => a.host), host])] }, `Allowing ${host}…`, `${host} allowed for ${name}`);
+    void setup(name, { hosts: [...new Set([...ownHosts(w), host])] }, `Allowing ${host}…`, `${host} allowed for ${name}`);
   },
   disallowHost(name, host) {
     const w = wbOf(name);
     if (!w) return;
-    void setup(name, { hosts: w.allow.map((a) => a.host).filter((h) => h !== host) }, `Removing ${host}…`, `${host} removed from ${name}`);
+    const added = w.allow.find((a) => a.host === host && a.addedBy === "request");
+    if (added?.requestId) { void revoke(name, added.requestId, host); return; }
+    void setup(name, { hosts: ownHosts(w).filter((h) => h !== host) }, `Removing ${host}…`, `${host} removed from ${name}`);
   },
   attachCredential(name, cred, envVar) {
     const w = wbOf(name);
     if (!w) return;
-    const credentials = [...w.credentials.filter((c) => c.name !== cred).map(({ name: n, envVar: e }) => ({ name: n, envVar: e })), { name: cred, envVar }];
+    const credentials = [...ownCredentials(w).filter((c) => c.name !== cred), { name: cred, envVar }];
     void setup(name, { credentials }, `Attaching ${cred}…`, `${cred} attached as ${envVar}`);
   },
   detachCredential(name, cred) {
     const w = wbOf(name);
     if (!w) return;
-    const credentials = w.credentials.filter((c) => c.name !== cred).map(({ name: n, envVar: e }) => ({ name: n, envVar: e }));
+    const added = w.credentials.find((c) => c.name === cred && c.addedBy === "request");
+    if (added?.requestId) { void revoke(name, added.requestId, cred); return; }
+    const credentials = ownCredentials(w).filter((c) => c.name !== cred);
     void setup(name, { credentials }, `Detaching ${cred}…`, `${cred} detached`);
   },
   renameCredentialEnv(name, cred, envVar) {
     const w = wbOf(name);
     if (!w) return;
-    const credentials = w.credentials.map((c) => ({ name: c.name, envVar: c.name === cred ? envVar : c.envVar }));
+    if (w.credentials.some((c) => c.name === cred && c.addedBy === "request")) {
+      say("Approved through a request: its variable can't be renamed");
+      return;
+    }
+    const credentials = ownCredentials(w).map((c) => ({ name: c.name, envVar: c.name === cred ? envVar : c.envVar }));
     void setup(name, { credentials }, `Renaming…`, `${cred} is now ${envVar}`);
   },
   addRule(host, tier, note) {
@@ -229,7 +253,21 @@ const liveActions: Partial<typeof actions> = {
     void tick();
     return () => { stop = true; if (timer) clearTimeout(timer); };
   },
-  decide: notLive("Agent requests (Phase 4)"),
+  decide(id, d) {
+    const r = getState().requests.find((x) => x.id === id);
+    if (!r) return;
+    const note = d.approve ? "Approved" : "Denied";
+    void act(d.approve ? "Approving…" : "Denying…",
+      () => api<{ applied: string }>("POST", `/api/workbenches/${enc(r.workbench)}/requests/${enc(id)}/decision`, d),
+      ({ applied }) => (d.approve && applied === "next-run" ? `${note}; applies when the run resumes` : note));
+  },
+  revoke(workbench, requestId) {
+    void revoke(workbench, requestId, "Access");
+  },
+  setNotify(action) {
+    const done = { on: "Notifications on", off: "Notifications off", "new-topic": "New topic: subscribe to it again", test: "Test sent" }[action];
+    void act(action === "test" ? "Sending…" : undefined, () => api("POST", "/api/notify", { action }), () => done);
+  },
   decideDeployment: notLive("Deployments (Phase 6)"),
   completeLogin: notLive("Interactive workbenches (Phase 6)"),
   tick: () => {},

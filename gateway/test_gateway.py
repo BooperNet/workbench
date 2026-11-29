@@ -432,6 +432,192 @@ class Multi(Base):
         self.assertEqual(nodes, {"PR_kwDOabcdefgh", "R_kgDOxyz12345"})
 
 
+class Expiry(Base):
+    def doc(self, until, **after):
+        base = {"workbench": "t", "mode": "enforce", "secrets": []}
+        return {**base, "allow": ["a.example.com", "temp.example.com"], "until": until,
+                "agent": {"run": "r1"}, "after": {**base, "allow": ["a.example.com"], **after}}
+
+    def load(self, doc):
+        with open(self.policy, "w") as f:
+            json.dump(doc, f)
+        self.addon.reload(force=True)
+
+    def test_in_force_then_expires_without_a_push(self):
+        self.load(self.doc(time.time() + 0.2))
+        self.assertTrue(self.addon.policy.host_allowed("temp.example.com"))
+        time.sleep(0.25)
+        self.addon.reload(force=True)
+        self.assertFalse(self.addon.policy.host_allowed("temp.example.com"))
+        self.assertTrue(self.addon.policy.host_allowed("a.example.com"))
+        self.assertEqual(self.addon.policy.agent["run"], "r1")
+
+    def test_already_expired_when_loaded(self):
+        # For example the host's copy after a restart.
+        self.load(self.doc(time.time() - 100))
+        self.assertFalse(self.addon.policy.host_allowed("temp.example.com"))
+
+    def test_expires_when_the_file_is_gone_or_bad(self):
+        for breakage in ("gone", "bad"):
+            self.load(self.doc(time.time() + 0.2))
+            self.assertTrue(self.addon.policy.host_allowed("temp.example.com"))
+            if breakage == "gone":
+                os.unlink(self.policy)
+            else:
+                with open(self.policy, "w") as f:
+                    f.write("{not json")
+            time.sleep(0.25)
+            self.addon.reload(force=True)
+            self.assertFalse(self.addon.policy.host_allowed("temp.example.com"), breakage)
+            self.assertTrue(self.addon.policy.host_allowed("a.example.com"), breakage)
+
+    def test_policy_with_bad_successor_is_rejected(self):
+        self.load(self.doc(time.time() + 100, mode="nonsense"))
+        self.assertFalse(self.addon.policy.host_allowed("temp.example.com"))
+        self.assertTrue(self.addon.policy.host_allowed("api.anthropic.com"))
+
+    def test_chain_skips_to_the_current_step(self):
+        doc = {"until": 10, "after": {"until": 20, "after": {"allow": ["c"]}, "allow": ["b"]},
+               "allow": ["a"], "agent": {"run": "r"}}
+        self.assertEqual(gw.current_policy(doc, 5)["allow"], ["a"])
+        self.assertEqual(gw.current_policy(doc, 10)["allow"], ["b"])
+        self.assertEqual(gw.current_policy(doc, 25), {"allow": ["c"], "agent": {"run": "r"}})
+
+
+class Requests(Base):
+    async def rpc(self, method, params=None, **over):
+        msg = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}, **over}
+        return await self.post(json.dumps(msg).encode())
+
+    async def post(self, body, method="POST", path="/mcp"):
+        f = tflow.tflow()
+        f.request.scheme, f.request.host, f.request.port = "http", "workbench.internal", 80
+        f.request.method, f.request.path = method, path
+        f.request.headers["host"] = "workbench.internal"
+        f.request.content = body
+        await self.addon.request(f)
+        self.assertIsNotNone(f.response)  # never forwarded
+        return f.response
+
+    async def tool(self, tool, **args):
+        r = json.loads((await self.rpc("tools/call", {"name": tool, "arguments": args})).content)
+        return r["result"]["content"][0]["text"], r["result"]["isError"]
+
+    def entries(self, name="requests.jsonl"):
+        path = os.path.join(self.dir.name, name)
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [json.loads(x) for x in f]
+
+    async def test_handshake(self):
+        r = json.loads((await self.rpc("initialize", {"protocolVersion": "2025-06-18"})).content)
+        self.assertEqual(r["result"]["protocolVersion"], "2025-06-18")
+        r = json.loads((await self.rpc("initialize", {"protocolVersion": "1999-01-01"})).content)
+        self.assertIn(r["result"]["protocolVersion"], gw.AgentApi.__init__.__globals__["PROTOCOLS"])
+        note = await self.post(b'{"jsonrpc":"2.0","method":"notifications/initialized"}')
+        self.assertEqual((note.status_code, note.content), (202, b""))
+        tools = json.loads((await self.rpc("tools/list")).content)["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], [
+            "request_egress", "request_secret", "request_repo", "check_requests", "report_status"])
+
+    async def test_bad_http(self):
+        self.assertEqual((await self.post(b"", method="GET")).status_code, 405)
+        self.assertEqual((await self.post(b"{}", path="/other")).status_code, 404)
+        self.assertEqual((await self.post(b"nope")).status_code, 400)
+        self.assertEqual((await self.post(b"[" * 60000)).status_code, 400)
+        self.assertEqual((await self.post(b"[]")).status_code, 400)
+        self.assertEqual((await self.post(b"x" * 70000)).status_code, 413)
+
+    async def test_answered_locally_in_log_mode(self):
+        write_policy(self.policy, mode="log")
+        self.addon.reload(force=True)
+        self.assertEqual((await self.post(b"", method="GET")).status_code, 405)
+
+    async def test_request_recorded_with_run_and_cleaned(self):
+        write_policy(self.policy, agent={"run": "r9"})
+        self.addon.reload(force=True)
+        text, err = await self.tool("request_egress", domain="Example.ORG.",
+                                    reason="need\x1b[31m it\u202e now")
+        self.assertFalse(err)
+        [e] = self.entries()
+        self.assertEqual((e["kind"], e["domain"], e["run"]), ("egress", "example.org", "r9"))
+        self.assertEqual(e["reason"], "need[31m it now")
+        self.assertIn(e["id"], text)
+        self.assertRegex(e["id"], r"^rq-[0-9a-f]{8}$")
+        # It asks; it doesn't grant.
+        self.assertFalse(self.addon.policy.host_allowed("example.org"))
+
+    async def test_duplicates_are_not_recorded_twice(self):
+        await self.tool("request_egress", domain="example.org", reason="a")
+        text, err = await self.tool("request_egress", domain="example.org", reason="b")
+        self.assertFalse(err)
+        self.assertIn("Already requested", text)
+        self.assertEqual(len(self.entries()), 1)
+
+    async def test_allowed_host_needs_no_request(self):
+        text, _ = await self.tool("request_egress", domain="api.anthropic.com", reason="x")
+        self.assertIn("already allowed", text)
+        self.assertEqual(self.entries(), [])
+
+    async def test_bad_input_refused(self):
+        for domain in ("https://example.org", "example.org:22", "1.2.3.4", "*.com", "*",
+                       "host.containers.internal", "workbench.internal", "x.local",
+                       "workbench-control", "", 7):
+            _, err = await self.tool("request_egress", domain=domain, reason="x")
+            self.assertTrue(err, domain)
+        for args in ({"name": "Bad Name", "scope": "s"}, {"name": "github", "scope": "s"},
+                     {"name": "ok-name", "scope": ""}):
+            self.assertTrue((await self.tool("request_secret", reason="x", **args))[1], args)
+        for args in ({"repo": "nope", "permission": "read"}, {"repo": "o/r", "permission": "admin"},
+                     {"repo": "--x/../y", "permission": "read"}):
+            self.assertTrue((await self.tool("request_repo", reason="x", **args))[1], args)
+        self.assertTrue((await self.tool("request_egress", domain="a.example.org",
+                                         reason="y" * 1001))[1])
+        self.assertTrue((await self.tool("request_egress", domain="a.example.org",
+                                         reason="x", approve=True))[1])
+        self.assertTrue((await self.tool("decide", id="rq-00000000"))[1])
+        self.assertEqual(self.entries(), [])
+
+    async def test_pending_cap_frees_up_when_decided(self):
+        for i in range(10):
+            self.assertFalse((await self.tool("request_egress", domain=f"h{i}.example.org",
+                                              reason="x"))[1])
+        self.assertTrue((await self.tool("request_egress", domain="more.example.org",
+                                         reason="x"))[1])
+        first = self.entries()[0]["id"]
+        write_policy(self.policy, agent={"closed": [first]})
+        self.addon.reload(force=True)
+        self.assertFalse((await self.tool("request_egress", domain="more.example.org",
+                                          reason="x"))[1])
+
+    async def test_check_requests(self):
+        write_policy(self.policy, agent={"run": "r1"})
+        self.addon.reload(force=True)
+        await self.tool("request_egress", domain="example.org", reason="x")
+        await self.tool("request_secret", name="sentry-api", scope="read", reason="x")
+        a, b = [e["id"] for e in self.entries()]
+        write_policy(self.policy, agent={"run": "r1", "decisions": {
+            a: {"state": "denied", "note": "use the mirror"},
+            b: {"state": "approved", "granted": "the variable SENTRY_API"}}})
+        self.addon.reload(force=True)
+        for _ in range(2):
+            rows = json.loads((await self.tool("check_requests"))[0])
+        self.assertEqual([r["state"] for r in rows], ["denied", "approved"])
+        self.assertEqual(rows[0]["note"], "use the mirror")
+        self.assertIn("resumes", rows[1]["info"])
+        self.assertEqual([e["id"] for e in self.entries() if e["event"] == "seen"], [a, b])
+        # Another run doesn't see them.
+        write_policy(self.policy, agent={"run": "r2"})
+        self.addon.reload(force=True)
+        self.assertEqual((await self.tool("check_requests"))[0], "No requests in this run.")
+
+    async def test_status(self):
+        self.assertFalse((await self.tool("report_status", state="working", summary="tests"))[1])
+        self.assertTrue((await self.tool("report_status", state="root", summary="x"))[1])
+        self.assertEqual([e["summary"] for e in self.entries("status.jsonl")], ["tests"])
+
+
 class AppJwt(unittest.TestCase):
     def test_jwt_signature_verifies(self):
         from cryptography.hazmat.primitives import hashes, serialization

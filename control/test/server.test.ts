@@ -40,7 +40,7 @@ function setup() {
   const cfg: Config = {
     host: "127.0.0.1", port: 0, publicOrigin: ORIGIN, devOrigins: [], auth: { mode: "dev", email: "me@x" },
     webRoot: join(home, "no-web"), wbHome: home, dataDir: join(home, "control"), wbCommand: ["python3", "wb"],
-    podman: "podman", github: {},
+    podman: "podman", github: {}, ntfyServer: "https://ntfy.example",
   };
   const control = new Control(cfg, exec, new GitHub({}, cfg.dataDir));
   return { cfg, control, calls, home };

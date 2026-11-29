@@ -18,6 +18,13 @@ workbenches through this CLI and shares $WB_HOME with it:
   rules.json         network rules (base: every workbench; library: opt-in)
   credentials.json   stored credentials' metadata (values: Podman secrets)
   workbenches/<name>/workbench.json, gateway/policy.json, ca/, logs/, runs/
+  workbenches/<name>/logs/requests.jsonl   agents' access requests (gateway writes)
+  workbenches/<name>/requests.json         the user's decisions on them
+
+Approved requests are *additions* on top of a workbench's setup. Each has its
+own expiry (a time, the end of a run, or never), so editing the setup never
+changes them. The gateway enforces times itself (`until`/`after` in its
+policy); `wb sweep` cleans up after them and after runs that ended.
 """
 
 from __future__ import annotations
@@ -38,8 +45,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 WB_HOME = Path(os.environ.get("WB_HOME", Path.home() / ".local/share/boopernet-workbench"))
 CONFIG_PATH = WB_HOME / "config.json"
 
-WORKBENCH_IMAGE = "localhost/boopernet-workbench:latest"
-GATEWAY_IMAGE = "localhost/boopernet-wb-gateway:latest"
+# Overridable to try out images without replacing the ones in use.
+WORKBENCH_IMAGE = os.environ.get("WB_WORKBENCH_IMAGE", "localhost/boopernet-workbench:latest")
+GATEWAY_IMAGE = os.environ.get("WB_GATEWAY_IMAGE", "localhost/boopernet-wb-gateway:latest")
 LABEL = "dev.boopernet.workbench"
 
 PLACEHOLDER = "wb-placeholder-github"
@@ -209,6 +217,7 @@ def normalize_wb(wb: dict, cfg: dict) -> dict:
     wb["repos"] = [g["repo"] for g in wb["grants"]]
     wb.setdefault("credentials", [])
     wb.setdefault("allow", [])
+    wb.setdefault("additions", [])
     return wb
 
 
@@ -242,6 +251,194 @@ def token_groups(grants: list[dict]) -> list[dict]:
         groups.setdefault(key, {"repositories": [], "permissions": perms})
         groups[key]["repositories"].append(g["repo"].split("/", 1)[1])
     return list(groups.values())
+
+
+# --------------------------------------------------------------------------
+# additions (approved requests) and the requests themselves
+
+RANK = {"none": 0, "read": 1, "write": 2}
+EXPIRY_HOURS = {"1h": 1, "24h": 24, "7d": 168}
+EXPIRIES = ("run", *EXPIRY_HOURS, "never")
+REQUEST_ID_RE = re.compile(r"^rq-[0-9a-f]{8}$")
+MAX_ADDITIONS = 40
+MAX_NOTE = 1000
+
+
+def parse_ts(ts: str) -> float:
+    return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+
+
+def iso(t: float) -> str:
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def active_additions(wb: dict, now: float | None = None) -> list[dict]:
+    """Additions in force: not expired, and for a run only while it is current."""
+    now = time.time() if now is None else now
+    return [a for a in wb.get("additions", [])
+            if (not a.get("expires") or parse_ts(a["expires"]) > now)
+            and (not a.get("run") or a["run"] == wb.get("active_run"))]
+
+
+def effective(wb: dict, now: float | None = None) -> dict:
+    """The workbench with its additions merged in (a copy, never saved)."""
+    out = {**wb, "additions": [], "allow": list(wb.get("allow", [])),
+           "grants": [dict(g) for g in wb.get("grants", [])],
+           "credentials": list(wb.get("credentials", []))}
+    for a in active_additions(wb, now):
+        if a["kind"] == "egress":
+            if a["host"] not in out["allow"]:
+                out["allow"].append(a["host"])
+        elif a["kind"] == "secret":
+            # The setup wins if it has since taken the credential or variable.
+            if not any(b["name"] == a["name"] or b["envVar"] == a["envVar"]
+                       for b in out["credentials"]):
+                out["credentials"].append({"name": a["name"], "envVar": a["envVar"]})
+        elif a["kind"] == "repo":
+            have = next((g for g in out["grants"]
+                         if g["repo"].lower() == a["grant"]["repo"].lower()), None)
+            if have is None:
+                out["grants"].append(dict(a["grant"]))
+            else:
+                for k in SCOPES:
+                    have[k] = max(have[k], a["grant"][k], key=RANK.__getitem__)
+    out["repos"] = [g["repo"] for g in out["grants"]]
+    return out
+
+
+def decisions_path(name: str) -> Path:
+    return wb_dir(name) / "requests.json"
+
+
+def load_decisions(name: str) -> dict[str, dict]:
+    p = decisions_path(name)
+    return read_json(p) if p.exists() else {}
+
+
+def load_requests(name: str) -> list[dict]:
+    """Agents' requests merged with the user's decisions, oldest first."""
+    path = wb_dir(name) / "logs" / "requests.jsonl"
+    if not path.exists():
+        return []
+    decided, rows, seen = load_decisions(name), [], set()
+    for line in path.read_text().splitlines():
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(e, dict) or not REQUEST_ID_RE.match(str(e.get("id", ""))):
+            continue
+        if e.get("event") == "seen":
+            seen.add(e["id"])
+        elif e.get("event") == "request" and e.get("kind") in ("egress", "secret", "repo"):
+            rows.append(e)
+    for r in rows:
+        d = decided.get(r["id"], {})
+        r["state"] = d.get("state", "pending")
+        # The agent already knows what check_requests told it, unless the
+        # access only arrives with the next round.
+        told = r["id"] in seen and (r["state"] != "approved" or r["kind"] == "egress")
+        r["delivered"] = bool(d.get("delivered")) or told
+        r["decided"] = d
+    return rows
+
+
+def thread_status(name: str) -> dict[str, str]:
+    """Latest round's status per run thread (keyed by its first round's id)."""
+    root = wb_dir(name) / "runs"
+    out: dict[str, str] = {}
+    for d in sorted(root.iterdir()) if root.exists() else []:
+        if (d / "run.json").exists():
+            meta = read_json(d / "run.json")
+            out[meta.get("workdir_run", meta["id"])] = meta.get("status", "unknown")
+    return out
+
+
+def run_over(status: dict[str, str], run: str | None) -> bool:
+    return run is not None and status.get(run) not in ("running", "blocked")
+
+
+def host_within(host: str, pattern: str) -> bool:
+    """host is the pattern or narrower, by the gateway's rules.
+
+    ``*.example.com`` covers strict subdomains only, so ``example.com`` would
+    be a different host, not a narrower one.
+    """
+    if host == pattern:
+        return True
+    return pattern.startswith("*.") and host.removeprefix("*.").endswith(pattern[1:])
+
+
+def request_target(r: dict) -> str:
+    if r["kind"] == "egress":
+        return f"network access to {r['domain']}"
+    if r["kind"] == "secret":
+        return f"credential {r['name']}"
+    return f"{r['permission']} access to {r['repo']}"
+
+
+def decision_message(requests: list[dict]) -> str:
+    """What the agent is told about decisions when its run resumes."""
+    lines = ["The user decided on your access requests:"]
+    for r in requests:
+        d = r["decided"]
+        line = f"- {r['id']}, {request_target(r)}: {r['state']}"
+        if r["state"] == "approved":
+            if d.get("granted"):
+                line += f" as {d['granted']}"
+            line += {"run": ", for this run", "never": ""}.get(
+                d.get("expiry", ""), f", until {d.get('expires')}")
+            if r["kind"] == "repo":
+                line += " (cloned next to your checkout if it wasn't there)"
+        if d.get("note"):
+            line += f". Note from the user: {d['note']}"
+        lines.append(line)
+    lines.append("Continue the task. Don't work around a denied request. If you still can't "
+                 "finish, end with BLOCKED and say what you need.")
+    return "\n".join(lines)
+
+
+def make_addition(cfg: dict, wb: dict, req: dict, decision: dict) -> tuple[dict, str]:
+    """Validate an approval and build its addition: (addition, what was granted).
+
+    Everything is checked again here, whatever the gateway and UI checked:
+    an approval can only be the request or narrower, and always has an expiry.
+    """
+    narrowed = decision.get("narrowed")
+    expiry = decision.get("expiry")
+    if expiry not in EXPIRIES:
+        raise WbError(f"an approval needs an expiry: {', '.join(EXPIRIES)}")
+    add: dict = {"id": req["id"], "kind": req["kind"], "created": now_iso()}
+    if expiry == "run":
+        if not req.get("run"):
+            raise WbError("this request isn't from a run; pick another expiry")
+        add["run"] = req["run"]
+    elif expiry in EXPIRY_HOURS:
+        add["expires"] = iso(time.time() + EXPIRY_HOURS[expiry] * 3600)
+    if req["kind"] == "egress":
+        host = validate_host(str(narrowed or req["domain"]))
+        if not host_within(host, validate_host(req["domain"])):
+            raise WbError(f"{host} is not {req['domain']} or narrower")
+        add["host"] = granted = host
+    elif req["kind"] == "secret":
+        if narrowed:
+            raise WbError("a credential can't be narrowed here; store a narrower one")
+        creds, current = load_creds(), effective(wb)["credentials"]
+        if any(b["name"] == req["name"] for b in current):
+            raise WbError(f"{req['name']} is already attached")
+        binding = validate_bindings([*current, {"name": req["name"]}], creds)[-1]
+        add.update(binding)
+        granted = f"the variable {binding['envVar']}"
+    else:
+        perm = narrowed or req["permission"]
+        if perm not in ("read", "write") or RANK[perm] > RANK[req["permission"]]:
+            raise WbError(f"permission must be {req['permission']} or narrower")
+        add["grant"] = validate_grant({
+            "repo": req["repo"], "contents": perm, "pullRequests": perm, "issues": perm,
+            "actions": "read", "checks": "read"})
+        check_owner({**wb, "repos": [*effective(wb)["repos"], req["repo"]]})
+        granted = perm
+    return add, granted
 
 
 # --------------------------------------------------------------------------
@@ -299,7 +496,7 @@ def bound_creds(wb: dict, delivery: str | None = None) -> list[tuple[dict, dict]
     """(binding, credential) pairs for a workbench, skipping deleted ones."""
     creds = load_creds()
     out = []
-    for b in wb.get("credentials", []):
+    for b in effective(wb)["credentials"]:
         c = creds.get(b["name"])
         if c and (delivery is None or c["delivery"] == delivery):
             out.append((b, c))
@@ -339,6 +536,29 @@ def validate_host(h: str) -> str:
 
 
 def build_policy(cfg: dict, wb: dict) -> dict:
+    """The gateway's policy, with the ones that replace it as access expires."""
+    policy = policy_at(cfg, wb, time.time())
+    decided = load_decisions(wb["name"])
+    recent = sorted(decided.items(), key=lambda kv: kv[1].get("decidedAt", ""))[-100:]
+    policy["agent"] = {
+        "run": wb.get("active_run"),
+        "closed": sorted(decided),
+        "decisions": {i: {k: d[k] for k in ("state", "granted", "expires", "note") if d.get(k)}
+                      for i, d in recent},
+    }
+    return policy
+
+
+def policy_at(cfg: dict, wb: dict, now: float) -> dict:
+    policy = plain_policy(cfg, effective(wb, now))
+    ends = [parse_ts(a["expires"]) for a in active_additions(wb, now) if a.get("expires")]
+    if ends:
+        policy["until"] = min(ends)
+        policy["after"] = policy_at(cfg, wb, min(ends))
+    return policy
+
+
+def plain_policy(cfg: dict, wb: dict) -> dict:
     # Exposed credentials' hosts are allowed too (injected ones are bound,
     # which allows them in the gateway).
     exposed = {h for _, c in bound_creds(wb, "exposed") for h in c.get("hosts", [])}
@@ -412,6 +632,7 @@ def hardening() -> list[str]:
 
 
 def workbench_env(cfg: dict, wb: dict, mode: str) -> list[str]:
+    wb = effective(wb)
     proxy = "http://gateway:8080"
     env = {
         "WORKBENCH_MODE": mode,
@@ -590,6 +811,8 @@ def summarize_stream(lines: list[str]) -> dict:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if ev.get("type") == "workbench" and ev.get("error"):
+            summary["detail"] = str(ev.get("msg", ""))[:500]
         if ev.get("type") == "system" and ev.get("subtype") == "init":
             summary["session_id"] = ev.get("session_id")
             summary["model"] = ev.get("model")
@@ -657,7 +880,17 @@ def start_run(cfg: dict, wb: dict, run_id: str, cmd: list[str], meta: dict,
             raise WbError(f"{c['Names'][0]} is still running; wait or `wb stop {n}`")
     need_secret(SECRET_CLAUDE)
     ensure_networks(n)
+    # Access approved for one run only applies while that run is current:
+    # switch before the gateway or the run's container starts.
+    root = meta.get("workdir_run", run_id)
+    if wb.get("active_run") != root:
+        wb["active_run"] = root
+        save_wb(wb)
+        write_policy(cfg, wb)
+        time.sleep(1.1)  # a running gateway re-reads its policy within a second
     start_gateway(cfg, wb)
+    # Checkouts of runs that can still be resumed are not pruned.
+    keep = [r for r, st in thread_status(n).items() if st in ("running", "blocked")]
     # Keep the newest finished run containers only (their logs are on the host).
     old = sorted(run_containers(n), key=lambda c: c.get("Created", 0))
     for c in old[: max(0, len(old) - cfg["runs_keep"] + 1)]:
@@ -676,7 +909,7 @@ def start_run(cfg: dict, wb: dict, run_id: str, cmd: list[str], meta: dict,
            "--network", f"wb-{n}",
            "--secret", f"{SECRET_CLAUDE},type=env,target=CLAUDE_CODE_OAUTH_TOKEN",
            *workbench_mounts(wb), *workbench_env(cfg, wb, "run"),
-           "-e", f"WB_RUN_ID={meta.get('workdir_run', run_id)}",
+           "-e", f"WB_RUN_ID={root}", "-e", f"WB_KEEP_RUNS={' '.join(keep)}",
            *[a for k, v in (env or {}).items() for a in ("-e", f"{k}={v}")],
            *(["-e", f"WB_MODEL={wb['model']}"] if wb.get("model") else []),
            WORKBENCH_IMAGE, *cmd)
@@ -832,10 +1065,14 @@ def apply_spec(cfg: dict, wb: dict, spec: dict) -> dict:
         wb["credentials"] = validate_bindings(spec["credentials"], load_creds())
     if "logOnly" in spec:
         wb["log_only"] = bool(spec["logOnly"])
-    if wb.get("github") == "app" and len({r.split("/")[0].lower() for r in wb["repos"]}) > 1:
-        raise WbError("with a GitHub App, all repos must belong to the App installation's owner")
+    check_owner(wb)
     build_policy(cfg, wb)  # validates the result
     return wb
+
+
+def check_owner(wb: dict) -> None:
+    if wb.get("github") == "app" and len({r.split("/")[0].lower() for r in wb["repos"]}) > 1:
+        raise WbError("with a GitHub App, all repos must belong to the App installation's owner")
 
 
 def cmd_create(args: argparse.Namespace) -> None:
@@ -969,6 +1206,98 @@ def cmd_apply(args: argparse.Namespace) -> None:
     print(json.dumps(out) if args.json else "\n".join(f"{k}: {v}" for k, v in out.items()))
 
 
+def cmd_requests(args: argparse.Namespace) -> None:
+    load_wb(args.name)
+    rows = load_requests(args.name)
+    if args.json:
+        print(json.dumps(rows))
+        return
+    for r in rows:
+        print(f"{r['id']}  {r['state']:9} {request_target(r)}  (run {r.get('run') or '-'})")
+        print(f"    agent says: {' '.join(str(r.get('reason', '')).split())[:200]}")
+    if not rows:
+        print("no requests")
+
+
+def cmd_decide(args: argparse.Namespace) -> None:
+    """Record the user's decision on a request and apply it."""
+    cfg = load_config()
+    wb = load_wb(args.name)
+    req = next((r for r in load_requests(args.name) if r["id"] == args.id), None)
+    if req is None:
+        raise WbError(f"no request {args.id}")
+    if req["state"] != "pending":
+        raise WbError(f"{args.id} is already {req['state']}")
+    decision = read_spec("-")
+    if not isinstance(decision.get("approve"), bool):
+        raise WbError("decision needs approve: true or false")
+    note = str(decision.get("note") or "").strip()[:MAX_NOTE]
+    record: dict = {"state": "approved" if decision["approve"] else "denied",
+                    "decidedAt": now_iso(), "approve": decision["approve"],
+                    **({"note": note} if note else {})}
+    if decision["approve"]:
+        if run_over(thread_status(args.name), req.get("run")):
+            raise WbError("the run that asked has ended")
+        if len(wb["additions"]) >= MAX_ADDITIONS:
+            raise WbError(f"{args.name} already has {MAX_ADDITIONS} approved additions; "
+                          "revoke some first")
+        add, granted = make_addition(cfg, wb, req, decision)
+        wb["additions"].append(add)
+        build_policy(cfg, wb)  # validates the result before anything is saved
+        record.update(granted=granted, expiry=decision["expiry"])
+        if decision.get("narrowed"):
+            record["narrowed"] = str(decision["narrowed"])
+        if add.get("expires"):
+            record["expires"] = add["expires"]
+        save_wb(wb)
+    write_json(decisions_path(args.name), {**load_decisions(args.name), args.id: record})
+    applied = apply_live(cfg, wb)
+    print(json.dumps({"id": args.id, **record, "applied": applied}))
+
+
+def cmd_revoke(args: argparse.Namespace) -> None:
+    """Take back access that was approved through a request."""
+    cfg = load_config()
+    wb = load_wb(args.name)
+    kept = [a for a in wb["additions"] if a["id"] != args.id]
+    if len(kept) == len(wb["additions"]):
+        raise WbError(f"{args.name} has no approved access from {args.id}")
+    wb["additions"] = kept
+    save_wb(wb)
+    print(json.dumps({"id": args.id, "applied": apply_live(cfg, wb)}))
+
+
+def cmd_sweep(args: argparse.Namespace) -> None:
+    """Drop additions that expired or whose run ended; close moot requests."""
+    cfg = load_config()
+    root = WB_HOME / "workbenches"
+    names = args.names or (sorted(p.name for p in root.iterdir() if (p / "workbench.json").exists())
+                           if root.exists() else [])
+    out = {}
+    for n in names:
+        wb = load_wb(n)
+        status, now = thread_status(n), time.time()
+        removed = [a for a in wb["additions"]
+                   if (a.get("expires") and parse_ts(a["expires"]) <= now)
+                   or run_over(status, a.get("run"))]
+        closed = [r["id"] for r in load_requests(n)
+                  if r["state"] == "pending" and run_over(status, r.get("run"))]
+        if not removed and not closed:
+            continue
+        if closed:
+            mark = {"state": "expired", "decidedAt": now_iso(), "delivered": True}
+            write_json(decisions_path(n), {**load_decisions(n), **{i: mark for i in closed}})
+        if removed:
+            wb["additions"] = [a for a in wb["additions"] if a not in removed]
+            save_wb(wb)
+        out[n] = {"removed": [a["id"] for a in removed], "expired": closed}
+        try:
+            out[n]["applied"] = apply_live(cfg, wb)
+        except WbError as e:
+            out[n]["error"] = str(e)
+    print(json.dumps(out))
+
+
 def cmd_cred(args: argparse.Namespace) -> None:
     creds = load_creds()
     if args.action == "ls":
@@ -1017,10 +1346,13 @@ def cmd_cred(args: argparse.Namespace) -> None:
         if not (d / "workbench.json").exists():
             continue
         w = load_wb(d.name)
-        if not any(b["name"] == name for b in w["credentials"]):
+        if not any(b["name"] == name for b in
+                   [*w["credentials"], *(a for a in w["additions"] if a["kind"] == "secret")]):
             continue
         if args.action == "rm":
             w["credentials"] = [b for b in w["credentials"] if b["name"] != name]
+            w["additions"] = [a for a in w["additions"]
+                              if a["kind"] != "secret" or a["name"] != name]
             save_wb(w)
         users.append(d.name)
         try:
@@ -1092,6 +1424,13 @@ def cmd_resume(args: argparse.Namespace) -> None:
         message = sys.stdin.read().strip()
     else:
         message = " ".join(args.message)
+    root = prev.get("workdir_run", prev["id"])
+    # Whatever the reason for resuming, tell the agent about new decisions.
+    news = [r for r in load_requests(wb["name"])
+            if r.get("run") == root and r["state"] != "pending" and not r["delivered"]]
+    if args.decisions and not news:
+        raise WbError("no new decisions for this run")
+    message = "\n\n".join(filter(None, [message, decision_message(news) if news else ""]))
     message = message or "The user has answered. Continue the task."
     run_id = new_run_id()
     meta = start_run(cfg, wb, run_id,
@@ -1099,7 +1438,12 @@ def cmd_resume(args: argparse.Namespace) -> None:
                      {"kind": "resume", "repo": prev["repo"], "issue": prev.get("issue"),
                       "issue_title": prev.get("issue_title"), "started_by": "user",
                       "message": message[:2000],
-                      "resumes": prev["id"], "workdir_run": prev.get("workdir_run", prev["id"])})
+                      "resumes": prev["id"], "workdir_run": root})
+    if news:
+        decided = load_decisions(wb["name"])
+        for r in news:
+            decided[r["id"]]["delivered"] = True
+        write_json(decisions_path(wb["name"]), decided)
     if args.json:
         print(json.dumps(meta))
         return
@@ -1346,7 +1690,30 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("-d", "--detach", action="store_true")
     s.add_argument("--json", action="store_true", help="print the run as JSON (implies -d)")
     s.add_argument("--stdin", action="store_true", help="read the message from stdin")
+    s.add_argument("--decisions", action="store_true",
+                   help="only resume if there are new decisions on the run's requests")
     s.set_defaults(func=cmd_resume)
+
+    s = sub.add_parser("requests", help="list agents' access requests")
+    s.add_argument("name")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_requests)
+
+    s = sub.add_parser("decide", help="approve or deny a request (decision JSON on stdin)",
+                       description='Reads {"approve": bool, "expiry": "run|1h|24h|7d|never", '
+                                   '"narrowed": "...", "note": "..."} from stdin.')
+    s.add_argument("name")
+    s.add_argument("id")
+    s.set_defaults(func=cmd_decide)
+
+    s = sub.add_parser("revoke", help="take back access approved through a request")
+    s.add_argument("name")
+    s.add_argument("id")
+    s.set_defaults(func=cmd_revoke)
+
+    s = sub.add_parser("sweep", help="clean up expired access and requests of ended runs")
+    s.add_argument("names", nargs="*", help="default: every workbench")
+    s.set_defaults(func=cmd_sweep)
 
     s = sub.add_parser("runs", help="list runs and their outcomes")
     s.add_argument("name")

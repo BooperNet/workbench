@@ -148,6 +148,20 @@ function Overview({ w, runs, current }: { w: Workbench; runs: Run[]; current?: R
           <p className="fine">{tokenGroups(w.grants).length} installation token{tokenGroups(w.grants).length > 1 ? "s" : ""}: one per distinct permission set, picked by the gateway per request.</p>
         )}
       </Section>
+      {(w.additions ?? []).length > 0 && (
+        <Section title="Approved requests" count={w.additions!.length}>
+          <ul className="list">
+            {w.additions!.map((a) => (
+              <li key={a.requestId} className="list-row">
+                <span className="grow"><span className="mono host">{a.what}</span>
+                  <span className="tiny muted">{a.untilRun ? "until its run ends" : a.expires ? `expires ${relTime(a.expires)}` : "no expiry"}</span></span>
+                <button className="btn" onClick={() => actions.revoke(w.name, a.requestId)}>Revoke</button>
+              </li>
+            ))}
+          </ul>
+          <p className="fine">Added on top of the setup. Connections that are already open aren't cut when access ends.</p>
+        </Section>
+      )}
       <Section title="Credentials">
         <KeyVal items={[
           ["GitHub", w.github === "app" ? "App installation token, these repos only, refreshed hourly"

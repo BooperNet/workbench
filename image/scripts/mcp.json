@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "workbench": { "type": "http", "url": "http://workbench.internal/mcp" }
+  }
+}

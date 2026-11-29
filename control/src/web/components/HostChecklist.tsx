@@ -51,6 +51,7 @@ export function HostChecklist({ selected, recommended = [], extra = [], locked =
                     {via && <span className="accent-text">via credential {via} · </span>}
                     {recommended.includes(host) && <span className="accent-text">recommended by plan · </span>}
                     {entry?.addedBy === "request" && "approved request · "}
+                    {entry?.untilRun && <span className="warn-text">until its run ends · </span>}
                     {entry?.expires && <span className="warn-text">expires {relTime(entry.expires)} · </span>}
                     {r ? <>{r.source}{users.length > 0 && ` · used by ${users.join(", ")}`}{r.lastUsed && ` · ${relTime(r.lastUsed)}`}</>
                       : extra.includes(host) ? "new" : ""}

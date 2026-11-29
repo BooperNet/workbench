@@ -22,6 +22,8 @@ function EventRow({ e }: { e: RunEvent }) {
         <li className={`ev ev-res ${e.ok ? "ok" : "bad"}`}><span className="ev-t" />
           <span className="mono">{e.ok ? "✓" : "✗"} {e.summary}</span></li>
       );
+    case "status":
+      return <li className="ev ev-text"><span className="ev-t">{clock(e.t)}</span><p>Agent status ({e.state}): {e.summary}</p></li>;
     case "gateway":
       return (
         <li className={`ev ev-gw gw-${e.action}`}><span className="ev-t">{clock(e.t)}</span>

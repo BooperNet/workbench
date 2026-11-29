@@ -79,6 +79,7 @@ function CredentialRow({ c, binding, recommended, others, onToggle, onEnv }: {
           <span className="tiny muted">
             {c.usedBy.length ? `used by ${c.usedBy.join(", ")}` : "not used yet"}{c.lastUsed && ` · ${relTime(c.lastUsed)}`}
             {binding?.addedBy === "request" && " · approved request"}
+            {binding?.untilRun && " · until its run ends"}
             {binding?.expires && ` · expires ${relTime(binding.expires)}`}
           </span>
         </span>

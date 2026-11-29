@@ -58,6 +58,26 @@ export interface CredentialBinding {
   addedBy: "user" | "request" | "plan";
   requestId?: string;
   expires?: Iso;
+  /** Set when the access ends with this run. */
+  untilRun?: string;
+}
+
+/** Access approved through a request, on top of a workbench's setup. */
+export interface Addition {
+  requestId: string;
+  kind: RequestKind;
+  /** The host, "NAME (credential)", or "owner/name (permission)". */
+  what: string;
+  expires?: Iso;
+  untilRun?: string;
+}
+
+/** Push notifications. The topic is a secret: whoever has it can read them. */
+export interface NotifyInfo {
+  enabled: boolean;
+  server: string;
+  topic?: string;
+  error?: string;
 }
 
 /** What a workbench is created with; plans can recommend one. */
@@ -103,6 +123,11 @@ export interface Workbench {
   github: GithubAuth;
   /** Extra hosts on top of the shared base allowlist. */
   allow: AllowEntry[];
+  /**
+   * Approved requests in force. Hosts and credentials also show up in
+   * `allow` and `credentials` (addedBy "request"); `grants` is the setup only.
+   */
+  additions?: Addition[];
   logOnly: boolean;
   gateway: "running" | "stopped" | "missing";
   memoryMb: number;
@@ -117,6 +142,7 @@ export interface AllowEntry {
   addedBy: "user" | "request";
   requestId?: string;
   expires?: Iso;
+  untilRun?: string;
 }
 
 export type RunStatus = "queued" | "running" | "pr-opened" | "blocked" | "failed" | "done" | "stopped";
@@ -166,6 +192,7 @@ export type RunEvent =
   | { t: Iso; type: "text"; text: string }
   | { t: Iso; type: "tool"; name: string; arg: string }
   | { t: Iso; type: "tool_result"; ok: boolean; summary: string }
+  | { t: Iso; type: "status"; state: string; summary: string }
   | { t: Iso; type: "gateway"; action: "deny" | "inject"; host: string; path?: string; why?: string }
   | { t: Iso; type: "result"; status: RunStatus; text: string };
 
@@ -210,7 +237,7 @@ export type Expiry = "run" | "1h" | "24h" | "7d" | "never";
 
 export interface Decision {
   approve: boolean;
-  /** Narrowed value, if approved with changes (host, scope or permission). */
+  /** Narrowed value, if approved with changes (host or permission). */
   narrowed?: string;
   expiry?: Expiry;
   note?: string;

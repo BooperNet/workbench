@@ -5,12 +5,13 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
-  AuditEntry, Credential, EgressEntry, ManagedRepo, NetworkRule, PullRequest, Run, RunEvent, Workbench, WorkbenchSpec,
+  AgentRequest, AuditEntry, Credential, Decision, EgressEntry, ManagedRepo, NetworkRule, NotifyInfo, PullRequest, Run, RunEvent, Workbench, WorkbenchSpec,
 } from "../shared/types.ts";
 import type { Config } from "./config.ts";
 import { CommandError, Locks, wbError, type Exec } from "./exec.ts";
 import type { GitHub, OpenIssue } from "./github.ts";
-import { LABEL, StateReader, gatewayEvents, parseContainers, parseStream, readAudit, readJson, threadRun, toRun, type Container } from "./state.ts";
+import { Notifier } from "./notify.ts";
+import { LABEL, REQUEST_RE, StateReader, gatewayEvents, parseContainers, parseStream, readAudit, readJson, threadRun, toRun, type Container } from "./state.ts";
 
 export const NAME_RE = /^[a-z][a-z0-9-]{0,19}$/;
 export const CRED_RE = /^[a-z][a-z0-9-]{1,39}$/;
@@ -23,6 +24,8 @@ export interface Snapshot {
   me: { email: string; github?: string; canConnect: boolean };
   workbenches: Workbench[];
   runs: Run[];
+  requests: AgentRequest[];
+  notify: NotifyInfo;
   credentials: Credential[];
   rules: NetworkRule[];
   repos: ManagedRepo[];
@@ -42,6 +45,10 @@ export interface CredentialInput {
   scope: string;
 }
 
+/** Resuming after a decision is retried on the next ticks, this many times. */
+const MAX_RESUME_TRIES = 5;
+const MAX_KNOWN = 2000;
+
 function memMb(v: unknown, fallback: number): number {
   const m = /^(\d+)([mg])$/i.exec(String(v ?? ""));
   if (!m) return fallback;
@@ -55,12 +62,17 @@ export class Control {
   private cfg: Config;
   private exec: Exec;
   readonly github: GitHub;
+  readonly notifier: Notifier;
+  private ticking = false;
+  /** Failed automatic resumes, by the blocked round's id. */
+  private resumeFailures = new Map<string, { tries: number; error: string; workbench: string }>();
 
-  constructor(cfg: Config, exec: Exec, github: GitHub) {
+  constructor(cfg: Config, exec: Exec, github: GitHub, notifier = new Notifier(cfg.dataDir, cfg.ntfyServer)) {
     this.cfg = cfg;
     this.exec = exec;
     this.github = github;
     this.state = new StateReader(cfg.wbHome);
+    this.notifier = notifier;
     mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
   }
 
@@ -156,12 +168,20 @@ export class Control {
     } else {
       errors.push("GitHub App is not configured: repositories and PRs are unavailable");
     }
+    for (const f of this.resumeFailures.values()) {
+      if (f.tries >= MAX_RESUME_TRIES) errors.push(`${f.workbench}: could not resume the run after your decision (${f.error}). Resume it by hand.`);
+    }
+    const requests = workbenches.flatMap((w) => this.state.requests(w.name))
+      .map(({ delivered: _, ...r }) => r as AgentRequest)
+      .sort((a, b) => b.created.localeCompare(a.created)).slice(0, 200);
     const egress = workbenches.flatMap((w) => this.state.egress(w.name, 200)).sort((a, b) => b.ts.localeCompare(a.ts)).slice(0, 400);
     return {
       live: true,
       me: { email, github: this.github.connected(email), canConnect: this.github.canConnect },
       workbenches,
       runs,
+      requests,
+      notify: this.notifier.info(),
       credentials: this.state.credentials(workbenches),
       rules: this.rules(),
       repos,
@@ -188,6 +208,7 @@ export class Control {
       }
     }
     const egress = this.state.egress(wb, 2000);
+    const reports = this.state.statusEvents(wb, rounds[0]!.id);
     const events: RunEvent[] = [];
     for (const raw of rounds) {
       const round = toRun(raw);
@@ -201,7 +222,11 @@ export class Control {
       const lines = live.get(raw.id) ?? (existsSync(path) ? readFileSync(path, "utf8").split("\n") : []);
       const own = parseStream(lines, round.started);
       // Gateway decisions during the round, before its result (streams have no timestamps).
-      const gw = gatewayEvents(egress, round.started, round.finished);
+      const end = round.finished ? Date.parse(round.finished) + 1000 : Infinity;
+      const gw = [
+        ...gatewayEvents(egress, round.started, round.finished),
+        ...reports.filter((e) => Date.parse(e.t) >= Date.parse(round.started) - 1000 && Date.parse(e.t) <= end),
+      ].sort((a, b) => Date.parse(a.t) - Date.parse(b.t));
       const result = own.findIndex((e) => e.type === "result");
       if (result >= 0) own.splice(result, 0, ...gw); else own.push(...gw);
       events.push(...own);
@@ -312,6 +337,153 @@ export class Control {
     this.audit("stopped run", `${name} · ${runId}`);
   }
 
+  // --- agent requests -------------------------------------------------------
+
+  /** wb checks the decision again and applies it; see `wb decide`. */
+  async decide(name: string, id: string, d: Decision): Promise<{ applied: string }> {
+    this.getWorkbench(name, []);
+    const find = () => (REQUEST_RE.test(id) ? this.state.requests(name).find((r) => r.id === id) : undefined);
+    const req = find();
+    if (!req) throw new CommandError("no such request", 404);
+    if (d.approve && req.kind === "repo") await this.checkRepos([req.repo]);
+    this.announce(); // the audit log has the request before the decision
+    // Same lock as sweeps and runs, so nothing changes the workbench meanwhile.
+    const out = await this.locks.run(`wb:${name}`, () =>
+      this.wbJson<{ granted?: string; applied: string }>(["decide", name, id], JSON.stringify(d)));
+    const asked = describeRequest(req);
+    const verb = !d.approve ? "denied" : d.narrowed ? "approved with changes" : "approved";
+    this.audit(`${verb} ${req.kind}`, `${asked} for ${name}`,
+      [out.granted && `granted: ${out.granted}`, d.approve && `expires: ${d.expiry}`, appliedNote(out.applied), d.note]
+        .filter(Boolean).join("; ") || undefined);
+    if (d.approve && req.kind === "egress") await this.ensureLibraryRule(out.granted ?? req.domain, "approved request");
+    void this.tick();
+    return { applied: out.applied };
+  }
+
+  async revoke(name: string, id: string): Promise<string> {
+    this.getWorkbench(name, []);
+    if (!REQUEST_RE.test(id)) throw new CommandError("no such request", 404);
+    const what = this.state.workbench(name, [], 0)?.additions?.find((a) => a.requestId === id)?.what;
+    const out = await this.locks.run(`wb:${name}`, () => this.wbJson<{ applied: string }>(["revoke", name, id]));
+    this.audit("revoked approved access", `${what ?? id} for ${name}`, appliedNote(out.applied));
+    return out.applied;
+  }
+
+  /** Background work: clean up, record and announce new events, resume runs. */
+  async tick(): Promise<void> {
+    if (this.ticking) return;
+    this.ticking = true;
+    try {
+      const containers = await this.containers();
+      await this.collectFinished(containers);
+      await this.sweep();
+      this.announce();
+      for (const name of this.state.workbenchNames()) {
+        await this.resumeDecided(name, containers).catch((e) => logError("resume after decision", e));
+      }
+      await this.notifier.flush();
+    } catch (e) {
+      logError("tick", e);
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  private async sweep(): Promise<void> {
+    for (const name of this.state.workbenchNames()) {
+      if (!this.state.hasAdditions(name) && !this.state.requests(name).some((r) => r.state === "pending")) continue;
+      const before = this.state.workbench(name, [], 0)?.additions ?? [];
+      try {
+        const out = await this.locks.run(`wb:${name}`, () =>
+          this.wbJson<Record<string, { removed: string[]; expired: string[]; error?: string }>>(["sweep", name]));
+        const r = out[name];
+        for (const id of r?.removed ?? []) {
+          this.audit("access expired", `${before.find((a) => a.requestId === id)?.what ?? id} for ${name}`, undefined, "control plane");
+        }
+        for (const id of r?.expired ?? []) this.audit("closed request", `${id} for ${name}`, "its run ended", "control plane");
+        if (r?.error) logError("sweep", new Error(r.error));
+      } catch (e) {
+        logError("sweep", e);
+      }
+    }
+  }
+
+  /** A run's requests that are still open, and decisions it hasn't been told. */
+  private waiting(name: string, root: string) {
+    const mine = this.state.requests(name).filter((r) => r.runId === root);
+    return {
+      pending: mine.filter((r) => r.state === "pending").length,
+      news: mine.filter((r) => r.state !== "pending" && !r.delivered).length,
+    };
+  }
+
+  /** Resume the latest run if it is blocked and all its requests are decided. */
+  private async resumeDecided(name: string, containers: Container[]): Promise<void> {
+    const w = this.state.workbench(name, containers, 0);
+    // A stopped workbench stays stopped; a running one finishes first.
+    if (!w || w.mode !== "headless" || w.gateway !== "running" || w.currentRunId) return;
+    for (const rounds of this.state.threads(name)) {
+      const last = rounds[rounds.length - 1]!;
+      if (last.status !== "blocked") continue;
+      const { pending, news } = this.waiting(name, rounds[0]!.id);
+      if (pending || !news) continue;
+      const failed = this.resumeFailures.get(last.id);
+      if (failed && failed.tries >= MAX_RESUME_TRIES) continue;
+      try {
+        await this.locks.run(`wb:${name}`, async () => {
+          // The user may have answered it while we waited for the lock.
+          const now = this.state.thread(name, last.id);
+          if (now?.[now.length - 1]?.id !== last.id) return;
+          await this.wbJson(["resume", name, last.id, "--json", "--decisions"]);
+          this.audit("resumed run", `${name} · ${rounds[0]!.id}`, "all its requests were decided", "control plane");
+        });
+        this.resumeFailures.delete(last.id);
+      } catch (e) {
+        this.resumeFailures.set(last.id, { tries: (failed?.tries ?? 0) + 1, error: (e as Error).message, workbench: name });
+        throw e;
+      }
+      return; // one run at a time per workbench
+    }
+  }
+
+  /** Audit and announce requests and blocked runs not seen before. */
+  private announce(): void {
+    const path = join(this.cfg.dataDir, "known-events.json");
+    // On the very first start, existing blocked runs aren't news.
+    const first = !existsSync(path);
+    const order = readJson<string[]>(path, []);
+    const known = new Set(order);
+    const fresh: string[] = [];
+    const isNew = (key: string) => {
+      if (known.has(key)) return false;
+      known.add(key);
+      fresh.push(key);
+      return true;
+    };
+    for (const name of this.state.workbenchNames()) {
+      for (const r of this.state.requests(name)) {
+        if (!isNew(`${name}/${r.id}`)) continue;
+        this.audit(`requested ${r.kind}`, describeRequest(r), undefined, `agent:${name}`);
+        if (r.state === "pending") this.notifier.add(name, r.kind);
+      }
+      for (const rounds of this.state.threads(name)) {
+        const last = rounds[rounds.length - 1]!;
+        if (last.status !== "blocked") continue;
+        // Waiting on requests (already announced) or about to resume.
+        const { pending, news } = this.waiting(name, rounds[0]!.id);
+        const stuck = (this.resumeFailures.get(last.id)?.tries ?? 0) >= MAX_RESUME_TRIES;
+        if (pending || (news && !stuck)) continue;
+        if (isNew(`${name}/blocked/${last.id}`) && !first) this.notifier.add(name, "blocked");
+      }
+    }
+    if (fresh.length || first) writeFileSync(path, JSON.stringify([...order, ...fresh].slice(-MAX_KNOWN)), { mode: 0o600 });
+  }
+
+  setNotify(action: "on" | "off" | "new-topic"): void {
+    this.notifier.set(action);
+    this.audit({ on: "turned on notifications", off: "turned off notifications", "new-topic": "changed the notification topic" }[action], "ntfy");
+  }
+
   private findRun(name: string, id: string): Run {
     const t = this.state.thread(name, id);
     if (!t) throw new CommandError("run did not start", 500);
@@ -358,8 +530,11 @@ export class Control {
       const wasBase = rule.tier === "base";
       this.saveRules(rules.map((r) => (r.host === host ? { ...r, host: to, tier: patch.tier ?? r.tier, note: patch.note ?? r.note } : r)));
       // Rename in allowlists; base -> library can keep it on everywhere.
+      // The setup's own hosts only: approved requests keep their expiry, and
+      // an approval for one host is never carried over to another.
       for (const w of this.workbenches([])) {
-        const hosts = w.allow.map((a) => a.host);
+        if (to !== host) await this.revokeHost(w, host);
+        const hosts = setupHosts(w);
         let next = hosts.map((h) => (h === host ? to : h));
         if (wasBase && patch.tier === "library" && keepOn && !next.includes(to)) next = [...next, to];
         if (next.join() !== hosts.join()) await this.locks.run(`wb:${w.name}`, () => this.wb(["set", w.name, "--spec", "-"], JSON.stringify({ hosts: next })));
@@ -379,20 +554,29 @@ export class Control {
       for (const w of this.workbenches([])) {
         if (!w.allow.some((a) => a.host === host)) continue;
         users.push(w.name);
-        await this.locks.run(`wb:${w.name}`, () => this.wb(["set", w.name, "--spec", "-"], JSON.stringify({ hosts: w.allow.map((a) => a.host).filter((h) => h !== host) })));
+        await this.revokeHost(w, host);
+        const hosts = setupHosts(w);
+        if (!hosts.includes(host)) continue;
+        await this.locks.run(`wb:${w.name}`, () => this.wb(["set", w.name, "--spec", "-"], JSON.stringify({ hosts: hosts.filter((h) => h !== host) })));
       }
       await this.applyAll();
     });
     this.audit("deleted network rule", host, users.length ? `removed from ${users.join(", ")}` : undefined);
   }
 
-  /** A host typed into a workbench's checklist joins the library. */
-  async ensureLibraryRule(host: string): Promise<void> {
+  private async revokeHost(w: Workbench, host: string): Promise<void> {
+    for (const a of w.additions ?? []) {
+      if (a.kind === "egress" && a.what === host) await this.revoke(w.name, a.requestId);
+    }
+  }
+
+  /** A host typed into a workbench's checklist, or approved, joins the library. */
+  async ensureLibraryRule(host: string, source: NetworkRule["source"] = "added by you"): Promise<void> {
     host = normHost(host);
     await this.locks.run("rules", async () => {
       const rules = this.rules();
       if (rules.some((r) => r.host === host)) return;
-      this.saveRules([...rules, { host, tier: "library", source: "added by you", created: new Date().toISOString() }]);
+      this.saveRules([...rules, { host, tier: "library", source, created: new Date().toISOString() }]);
     });
   }
 
@@ -464,6 +648,20 @@ export class Control {
     }
     return `Requested changes on ${target}`;
   }
+}
+
+/** Hosts in the setup itself, without approved requests. */
+function setupHosts(w: Workbench): string[] {
+  return w.allow.filter((a) => a.addedBy === "user").map((a) => a.host);
+}
+
+function describeRequest(r: AgentRequest): string {
+  if (r.kind === "egress") return r.domain;
+  return r.kind === "secret" ? r.name : `${r.repo} (${r.permission})`;
+}
+
+function logError(what: string, e: unknown): void {
+  console.error(JSON.stringify({ level: 40, msg: `${what} failed`, error: (e as Error).message }));
 }
 
 export function normHost(h: string): string {

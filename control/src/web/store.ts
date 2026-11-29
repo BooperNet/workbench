@@ -4,7 +4,7 @@
 // and swaps in actions that call the API (see live.ts).
 import { useRef, useSyncExternalStore } from "react";
 import type {
-  AgentRequest, AllowEntry, AuditEntry, Credential, CredentialBinding, Decision, IssueContent, ManagedRepo, NetworkRule,
+  AgentRequest, AllowEntry, AuditEntry, Credential, CredentialBinding, Decision, IssueContent, ManagedRepo, NetworkRule, NotifyInfo,
   PlanIssue, UnplannedIssue, WorkbenchSpec, Deployment, EgressEntry, Plan, PullRequest,
   RepoGrant, Run, RunEvent, UsageReading, Workbench, WorkbenchMode, GithubAuth,
 } from "../shared/types";
@@ -29,6 +29,8 @@ export interface State {
   repos: ManagedRepo[];
   /** Open issues per repo (loaded on demand when live). */
   openIssues: Record<string, { number: number; title: string }[]>;
+  /** Push notifications (live only). */
+  notify?: NotifyInfo;
   /** Set when the page talks to a real control plane. */
   live?: LiveInfo;
   toast?: { id: number; text: string };
@@ -205,6 +207,12 @@ export const actions = {
   decide(id: string, d: Decision) {
     set(applyDecision(state, id, d));
   },
+
+  /** Take back access approved through a request (live only). */
+  revoke(_workbench: string, _requestId: string) {},
+
+  /** Push notification settings (live only). */
+  setNotify(_action: "on" | "off" | "new-topic" | "test") {},
 
   reviewPr(repo: string, number: number, kind: "approve" | "merge" | "send-back", comment?: string) {
     const pr = state.pulls.find((p) => p.repo === repo && p.number === number);

@@ -18,6 +18,10 @@ cache can serve stale content to a long-running process for several seconds.
   distinct permission set); the token is picked by the repository a request
   targets: REST and git paths, and for GraphQL the owner/name variables,
   literal ``repository(...)`` calls, or node IDs resolved through the API.
+- Temporary access ends here, not only in the control plane: a policy with
+  ``until`` carries the policy that replaces it then (``after``).
+- ``http://workbench.internal/mcp`` is answered by the gateway itself: agents
+  ask for access there (see agent_api.py).
 - Every decision is appended to ``/logs/egress.jsonl``.
 
 The workbench never sees real credentials. Secret sources are files mounted
@@ -42,6 +46,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from mitmproxy import ctx, http, tls
+
+from agent_api import AGENT_HOST, AgentApi
 
 log = logging.getLogger(__name__)
 
@@ -292,6 +298,8 @@ class Policy:
     connect_ports: list[int] = field(default_factory=lambda: [443])
     http_ports: list[int] = field(default_factory=lambda: [80])
     secrets: list[Secret] = field(default_factory=list)
+    # For the request API: {"run": id, "decisions": {id: {...}}, "closed": [ids]}
+    agent: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Policy":
@@ -325,6 +333,7 @@ class Policy:
             connect_ports=[int(p) for p in d.get("connect_ports", [443])],
             http_ports=[int(p) for p in d.get("http_ports", [80])],
             secrets=secrets,
+            agent=dict(d.get("agent") or {}),
         )
 
     def secret_for(self, host: str) -> Secret | None:
@@ -344,6 +353,14 @@ class Policy:
         if is_ip(host):
             return host in self.allow
         return any(host_matches(host, p) for p in self.allow)
+
+
+def current_policy(doc: dict[str, Any], now: float | None = None) -> dict[str, Any]:
+    """The policy in force now: follows ``after`` past each expired ``until``."""
+    now = time.time() if now is None else now
+    while doc.get("until") is not None and now >= float(doc["until"]):
+        doc = {"agent": doc.get("agent"), **doc["after"]}
+    return doc
 
 
 GITHUB_GIT_PATH = re.compile(
@@ -477,7 +494,8 @@ def contains_placeholder(value: str, placeholder: str) -> bool:
 def deny(flow: http.HTTPFlow, status: int, reason: str) -> None:
     msg = (
         f"workbench gateway: {reason}\n"
-        "Ask the user for access instead of working around this block.\n"
+        "Ask the user for access (for a host: the request_egress tool) instead of "
+        "working around this block.\n"
     )
     flow.response = http.Response.make(
         status, msg.encode(), {"Content-Type": "text/plain; charset=utf-8",
@@ -492,7 +510,9 @@ class Gateway:
         self.seed_path = SEED_POLICY
         self.log_path = DEFAULT_LOG
         self._policy_raw: bytes | None = None
+        self._policy_doc: dict[str, Any] = {}  # the last good one, for its expiry
         self._policy_checked = 0.0
+        self.agent_api = AgentApi(os.path.dirname(DEFAULT_LOG))
         self._log_lock = threading.Lock()
         self._node_repo: dict[str, str | None] = {}
         self.resolve_node = graphql_node_repo  # replaced in tests
@@ -508,6 +528,7 @@ class Gateway:
     def configure(self, updated: set[str]) -> None:
         if "gateway_log" in updated:
             self.log_path = ctx.options.gateway_log
+            self.agent_api.log_dir = os.path.dirname(self.log_path)
         if "gateway_policy_seed" in updated:
             self.seed_path = ctx.options.gateway_policy_seed
         if "gateway_policy" in updated or "gateway_policy_seed" in updated:
@@ -530,6 +551,7 @@ class Gateway:
         if not force and now - self._policy_checked < 1.0:
             return
         self._policy_checked = now
+        raw = self._policy_raw
         try:
             try:
                 with open(self.policy_path, "rb") as f:
@@ -539,17 +561,29 @@ class Gateway:
                     raw = f.read()
         except OSError as e:
             log.warning(f"policy unreadable, keeping the current one: {e}")
-            return
-        if raw == self._policy_raw:
-            return
-        try:
-            new = Policy.from_dict(json.loads(raw))
-        except (ValueError, KeyError, TypeError) as e:
-            log.error(f"invalid policy, keeping the current one: {e}")
+        if raw is not None and raw != self._policy_raw:
             self._policy_raw = raw
-            return
-        self.policy = new
-        self._policy_raw = raw
+            try:
+                self._use(json.loads(raw))
+                return
+            except (ValueError, KeyError, TypeError, AttributeError) as e:
+                log.error(f"invalid policy, keeping the current one: {e}")
+        # Expiry applies to the policy in force, even if a newer one is bad.
+        until = self._policy_doc.get("until")
+        if until is not None and time.time() >= float(until):
+            try:
+                self._use(self._policy_doc)
+            except (ValueError, KeyError, TypeError, AttributeError) as e:
+                log.error(f"policy expired and its successor is invalid, denying all: {e}")
+                self.policy, self._policy_doc = Policy(), {}
+
+    def _use(self, doc: dict[str, Any]) -> None:
+        doc = current_policy(doc)
+        new = Policy.from_dict(doc)
+        if doc.get("until") is not None:
+            float(doc["until"])
+            Policy.from_dict(doc["after"])  # reject a policy that can't expire cleanly
+        self.policy, self._policy_doc = new, doc
         self.record({"event": "policy_loaded", "mode": new.mode,
                      "allow": new.allow, "secrets": [s.name for s in new.secrets]})
 
@@ -599,6 +633,16 @@ class Gateway:
         path_only = req.path.split("?", 1)[0]
         base = {"event": "request", "method": req.method, "host": host,
                 "port": req.port, "path": path_only, "scheme": req.scheme}
+
+        if host == AGENT_HOST:
+            # Answered here in every mode, never forwarded.
+            body = None if req.stream else req.get_content(strict=False)
+            status, answer = self.agent_api.handle(
+                req.method, req.path, body, self.policy.agent, self.policy.host_allowed)
+            flow.response = http.Response.make(
+                status, json.dumps(answer).encode() if answer is not None else b"",
+                {"Content-Type": "application/json"} if answer is not None else {})
+            return
 
         if req.scheme == "http":
             if self.policy.mode != "log" and req.port not in self.policy.http_ports:
