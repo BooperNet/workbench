@@ -124,7 +124,7 @@ const CHANGED = "it has changed on GitHub since you opened it; look at it again"
 
 export class PlanOps {
   private d: OpsDeps;
-  private unplannedCache?: { at: number; issues: OpenIssueData[] };
+  private unplannedCache?: { at: number; issues: Promise<OpenIssueData[]> };
 
   constructor(deps: OpsDeps) { this.d = deps; }
 
@@ -149,9 +149,11 @@ export class PlanOps {
   private issueView(p: StoredPlan, i: PlanIssueData): IssueView {
     const r = p.records[i.ref];
     const content = contentOf(i);
+    const status = statusOf(i, r, this.d.userLogin);
+    const tooBig = status.state === "ready" ? this.d.plans.tooBig(i.estimate) : undefined;
     return {
       ref: i.ref, repo: i.repo, number: i.number, ...content, priority: i.priority,
-      ...statusOf(i, r, this.d.userLogin), approval: approvalOf(i, r), approved: r?.approved, hash: contentHash(content),
+      ...(tooBig ? { state: "waiting" as const, why: tooBig } : status), approval: approvalOf(i, r), approved: r?.approved, hash: contentHash(content),
       origin: this.d.actor(i.author, i.created, i.repo, i.number),
       lastEdit: i.edited ? this.d.actor(i.editor ?? "", i.edited, i.repo, i.number) : undefined,
       attempt: r?.attempt, pr: r?.attempt?.runId ? this.d.prOf(r.attempt.workbench, r.attempt.runId) : undefined,
@@ -174,11 +176,12 @@ export class PlanOps {
       if (!data) return []; // its issues would look unplanned
       for (const i of data.issues) planned.add(key(i));
     }
-    if (!this.unplannedCache || Date.now() - this.unplannedCache.at > maxAgeMs) {
-      const lists = await Promise.all((await this.d.repos()).map((r) => this.d.github.openIssues(r)));
-      this.unplannedCache = { at: Date.now(), issues: lists.flat() };
+    if (!this.unplannedCache || Date.now() - this.unplannedCache.at >= maxAgeMs) {
+      // Failures are kept as well: the page asks every few seconds.
+      const issues = this.d.repos().then((repos) => Promise.all(repos.map((r) => this.d.github.openIssues(r)))).then((l) => l.flat());
+      this.unplannedCache = { at: Date.now(), issues };
     }
-    return this.unplannedCache.issues.filter((i) => !planned.has(key(i))).map((i) => ({
+    return (await this.unplannedCache.issues).filter((i) => !planned.has(key(i))).map((i) => ({
       ref: `${i.repo}#${i.number}`, repo: i.repo, number: i.number, title: i.title, body: i.body, labels: i.labels,
       origin: this.d.actor(i.author, i.created, i.repo, i.number), hash: textHash(i.title, i.body),
     })).sort((a, b) => b.origin.at.localeCompare(a.origin.at));
@@ -279,6 +282,15 @@ export class PlanOps {
     if (!workbench) return;
     this.d.plans.unlink(id);
     this.d.audit("unlinked workbench from plan", `${workbench} from ${this.title(id)}`);
+  }
+
+  /** The workbench keeps its setup. GitHub isn't changed. */
+  removePlan(id: string): void {
+    const title = this.title(id);
+    const { workbench, parent } = this.d.plans.get(id);
+    this.d.plans.remove(id);
+    this.unplannedCache = undefined;
+    this.d.audit("removed plan", title, `${parent.repo}#${parent.number}${workbench ? `, ${workbench} is standalone now` : ""}; nothing changed on GitHub`);
   }
 
   setScheduler(id: string, scheduler: "running" | "paused"): void {

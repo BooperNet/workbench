@@ -90,6 +90,12 @@ won't start: without it, issues could run again.
   cautious guesses; change them under **Plans → Usage settings**.
 - **A plan pauses** when a finished run went over its estimate, a run couldn't
   be started, or its workbench is unlinked or destroyed.
+- **An issue that can never fit** above your reserve is skipped, and the plan
+  shows why, so it doesn't hold up the ones behind it.
+- **Removing a plan** (plan settings) changes nothing on GitHub. Past runs are
+  remembered, so its issues don't run again by themselves in another plan.
+  Remove a plan before or after deleting its Project: until then, it shows an
+  error and the Unplanned list can stay empty.
 - **Setup:** a linked workbench gets its setup from its plan, and plan issues
   can only be run from the plan. Which agent edited an issue is a best guess
   from the gateway logs; it's shown as just "agent" if it isn't clear.

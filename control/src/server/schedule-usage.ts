@@ -59,6 +59,21 @@ export function quotaNeed(estimate: number, factor: number, tokensPerPct: number
   return (estimate * factor) / tokensPerPct;
 }
 
+/**
+ * Why a run with this estimate can't start however empty the windows are, or
+ * undefined. Such an issue must not hold up the ones behind it.
+ */
+export function neverFits(estimate: number, s: QuotaSettings, factor: number): string | undefined {
+  for (const name of WINDOWS) {
+    const need = quotaNeed(estimate, factor, s.tokensPerPct[name]);
+    const most = 100 - s.reservePct[name];
+    if (need > most) {
+      return `It needs about ${Math.ceil(need)}% of the ${name === "five_hour" ? "5-hour" : "weekly"} window, more than the ${most}% above your reserve. Split it or change the usage settings.`;
+    }
+  }
+  return undefined;
+}
+
 export interface QuotaResult {
   ok: boolean;
   why?: string;
@@ -72,7 +87,7 @@ export function quotaCheck(r: Reading | undefined, estimate: number, s: QuotaSet
   if (problem === "limited") return { ok: false, why: "Claude's usage limit is reached.", retryAt: nextReset(r!, now) };
   if (problem) return { ok: false, why: `The usage reading is ${problem}.` };
   if (!(estimate > 0) || !Number.isFinite(estimate) || !(factor >= 1)) return { ok: false, why: "It has no usable estimate." };
-  const tight: { why: string; resetsAt: number; never: boolean }[] = [];
+  const tight: { why: string; resetsAt: number }[] = [];
   for (const name of WINDOWS) {
     const perPct = s.tokensPerPct[name];
     const reserve = s.reservePct[name];
@@ -82,18 +97,15 @@ export function quotaCheck(r: Reading | undefined, estimate: number, s: QuotaSet
     const free = 100 - reserve - w.used * 100;
     if (need > free) {
       const label = name === "five_hour" ? "5-hour" : "weekly";
-      const never = need > 100 - reserve;
       tight.push({
-        never, resetsAt: Date.parse(w.resetsAt),
-        why: never
-          ? `It needs about ${Math.ceil(need)}% of the ${label} window, more than the ${100 - reserve}% above your reserve. Split it or change the usage settings.`
-          : `It needs about ${Math.ceil(need)}% of the ${label} window, and ${Math.max(0, Math.floor(free))}% is free above your reserve.`,
+        resetsAt: Date.parse(w.resetsAt),
+        why: `It needs about ${Math.ceil(need)}% of the ${label} window, and ${Math.max(0, Math.floor(free))}% is free above your reserve.`,
       });
     }
   }
   if (!tight.length) return { ok: true };
-  const never = tight.find((t) => t.never);
-  if (never) return { ok: false, why: never.why };
+  const never = neverFits(estimate, s, factor);
+  if (never) return { ok: false, why: never };
   // Every window that's too full has to reset first.
   const last = tight.reduce((a, b) => (b.resetsAt > a.resetsAt ? b : a));
   return { ok: false, why: last.why, retryAt: last.resetsAt };

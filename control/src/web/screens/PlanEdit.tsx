@@ -144,6 +144,7 @@ function PlanSettingsForm({ plan }: { plan: Plan }) {
   const [base, setBase] = useState({ title: plan.title, body: plan.body, hash: plan.hash });
   const stale = plan.hash !== base.hash;
   const live = isLive();
+  const [confirm, setConfirm] = useState(false);
   const saved = plan.recommended ?? EMPTY;
   const [spec, setSpecState] = useState<WorkbenchSpec>({ logOnly: false, ...saved });
   const setSpec = (f: (s: WorkbenchSpec) => WorkbenchSpec) => setSpecState(f);
@@ -218,6 +219,21 @@ function PlanSettingsForm({ plan }: { plan: Plan }) {
           {plan.scheduler === "running"
             ? <button className="btn" onClick={() => actions.setScheduler(plan.id, "paused")}><Icon name="pause" size={15} /> Pause</button>
             : <button className="btn primary" onClick={() => actions.setScheduler(plan.id, "running")}><Icon name="play" size={15} /> Resume</button>}
+        </div>
+      </Section>
+
+      <Section title="Remove">
+        <p className="muted small">Removes the plan from the control panel. Its issues and Project on GitHub stay as they are, linked workbenches keep their setup, and issues that have already run won't run again by themselves.</p>
+        <div className="actions">
+          {confirm ? (
+            <>
+              <button type="button" className="btn" onClick={() => setConfirm(false)}>Cancel</button>
+              <button type="button" className="btn danger" onClick={async () => {
+                if (await actions.removePlan(plan.id)) go({ name: "plans" });
+                else setConfirm(false);
+              }}>Yes, remove this plan</button>
+            </>
+          ) : <button type="button" className="btn danger" onClick={() => setConfirm(true)}>Remove plan…</button>}
         </div>
       </Section>
     </div>

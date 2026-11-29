@@ -137,12 +137,13 @@ export interface PlanQueue {
  * The one issue to start next, or undefined. There is one scheduled run at a
  * time across all plans. Whether it fits is checked afterwards; if it doesn't,
  * nothing else starts instead, or small issues could hold up a big one forever.
+ * `skip` is for issues that could never start, so waiting for them is no use.
  */
-export function pickNext(plans: PlanQueue[], userLogin: string): { plan: string; issue: QueueIssue } | undefined {
+export function pickNext(plans: PlanQueue[], userLogin: string, skip: (i: QueueIssue) => boolean = () => false): { plan: string; issue: QueueIssue } | undefined {
   const active = plans.some((p) => Object.values(p.records).some((r) => r.attempt?.outcome === "starting" || r.attempt?.outcome === "running"));
   if (active || !userLogin) return undefined;
   const ready = plans.flatMap((p, order) => (!p.running || !p.available ? [] : p.issues
-    .filter((i) => statusOf(i, p.records[i.ref], userLogin).state === "ready")
+    .filter((i) => statusOf(i, p.records[i.ref], userLogin).state === "ready" && !skip(i))
     .map((issue) => ({ plan: p.id, order, issue }))));
   ready.sort((a, b) => a.issue.priority.localeCompare(b.issue.priority) || a.order - b.order
     || a.issue.position - b.issue.position || a.issue.ref.localeCompare(b.issue.ref));

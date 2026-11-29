@@ -324,6 +324,9 @@ const liveActions: Partial<typeof actions> = {
     void act("Saving…", () => api("PATCH", `/api/plans/${enc(id)}`, { title: patch.title ?? plan.title, body: patch.body ?? plan.body, hash }),
       () => "Plan saved to GitHub");
   },
+  async removePlan(id) {
+    return !!(await act("Removing the plan…", () => api("DELETE", `/api/plans/${enc(id)}`), () => "Plan removed; nothing changed on GitHub"));
+  },
   updatePlanSetup(id, spec) {
     void act("Saving the setup…", () => api("PUT", `/api/plans/${enc(id)}/setup`, spec), () => "Setup saved and applied");
   },

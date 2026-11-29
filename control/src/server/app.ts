@@ -246,6 +246,10 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
     await ops.editPlan(req.userEmail, params(req).id!, p(PlanBodies.edit, req.body));
     return { ok: true };
   });
+  app.delete("/api/plans/:id", async (req) => {
+    ops.removePlan(params(req).id!);
+    return { ok: true };
+  });
   app.put("/api/plans/:id/setup", async (req) => {
     await ops.setSetup(params(req).id!, p(spec, req.body));
     return { ok: true };

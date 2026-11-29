@@ -654,6 +654,17 @@ export const actions = {
     set(toast(next, "Plan saved"));
   },
 
+  /** Forget a plan; nothing changes on GitHub. False if it wasn't removed. */
+  removePlan(planId: string): Maybe<boolean> {
+    const plan = state.plans.find((p) => p.id === planId);
+    const next = {
+      ...state, plans: state.plans.filter((p) => p.id !== planId),
+      workbenches: state.workbenches.map((w) => (w.plan === planId ? { ...w, plan: undefined } : w)),
+    };
+    set(toast(withAudit(next, "you", "removed plan", plan?.title ?? planId), "Plan removed"));
+    return true;
+  },
+
   /** Live only: the open Projects, for new plans. */
   loadProjects() {},
 

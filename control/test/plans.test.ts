@@ -216,6 +216,8 @@ describe("crashes", () => {
     w.startError = "timed out";
     await plans.schedule();
     expect(outcome(A)).toBe("running");
+    expect(plans.get(id)).toMatchObject({ scheduler: "running" });
+    expect(plans.get(id).note).toBeUndefined();
   });
 
   it("doesn't let a run whose record is gone block the queue", async () => {
@@ -299,6 +301,36 @@ describe("usage", () => {
     expect(w.started).toHaveLength(2);
   });
 
+  it("counts a run that was sent back once, and pauses for it once", async () => {
+    const { w, plans, id, end } = await ready(A);
+    const history = () => JSON.parse(readFileSync(join(w.dir, "plans.json"), "utf8")).history;
+    await plans.schedule();
+    end("pr-opened", 6000);
+    await plans.schedule();
+    expect(plans.get(id).scheduler).toBe("paused");
+    plans.setScheduler(id, "running");
+    end("running", 6000);
+    await plans.schedule();
+    end("pr-opened", 7000);
+    await plans.schedule();
+    expect(history()).toEqual([{ estimate: 5000, actual: 6000 }]);
+    expect(plans.get(id)).toMatchObject({ scheduler: "running", records: { [A]: { attempt: { actual: 7000 } } } });
+  });
+
+  it("isn't held up, or made to check usage, by an issue that can never fit", async () => {
+    const s = setup();
+    s.w.issues[0]!.estimate = 150_000;
+    const { id } = s.plans.add(NEW);
+    await s.plans.approve(id, A, hash(s.w.issues[0]!));
+    s.plans.setScheduler(id, "running");
+    s.w.readAt = undefined;
+    await s.plans.schedule();
+    expect([s.w.checks, s.w.started.length]).toEqual([0, 0]);
+    await s.plans.approve(id, B, hash(s.w.issues[1]!));
+    await s.plans.schedule();
+    expect(s.w.started.map((x) => x.number)).toEqual([2]);
+  });
+
   it("validates settings", () => {
     const { plans } = setup();
     for (const bad of [-1, 101, Number.NaN]) {
@@ -332,6 +364,51 @@ describe("run now", () => {
     const results = await Promise.allSettled([plans.schedule(), plans.runNow(id, B), plans.runNow(id, A)]);
     expect(w.started).toHaveLength(1);
     expect(results.filter((r) => r.status === "rejected").length).toBeGreaterThan(0);
+  });
+});
+
+describe("removing and moving", () => {
+  const second = { ...NEW, parent: { ...NEW.parent, id: "I_200" }, workbench: "wb2" };
+
+  it("never runs an issue again because its plan was removed or it moved", async () => {
+    for (const removed of [true, false]) {
+      const { w, deps, plans, id, end } = await ready(A);
+      await plans.schedule();
+      end("pr-opened");
+      plans.sync();
+      if (removed) plans.remove(id);
+      const other = plans.add(second).id;
+      await plans.approve(other, A, hash(w.issues[0]!));
+      plans.setScheduler(other, "running");
+      await plans.schedule();
+      expect(w.started, String(removed)).toHaveLength(1);
+      expect(plans.get(other).records[A]!.attempt).toMatchObject({ outcome: "review", runId: "run-1" });
+      // Also after a restart, with the issue's name in other letter case.
+      const again = new Plans(w.dir, deps);
+      const third = again.add({ ...second, parent: { ...NEW.parent, id: "I_300" }, workbench: "" }).id;
+      again.saveApproved(third, "o/R#1", { title: "", body: "", blockedBy: [], estimate: 1 });
+      expect(again.get(third).records["o/R#1"]!.attempt!.outcome).toBe("review");
+    }
+  });
+
+  it("can't remove a plan with a run that hasn't ended", async () => {
+    const { plans, id, end } = await ready(A);
+    await plans.schedule();
+    expect(() => plans.remove(id)).toThrow("hasn't ended");
+    end("blocked");
+    expect(() => plans.remove(id)).toThrow("hasn't ended");
+    end("failed");
+    plans.remove(id);
+    expect(plans.list()).toEqual([]);
+    expect(plans.add(NEW).workbench).toBe("wb"); // both links are free again
+  });
+
+  it("lets an issue that left its plan be run on its own", async () => {
+    const { w, plans, id } = await ready(A);
+    expect(plans.planOf("o/R", 1)?.id).toBe(id);
+    w.issues.shift();
+    await plans.read(id);
+    expect(plans.planOf("O/r", 1)).toBeUndefined();
   });
 });
 

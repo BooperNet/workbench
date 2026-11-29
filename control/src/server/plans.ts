@@ -10,7 +10,7 @@ import type { WorkbenchSpec } from "../shared/types.ts";
 import { CommandError } from "./exec.ts";
 import type { PlanData, PlanGitHub, ProjectFields } from "./plan-github.ts";
 import {
-  contentHash, contentOf, DEFAULT_QUOTA, overrunFactor, pickNext, quotaCheck, readingProblem, statusOf, WINDOWS,
+  contentHash, contentOf, DEFAULT_QUOTA, neverFits, overrunFactor, pickNext, quotaCheck, readingProblem, statusOf, WINDOWS,
   type Content, type IssueRecord, type IssueRef, type PlanQueue, type QuotaSettings, type Reading, type RunOutcome,
 } from "./schedule.ts";
 
@@ -51,6 +51,8 @@ interface Saved {
   plans: StoredPlan[];
   /** Ended runs, oldest first, to judge how good estimates are. */
   history: { estimate: number; actual: number }[];
+  /** Attempts from removed plans, so their issues aren't run again unasked. */
+  past?: Record<IssueRef, Attempt>;
 }
 
 /** A run as recorded by wb: the thread's newest status and total output. */
@@ -196,11 +198,17 @@ export class Plans {
     });
   }
 
-  /** The plan an issue is in, from the last reads and from past approvals. */
+  /** Why an issue can never be scheduled with the current settings, if so. */
+  tooBig(estimate: number): string | undefined { return neverFits(estimate, this.saved.quota, this.factor()); }
+
+  /** The plan an issue is in, from the last reads or else from past approvals. */
   planOf(repo: string, number: number): StoredPlan | undefined {
     const ref = `${repo}#${number}`.toLowerCase();
-    return this.saved.plans.find((p) => Object.keys(p.records).some((r) => r.toLowerCase() === ref)
-      || this.cache.get(p.id)?.data?.issues.some((i) => i.ref.toLowerCase() === ref));
+    return this.saved.plans.find((p) => {
+      // Records stay when an issue leaves the plan, so they're only a fallback.
+      const data = this.cache.get(p.id)?.data;
+      return (data ? data.issues.map((i) => i.ref) : Object.keys(p.records)).some((r) => r.toLowerCase() === ref);
+    });
   }
 
   /** Keep setups in step when a rule or credential is renamed or deleted. */
@@ -210,11 +218,32 @@ export class Plans {
 
   /** For text the user wrote themselves, or put back. */
   saveApproved(id: string, ref: IssueRef, content: Content): void {
-    this.updatePlan(id, (p) => { p.records[ref] = { ...p.records[ref], approved: { content: structuredClone(content), at: this.iso() } }; });
+    this.updatePlan(id, (p, s) => {
+      // An issue that comes from another plan brings its last attempt along.
+      const attempt = p.records[ref]?.attempt ?? lastAttempt(s, ref);
+      p.records[ref] = { ...(attempt ? { attempt: structuredClone(attempt) } : {}), approved: { content: structuredClone(content), at: this.iso() } };
+    });
   }
 
   setSetup(id: string, setup: WorkbenchSpec): void {
     this.updatePlan(id, (p) => { p.setup = structuredClone(setup); });
+  }
+
+  /** Forget a plan. Nothing changes on GitHub, and its attempts are kept. */
+  remove(id: string): void {
+    this.sync();
+    const plan = this.get(id);
+    if (Object.values(plan.records).some((r) => ["starting", "running", "blocked"].includes(r.attempt?.outcome ?? ""))) {
+      throw new CommandError("one of its runs hasn't ended; finish or stop it first", 409);
+    }
+    this.update((s) => {
+      for (const [ref, r] of Object.entries(plan.records)) {
+        const old = s.past?.[ref];
+        if (r.attempt && !(old && old.at > r.attempt.at)) s.past = { ...s.past, [ref]: r.attempt };
+      }
+      s.plans = s.plans.filter((p) => p.id !== id);
+    });
+    this.cache.delete(id);
   }
 
   setScheduler(id: string, scheduler: "running" | "paused"): void {
@@ -240,7 +269,7 @@ export class Plans {
     if (!issue.complete) throw new CommandError("GitHub returned only part of this issue, so it can't be approved", 409);
     const content = contentOf(issue);
     if (contentHash(content) !== hash) throw new CommandError("the issue has changed since you opened it; look at it again", 409);
-    this.updatePlan(id, (p) => { p.records[ref] = { ...p.records[ref], approved: { content, at: this.iso() } }; });
+    this.saveApproved(id, ref, content);
   }
 
   /**
@@ -291,7 +320,8 @@ export class Plans {
         const ended = outcome === "review" || outcome === "failed";
         // A PR sent back for changes resumes the run, so ended ones can change too.
         if (outcome !== attempt.outcome || run.id !== attempt.runId || (ended && run.outputTokens !== attempt.actual)) {
-          this.finish(plan.id, ref, { outcome, runId: run.id, ...(ended ? { actual: run.outputTokens } : { actual: undefined }) });
+          // While it is resumed, the last total stays, so it isn't counted twice.
+          this.finish(plan.id, ref, { outcome, runId: run.id, ...(ended ? { actual: run.outputTokens } : {}) });
         }
       }
     }
@@ -345,8 +375,11 @@ export class Plans {
       } catch (e) {
         // It may still have started (for example, if wb timed out).
         const found = this.findRun(id, ref, this.get(id).records[ref]!.attempt!);
-        if (found) this.finish(id, ref, { outcome: "running", runId: found.id });
-        else this.finish(id, ref, { outcome: "failed", error: (e as Error).message.slice(0, 300) });
+        if (found) {
+          this.finish(id, ref, { outcome: "running", runId: found.id });
+          return { id: found.id };
+        }
+        this.finish(id, ref, { outcome: "failed", error: (e as Error).message.slice(0, 300) });
         throw e;
       }
     } finally {
@@ -374,7 +407,7 @@ export class Plans {
       const c = this.cache.get(p.id);
       return this.queue(p, c?.error ? undefined : c?.data); // never schedule from old data
     }));
-    const next = pickNext(queues, this.deps.userLogin);
+    const next = pickNext(queues, this.deps.userLogin, (i) => !!this.tooBig(i.estimate));
     if (!next) return;
     const { ref } = next.issue;
 
@@ -447,6 +480,14 @@ export class Plans {
   private iso(): string { return new Date(this.deps.now()).toISOString(); }
 }
 
+/** The newest attempt at an issue in any plan, including removed ones. */
+function lastAttempt(s: Saved, ref: IssueRef): Attempt | undefined {
+  const is = (r: string) => r.toLowerCase() === ref.toLowerCase();
+  const all = [...s.plans.flatMap((p) => Object.entries(p.records).filter(([r]) => is(r)).map(([, r]) => r.attempt)),
+    ...Object.entries(s.past ?? {}).filter(([r]) => is(r)).map(([, a]) => a)];
+  return all.filter((a) => a !== undefined).sort((a, b) => b.at.localeCompare(a.at))[0];
+}
+
 function need<T>(v: T | undefined, message: string): T {
   if (v === undefined) throw new CommandError(message, 404);
   return v;
@@ -456,7 +497,8 @@ function parseSaved(text: string): Saved {
   let s: Saved | undefined;
   try { s = JSON.parse(text) as Saved; } catch { /* below */ }
   if (s?.version !== 1 || !Array.isArray(s.plans) || !Array.isArray(s.history) || !s.quota
-    || s.plans.some((p) => !p.id || !p.parent?.id || typeof p.records !== "object" || p.records === null)) {
+    || s.plans.some((p) => !p.id || !p.parent?.id || typeof p.records !== "object" || p.records === null)
+    || (s.past !== undefined && (typeof s.past !== "object" || s.past === null))) {
     throw new Error("plans.json can't be read. Fix or restore it: starting without it could run issues again.");
   }
   return s;

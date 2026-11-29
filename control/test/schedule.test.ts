@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  approvalOf, contentHash, contentOf, DEFAULT_QUOTA, isDone, overrunFactor, pickNext, queueOrder, quotaCheck,
+  approvalOf, contentHash, contentOf, DEFAULT_QUOTA, isDone, neverFits, overrunFactor, pickNext, queueOrder, quotaCheck,
   readingProblem, statusOf, type IssueRecord, type PlanQueue, type QueueIssue, type Reading, type RunOutcome,
 } from "../src/server/schedule.ts";
 
@@ -185,6 +185,15 @@ describe("choosing", () => {
   it("keeps issues with the same number in different repos apart", () => {
     const a = issue(1), b = issue(1, { ref: "O/other#1", position: 2 });
     expect(pick(plan("a", [a, b], { records: { "O/other#1": approve(b) } }))).toBe("a:O/other#1");
+  });
+
+  it("skips only issues that could never start", () => {
+    const list = [issue(1, { estimate: 150_000 }), issue(2)];
+    const tooBig = (i: QueueIssue) => !!neverFits(i.estimate, DEFAULT_QUOTA, 1);
+    expect(pickNext([plan("a", list)], ME, tooBig)!.issue.ref).toBe("O/r#2");
+    expect(neverFits(140_000, DEFAULT_QUOTA, 1)).toBeUndefined();
+    expect(neverFits(140_000, DEFAULT_QUOTA, 1.1)).toContain("5-hour");
+    expect(neverFits(10_000, { ...DEFAULT_QUOTA, reservePct: { five_hour: 0, seven_day: 100 } }, 1)).toContain("weekly");
   });
 
   it("starts nothing if it doesn't know who the user is", () => {

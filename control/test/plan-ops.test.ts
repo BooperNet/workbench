@@ -246,6 +246,33 @@ describe("unplanned", () => {
     expect(await setup().ops.unplanned(0)).toEqual([]);
   });
 
+  it("works again once a plan whose Project is gone is removed", async () => {
+    const s = await withPlan();
+    s.add("Found a bug");
+    const gone = s.plans.add({ parent: { id: "I_99", repo: REPO, number: 99 }, projectId: "PVT", fields: FIELDS, setup: SETUP, workbench: "" });
+    await expect(s.plans.read(gone.id)).rejects.toThrow();
+    const before = s.gh.calls.length;
+    expect(await s.ops.unplanned(0)).toEqual([]);
+    s.ops.removePlan(gone.id);
+    expect((await s.ops.unplanned(0)).map((u) => u.title)).toEqual(["Found a bug"]);
+    expect(s.gh.calls).toHaveLength(before); // nothing changed on GitHub
+    expect(s.log.audit.at(-1)).toContain("removed plan");
+  });
+
+  it("doesn't keep asking GitHub after a failure", async () => {
+    const s = await withPlan();
+    let asked = 0;
+    s.github.openIssues = async () => { asked++; throw new Error("down"); };
+    for (let i = 0; i < 3; i++) await expect(s.ops.unplanned()).rejects.toThrow("down");
+    expect(asked).toBe(1);
+  });
+
+  it("says when an issue can never be scheduled", async () => {
+    const { ops, id, a, view } = await withPlan();
+    await ops.editIssue(EMAIL, id, a, view(a).hash, input({ title: "A", estimate: 150_000 }));
+    expect(view(a)).toMatchObject({ approval: "approved", state: "waiting", why: expect.stringContaining("Split it") });
+  });
+
   it("adds and approves only the text the user saw", async () => {
     const { ops, gh, add, id, a, view } = await withPlan();
     const bug = add("Bug ", { body: " Agent text\r\n" });
@@ -381,6 +408,8 @@ describe("in the control plane", () => {
     expect((await send("PUT", "/api/scheduler/usage", quota)).statusCode).toBe(400);
     expect((await send("PUT", "/api/scheduler/usage", { ...quota, reservePct: { five_hour: 50, seven_day: 20 } })).statusCode).toBe(200);
     expect((await send("POST", "/api/plans/pl-nope/unlink", {})).statusCode).toBe(404);
+    expect((await app.inject({ method: "DELETE", url: base })).statusCode).toBe(403); // no Origin
+    expect((await app.inject({ method: "DELETE", url: "/api/plans/pl-nope", headers: { origin: ORIGIN } })).statusCode).toBe(404);
     // The longest issue GitHub takes gets past the size limit; other requests keep the small one.
     const edit = { ref: "O/r#1", hash, title: "T", body: "\n".repeat(65_536), blockedBy: [], estimate: 1, priority: "P1" };
     expect((await send("POST", `${base}/issues/edit`, edit)).statusCode).not.toBe(413);
