@@ -3,7 +3,7 @@ import type { AgentRequest, Deployment, Expiry, PlanIssue, PullRequest, Run } fr
 import { ChecksPill } from "../components/status";
 import { Card, Empty, Icon, Pill, Section, Segmented, Sheet, Untrusted } from "../components/ui";
 import { envValue, variableError } from "../credentials";
-import { relTime, runRef, shortRef, shortRepo, validHost, withinPattern } from "../format";
+import { relTime, runRef, shortRef, shortRepo, showHidden, validHost, withinPattern } from "../format";
 import { href } from "../router";
 import { actions, changedIssues, EXPIRY_LABEL, useStore } from "../store";
 import { actorLabel } from "./Issue";
@@ -343,7 +343,7 @@ function ChangedIssueCard({ plan, issue }: { plan: string; issue: PlanIssue }) {
         <span className="small muted"><Icon name="plan" size={14} /> {planTitle} · <span className="mono">{shortRef(issue.ref)}</span></span>
         {issue.lastEdit && <span className="muted small">{relTime(issue.lastEdit.at)}</span>}
       </div>
-      <p className="title">{issue.title}</p>
+      <p className="title">{showHidden(issue.title)}</p>
       <p className="small">
         Changed since your approval{issue.lastEdit && <> by <strong>{actorLabel(issue.lastEdit.by)}</strong>{issue.lastEdit.runId && <> in run {issue.lastEdit.runId}</>}</>}: {changedParts}.
       </p>
@@ -402,7 +402,7 @@ export function Inbox() {
             <ul className="plain small">
               {unplanned.slice(0, 3).map((u) => (
                 <li key={`${u.repo}#${u.number}`} className="ellipsis">
-                  <span className="mono muted">{shortRepo(u.repo)}#{u.number}</span> {u.title} <span className="muted tiny">· {actorLabel(u.origin.by)}</span>
+                  <span className="mono muted">{shortRepo(u.repo)}#{u.number}</span> {showHidden(u.title)} <span className="muted tiny">· {actorLabel(u.origin.by)}</span>
                 </li>
               ))}
             </ul>

@@ -1,3 +1,4 @@
+import { showHidden } from "../format";
 import { useEffect, useRef, type ReactNode } from "react";
 import { Markdown } from "./Markdown";
 
@@ -50,7 +51,7 @@ export function Untrusted({ label = "Agent's reason", children, md = false }: { 
   return (
     <figure className={`untrusted${md ? " untrusted-md" : ""}`}>
       <figcaption><Icon name="alert" size={13} /> {label} · untrusted, written by the agent</figcaption>
-      {md ? <div className="untrusted-body"><Markdown source={children} /></div> : <blockquote>{children}</blockquote>}
+      {md ? <div className="untrusted-body"><Markdown source={showHidden(children)} /></div> : <blockquote>{showHidden(children)}</blockquote>}
     </figure>
   );
 }

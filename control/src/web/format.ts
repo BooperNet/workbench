@@ -72,6 +72,10 @@ export function showHidden(text: string): string {
   return text.replace(INVISIBLE, (c) => `⟨U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟩`);
 }
 
+export function removeHidden(text: string): string {
+  return text.replace(INVISIBLE, "");
+}
+
 /** "#4 Add /healthz" for issue runs, the prompt's first line otherwise. */
 export function runName(r: { issue?: number; issueTitle: string }): string {
   return r.issue ? `#${r.issue} ${r.issueTitle}` : r.issueTitle;

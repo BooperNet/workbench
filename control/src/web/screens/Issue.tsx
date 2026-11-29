@@ -4,7 +4,7 @@ import { TextDiff } from "../components/Diff";
 import { Markdown, MarkdownEditor } from "../components/Markdown";
 import { IssuePill } from "../components/status";
 import { Card, Empty, Icon, Pill, Section, Segmented, Untrusted, type Tone } from "../components/ui";
-import { relTime, shortRef, shortRepo, tokens } from "../format";
+import { hiddenCount, relTime, removeHidden, shortRef, shortRepo, showHidden, tokens } from "../format";
 import { go, href } from "../router";
 import { actions, approvalOf, isClosed, schedulable, useStore, type Approval } from "../store";
 
@@ -40,10 +40,10 @@ export function IssueDetail({ planId, issueRef }: { planId: string; issueRef: st
     <div className="screen">
       <header className="screen-head">
         <a className="back" href={href({ name: "plan", id: plan.id })}><Icon name="back" size={16} /> {plan.title}</a>
-        <h1 className="run-title">{issue.title}</h1>
+        <h1 className="run-title">{showHidden(issue.title)}</h1>
         <div className="row gap-s wrap">
           <span className="mono small muted">{shortRepo(issue.repo)}#{issue.number}</span>
-          <IssuePill state={issue.state} /><ApprovalPill issue={issue} /><span className="prio">{issue.priority}</span>
+          {!(issue.state === "unapproved" && approval !== "approved") && <IssuePill state={issue.state} />}<ApprovalPill issue={issue} /><span className="prio">{issue.priority}</span>
         </div>
         <p className="muted tiny">
           Created by {actorLabel(issue.origin.by)} {relTime(issue.origin.at)}
@@ -201,6 +201,8 @@ export function IssueForm({ plan, initial, self, submitLabel, onSubmit, onCancel
   // Dependencies from outside the plan can be kept or removed, but not added.
   const candidates = [...new Set([...plan.issues.map((i) => i.ref), ...(initial?.blockedBy ?? [])])].filter((r) => r !== self)
     .map((r) => ({ ref: r, title: plan.issues.find((i) => i.ref === r)?.title ?? r }));
+  // Saving also approves, and a text box can't show these.
+  const hidden = hiddenCount(title) + hiddenCount(body);
   const errors = [!title.trim() && "Title", !(est > 0) && "Estimate"].filter(Boolean) as string[];
 
   return (
@@ -237,6 +239,13 @@ export function IssueForm({ plan, initial, self, submitLabel, onSubmit, onCancel
         </div>
         <small className="muted">Greyed out: would create a dependency cycle.</small>
       </div>
+      {hidden > 0 && (
+        <>
+          <p className="warn-line"><Icon name="alert" size={14} /> The text contains {hidden} invisible character{hidden > 1 ? "s" : ""}. Saving approves the text below, including those.</p>
+          <div><button type="button" className="btn" onClick={() => { setTitle(removeHidden(title)); setBody(removeHidden(body)); }}>Remove them</button></div>
+          <SourceText title={title} body={body} />
+        </>
+      )}
       {errors.length > 0 && <p className="small muted">Needs: {errors.join(", ").toLowerCase()}.</p>}
       <div className="actions">
         <button type="button" className="btn" onClick={onCancel}>Cancel</button>

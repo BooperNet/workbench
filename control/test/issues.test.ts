@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { diffWords, type Piece } from "../src/web/diff";
-import { hiddenCount, showHidden } from "../src/web/format";
+import { hiddenCount, removeHidden, showHidden } from "../src/web/format";
 import { actions, approvalOf, changedIssues, getState, issueOf, queueOrder, resetState, schedulable } from "../src/web/store";
 
 const W = (n: number) => `BooperNet/workbench#${n}`;
@@ -35,6 +35,7 @@ describe("diffs", () => {
     const tag = String.fromCodePoint(0xe0041); // "tag" letters can spell out hidden text
     expect(showHidden(`a\u202eb\u200bc${tag}\u3164`)).toBe("a⟨U+202E⟩b⟨U+200B⟩c⟨U+E0041⟩⟨U+3164⟩");
     expect(hiddenCount(`\u0000\u2800\ufe01${tag}`)).toBe(4);
+    expect(removeHidden(`a\u202e b${tag}\r\n👩\u200d💻`)).toBe("a b\r\n👩\u200d💻");
     for (const fine of ["æøå ÆØÅ\r\n\t`code` – “x”", "日本語 한국어 עברית", "👩\u200d💻 ❤\ufe0f"]) expect([fine, showHidden(fine)]).toEqual([fine, fine]);
   });
 });

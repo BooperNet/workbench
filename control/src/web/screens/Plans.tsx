@@ -38,7 +38,8 @@ export function UsagePanel({ usage }: { usage: UsageReading }) {
         <span><i className="sw tone-accent striped" />next issue</span>
         <span><i className="sw tone-warn striped" />interactive reserve</span>
       </div>
-      <p className={`small ${check.ok ? "" : "error"}`}>
+      {/* No current reading is normal while nothing is waiting to run. */}
+      <p className={`small ${check.ok ? "" : usage.source === "unknown" && !usage.holding ? "muted" : "error"}`}>
         <Icon name={check.ok ? "check" : "pause"} size={14} /> Scheduler: {check.reason}.
       </p>
       {usage.source === "estimated" && (
@@ -129,7 +130,7 @@ export function PlanList() {
               </div>
               {p.error && <div className="small error">GitHub couldn't be read: {p.error}</div>}
               {p.note && <div className="small warn-text">{p.note}</div>}
-              {next && <div className="small">Next: {shortRef(next.ref)} {next.title}</div>}
+              {next && <div className="small">Next: {shortRef(next.ref)} {showHidden(next.title)}</div>}
               {p.issues.some((i) => !isClosed(i) && approvalOf(i) !== "approved") && (
                 <div className="small warn-text">{p.issues.filter((i) => !isClosed(i) && approvalOf(i) !== "approved").length} issue(s) need your approval</div>
               )}
@@ -149,13 +150,14 @@ function IssueRow({ i, plan, first, last }: { i: PlanIssue; plan: Plan; first: b
   const sched = schedulable(i);
   return (
     <li className={`issue issue-${i.state}${approval === "changed" ? " issue-changed" : ""}`}>
-      <div className="row between gap-s">
-        <span className="row gap-s">
+      <div className="row between gap-s wrap">
+        <span className="row gap-s wrap">
           <span className="prio">{i.priority}</span><span className="mono small">{shortRef(i.ref)}</span>
           {approval !== "approved" && <ApprovalPill issue={i} />}
         </span>
         <span className="row gap-s">
-          <IssuePill state={i.state} />
+          {/* The approval label already says why it isn't ready. */}
+          {!(i.state === "unapproved" && approval !== "approved") && <IssuePill state={i.state} />}
           {!isClosed(i) && (
             <span className="reorder">
               <button className="icon-btn" aria-label={`Move ${shortRef(i.ref)} up`} disabled={first} onClick={() => actions.move(plan.id, i.ref, -1)}>↑</button>
@@ -164,7 +166,7 @@ function IssueRow({ i, plan, first, last }: { i: PlanIssue; plan: Plan; first: b
           )}
         </span>
       </div>
-      <a className="title issue-link" href={href({ name: "issue", plan: plan.id, ref: i.ref })}>{i.title}</a>
+      <a className="title issue-link" href={href({ name: "issue", plan: plan.id, ref: i.ref })}>{showHidden(i.title)}</a>
       {i.blockedBy.length > 0 && (
         <div className="row gap-s wrap tiny">
           <span className="muted">after</span>
@@ -223,7 +225,7 @@ export function PlanDetail({ id }: { id: string }) {
           </div>
         </div>
         <p className="muted small">
-          <a href={`https://github.com/${plan.parent.repo}/issues/${plan.parent.number}`} target="_blank" rel="noreferrer">{shortRepo(plan.parent.repo)}#{plan.parent.number}</a> · Project {plan.projectUrl ? <a href={plan.projectUrl} target="_blank" rel="noreferrer">{plan.project}</a> : `“${plan.project}”`} · {plan.workbench
+          <a href={`https://github.com/${plan.parent.repo}/issues/${plan.parent.number}`} target="_blank" rel="noreferrer">{shortRepo(plan.parent.repo)}#{plan.parent.number}</a> · Project {plan.projectUrl ? <a href={plan.projectUrl} target="_blank" rel="noreferrer">{plan.project}</a> : plan.project ? `“${plan.project}”` : "not read yet"} · {plan.workbench
             ? <>runs in <a href={href({ name: "workbench", wb: plan.workbench, tab: "overview" })}>{plan.workbench}</a></>
             : <span className="warn-text">no headless workbench</span>} · {done}/{plan.issues.length} done · {tokens(actual)} of {tokens(est)} estimated
         </p>
@@ -282,7 +284,7 @@ export function Unplanned() {
               <span className="mono small muted">{shortRepo(u.repo)}#{u.number}</span>
               <span className="tiny muted">{relTime(u.origin.at)}</span>
             </div>
-            <p className="title">{u.title}</p>
+            <p className="title">{showHidden(u.title)}</p>
             <div className="row gap-s wrap tiny">
               <Pill tone={agent ? "warn" : "neutral"}>by {actorLabel(u.origin.by)}</Pill>
               {u.origin.runId && <a className="chip" href={href({ name: "run", id: u.origin.runId })}>run {u.origin.runId}</a>}
@@ -310,7 +312,11 @@ export function SourceText({ title, body }: { title: string; body: string }) {
   return (
     <>
       {hidden > 0 && <p className="warn-line"><Icon name="alert" size={14} /> Contains {hidden} invisible character{hidden > 1 ? "s" : ""}, shown as ⟨U+…⟩. Check what they're for.</p>}
-      <Untrusted label="Title and source, exactly as approved">{`${showHidden(title)}\n\n${showHidden(body)}`}</Untrusted>
+      {/* Never cut off or scrolled: all of it is what gets approved. */}
+      <figure className="source-text">
+        <figcaption>Title and source. Approving covers exactly this text.</figcaption>
+        <pre>{`${showHidden(title)}\n\n${showHidden(body)}`}</pre>
+      </figure>
     </>
   );
 }
