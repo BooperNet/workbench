@@ -1,6 +1,6 @@
 # Workbench control plane
 
-Phone-first control panel for workbenches (plan Phases 3-4): a Fastify API
+Phone-first control panel for workbenches (plan Phases 3-5): a Fastify API
 (`src/server/`) and a React client (`src/web/`), served together at
 `https://workbench.boopernet.dev` behind Cloudflare Access.
 
@@ -14,11 +14,12 @@ bot's.
 permissions, hosts and credentials; start, stop, destroy; log-only), runs
 (start on an issue, live log, stop, resume a blocked run), agent requests
 (approve, narrow, deny, revoke; answer questions; blocked runs resume by
-themselves), plain variables, phone
+themselves), plans and the scheduler, plain variables, phone
 notifications, network rules,
 credentials, PR approve / merge / send back, the audit log and egress.
-**Still mock data** (`?mock`, or when no server answers): plans and the scheduler (Phase 5), interactive workbenches and
-deployments (Phase 6). In live mode those parts are hidden or empty.
+**Still mock data** (`?mock`, or when no server answers): interactive
+workbenches and deployments (Phase 6). In live mode those parts are hidden or
+empty.
 
 ```sh
 npm install
@@ -58,6 +59,44 @@ replaces it. Messages hold only the workbench name and the kind of event (for
 example `demo: network access request`), never agent text, and no link. The
 ntfy server can read them. Set `NTFY_SERVER` (https) to use another server.
 The topic is stored in `$WB_HOME/control/notify.json` (mode 0600).
+
+## Plans and the scheduler
+
+A plan is a parent issue with sub-issues, plus a GitHub Project with
+**Priority** (P0, P1, P2), **Estimate** (output tokens) and the queue order.
+Missing fields are created; a field that doesn't fit is an error and is never
+changed. The server reads plans with an App token that can only read, and
+writes with your own token. Agents' tokens have no Projects permission.
+
+Approved versions, attempts, setups and usage settings are in
+`$WB_HOME/control/plans.json`. **Back it up.** If it can't be read, the server
+won't start: without it, issues could run again.
+
+- **Approving** covers exactly the version you were shown. Text that isn't
+  approved yet is shown as source, with invisible characters written out. If
+  the issue has changed since, approving, editing and reverting are refused.
+- **Done** means you closed the issue as completed or merged its PR. Closed by
+  an agent, or as not planned, doesn't count. The Project's Status isn't used:
+  GitHub sets it to Done for any closed issue.
+- **The scheduler** runs one issue at a time across all plans, with the
+  approved title and body on stdin. It reads the plan again just before each
+  start, and saves the attempt first, so a crash can't run it twice. Only you
+  can run an issue again. **Run now** skips the usage and dependency checks,
+  and still runs the approved version.
+- **Usage:** a run starts only with a reading less than 10 minutes old and
+  enough left above your reserve in both windows (30% and 20% by default). An
+  outdated reading is refreshed when an issue is ready, at most every 10
+  minutes, or less often while waiting for quota. The token settings are
+  cautious guesses; change them under **Plans → Usage settings**.
+- **A plan pauses** when a finished run went over its estimate, a run couldn't
+  be started, or its workbench is unlinked or destroyed.
+- **Setup:** a linked workbench gets its setup from its plan, and plan issues
+  can only be run from the plan. Which agent edited an issue is a best guess
+  from the gateway logs; it's shown as just "agent" if it isn't clear.
+
+The GitHub App needs the organization permission **Projects: read and write**.
+After changing it, approve it for the installation and reconnect GitHub in the
+control panel.
 
 ## Deploy
 
@@ -113,7 +152,7 @@ Access email list), `wb_github_app_key`, `wb_github_client_secret`.
 | `#/runs/<id>` | Live run log (agent text, tool calls, gateway decisions), outcome, usage against the estimate, resume |
 | `#/plans`, `#/plans/new` | Plans, the Unplanned list, usage; new plan: parent issue (Markdown), GitHub Project, workbench (new or existing) and its setup |
 | `#/plans/<id>`, `#/plans/<id>/settings` | Queue (priority, then position, ↑↓), new issue, description; settings: title, description, Project, setup (applied to the plan's workbench), scheduler |
-| `#/plans/<id>/issues/<n>` | Issue: Markdown description, approval state, diff since your last approval (title, description source, dependencies, estimate) with who changed it; approve / revert / edit; run now |
+| `#/plans/<id>/issues/<owner%2Frepo%23n>` | Issue: Markdown description, approval state, diff since your last approval (title, description source, dependencies, estimate) with who changed it; approve / revert / edit; run now |
 | `#/plans/unplanned` | Issues created by agents or on GitHub that aren't in a plan: add to a plan (approves it) or close as not planned |
 | `#/activity/audit`, `#/activity/egress` | Append-only audit log; egress across workbenches (denied, credential used) |
 | `#/access/network` | Network rules: the base hosts every workbench gets, and the opt-in library. Add, edit (host, note, tier), delete; renames and deletes apply to every workbench using the rule |
