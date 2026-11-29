@@ -1,0 +1,266 @@
+// Plans on GitHub: a parent issue, its sub-issues and their dependencies, and
+// a Project with Priority, Estimate and the queue order.
+//
+// Reads use an App token that can only read. Writes use the user's own token,
+// so they are the user's. Agents' tokens have no Projects permission.
+import { CommandError } from "./exec.ts";
+import type { GitHub } from "./github.ts";
+import type { Closed, Dependency, IssueRef, QueueIssue } from "./schedule.ts";
+
+const MAX_DEPENDENCIES = 50; // GitHub's limit per issue
+const MAX_PAGES = 10;
+export const PRIORITIES = ["P0", "P1", "P2"] as const;
+export type Priority = (typeof PRIORITIES)[number];
+
+export interface PlanIssueData extends QueueIssue {
+  id: string; // node ID
+  databaseId: number;
+  repo: string;
+  number: number;
+  /** Its item in the Project; absent if it isn't in it. */
+  itemId?: string;
+  author: string;
+  created: string;
+  editor?: string;
+  edited?: string;
+}
+
+export interface ProjectFields {
+  priority: { id: string; options: Record<Priority, string> };
+  estimate: { id: string };
+}
+
+export interface ProjectInfo { id: string; number: number; title: string; url: string }
+
+export interface PlanData {
+  parent: { id: string; repo: string; number: number; title: string; body: string; open: boolean };
+  project: ProjectInfo;
+  issues: PlanIssueData[];
+}
+
+export interface CreatedIssue { id: string; databaseId: number; repo: string; number: number }
+
+interface ClosedNode {
+  state: "OPEN" | "CLOSED";
+  stateReason: string | null;
+  timelineItems: { nodes: ({ actor: { login: string } | null } | null)[] };
+}
+interface IssueNode extends ClosedNode {
+  id: string; fullDatabaseId: string; number: number; title: string; body: string;
+  createdAt: string; lastEditedAt: string | null;
+  author: { login: string } | null; editor: { login: string } | null;
+  repository: { nameWithOwner: string };
+  blockedBy: { totalCount: number; nodes: (ClosedNode & { number: number; repository: { nameWithOwner: string } } | null)[] };
+}
+interface Page<T> { pageInfo: { hasNextPage: boolean; endCursor: string | null }; nodes: (T | null)[] }
+interface ItemNode {
+  id: string;
+  content: { id?: string } | null;
+  priority: { name?: string } | null;
+  estimate: { number?: number } | null;
+}
+
+const CLOSED = `state stateReason timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) { nodes { ... on ClosedEvent { actor { login } } } }`;
+const PAGE = `pageInfo { hasNextPage endCursor }`;
+
+const ISSUES = `query($id: ID!, $after: String) { node(id: $id) { ... on Issue {
+  id number title body state repository { nameWithOwner }
+  subIssues(first: 50, after: $after) { ${PAGE} nodes {
+    id fullDatabaseId number title body createdAt lastEditedAt ${CLOSED}
+    author { login } editor { login } repository { nameWithOwner }
+    blockedBy(first: ${MAX_DEPENDENCIES}) { totalCount nodes { number repository { nameWithOwner } ${CLOSED} } }
+  } } } } }`;
+
+const ITEMS = `query($id: ID!, $after: String) { node(id: $id) { ... on ProjectV2 {
+  id number title url
+  items(first: 100, after: $after) { ${PAGE} nodes {
+    id content { ... on Issue { id } }
+    priority: fieldValueByName(name: "Priority") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+    estimate: fieldValueByName(name: "Estimate") { ... on ProjectV2ItemFieldNumberValue { number } }
+  } } } } }`;
+
+const FIELDS = `query($id: ID!) { node(id: $id) { ... on ProjectV2 {
+  priority: field(name: "Priority") { __typename ... on ProjectV2SingleSelectField { id options { id name } } }
+  estimate: field(name: "Estimate") { __typename ... on ProjectV2Field { id dataType } }
+} } }`;
+
+export const refOf = (repo: string, number: number): IssueRef => `${repo}#${number}`;
+
+function closedOf(n: ClosedNode): Closed | undefined {
+  if (n.state === "OPEN") return undefined;
+  return { reason: n.stateReason ?? "", by: n.timelineItems.nodes[0]?.actor?.login };
+}
+
+export class PlanGitHub {
+  private gh: GitHub;
+  constructor(gh: GitHub) { this.gh = gh; }
+
+  // --- reads (App token, read-only) ---------------------------------------------
+
+  /** Every page, or an error: a plan is never read in part. */
+  private async pages<N, T>(query: string, id: string, what: string, pick: (node: N) => Page<T>): Promise<{ first: N; nodes: T[] }> {
+    const token = await this.gh.planToken();
+    const nodes: T[] = [];
+    let first: N | undefined;
+    let after: string | null = null;
+    for (let i = 0; i < MAX_PAGES; i++) {
+      const d: { node: N | null } = await this.gh.graphql(token, query, { id, after });
+      // An ID of another type gives {}, not null.
+      if (!d.node || !(d.node as { id?: string }).id) throw new CommandError(`GitHub can't find the plan's ${what}`, 404);
+      first ??= d.node;
+      const page = pick(d.node);
+      if (page.nodes.some((n) => n === null)) throw new CommandError(`GitHub hid part of the plan's ${what}. Is the App installed on all its repositories?`, 424);
+      nodes.push(...(page.nodes as T[]));
+      if (!page.pageInfo.hasNextPage) return { first, nodes };
+      after = page.pageInfo.endCursor;
+      if (!after) break;
+    }
+    throw new CommandError(`the plan's ${what} is too large to read`, 424);
+  }
+
+  async readPlan(parentId: string, projectId: string): Promise<PlanData> {
+    type Parent = { id: string; number: number; title: string; body: string; state: string; repository: { nameWithOwner: string }; subIssues: Page<IssueNode> };
+    type Project = ProjectInfo & { items: Page<ItemNode> };
+    const [issues, project] = await Promise.all([
+      this.pages<Parent, IssueNode>(ISSUES, parentId, "parent issue", (n) => n.subIssues),
+      this.pages<Project, ItemNode>(ITEMS, projectId, "Project", (n) => n.items),
+    ]);
+    const items = new Map<string, { item: ItemNode; position: number }>();
+    project.nodes.forEach((item, position) => { if (item.content?.id) items.set(item.content.id, { item, position }); });
+    const p = issues.first;
+    return {
+      parent: { id: p.id, repo: p.repository.nameWithOwner, number: p.number, title: p.title, body: p.body, open: p.state === "OPEN" },
+      project: { id: project.first.id, number: project.first.number, title: project.first.title, url: project.first.url },
+      issues: issues.nodes.map((n) => toIssue(n, items.get(n.id))),
+    };
+  }
+
+  // --- writes (the user's token) ------------------------------------------------
+
+  private async user<T>(email: string, query: string, variables: Record<string, unknown>): Promise<T> {
+    return this.gh.graphql<T>(await this.gh.userToken(email), query, variables);
+  }
+
+  private async rest<T>(email: string, method: string, path: string, body?: unknown): Promise<T> {
+    return this.gh.call<T>(path, await this.gh.userToken(email), { method, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+  }
+
+  async createIssue(email: string, repo: string, title: string, body: string): Promise<CreatedIssue> {
+    const i = await this.rest<{ id: number; node_id: string; number: number }>(email, "POST", `/repos/${repo}/issues`, { title, body });
+    return { id: i.node_id, databaseId: i.id, repo, number: i.number };
+  }
+
+  async updateIssue(email: string, repo: string, number: number, patch: { title?: string; body?: string }): Promise<void> {
+    await this.rest(email, "PATCH", `/repos/${repo}/issues/${number}`, patch);
+  }
+
+  async closeNotPlanned(email: string, repo: string, number: number): Promise<void> {
+    await this.rest(email, "PATCH", `/repos/${repo}/issues/${number}`, { state: "closed", state_reason: "not_planned" });
+  }
+
+  async addSubIssue(email: string, parent: { repo: string; number: number }, databaseId: number): Promise<void> {
+    await this.rest(email, "POST", `/repos/${parent.repo}/issues/${parent.number}/sub_issues`, { sub_issue_id: databaseId });
+  }
+
+  /** Make an issue depend on exactly these. New links first, so a failure can't unblock it. */
+  async setDependencies(email: string, issue: { repo: string; number: number }, want: number[]): Promise<void> {
+    const path = `/repos/${issue.repo}/issues/${issue.number}/dependencies/blocked_by`;
+    const have = (await this.rest<{ id: number }[]>(email, "GET", `${path}?per_page=100`)).map((d) => d.id);
+    for (const id of want) if (!have.includes(id)) await this.rest(email, "POST", path, { issue_id: id });
+    for (const id of have) if (!want.includes(id)) await this.rest(email, "DELETE", `${path}/${id}`);
+  }
+
+  async createProject(email: string, owner: string, title: string): Promise<ProjectInfo> {
+    const o = await this.user<{ organization: { id: string } | null }>(email, `query($o: String!) { organization(login: $o) { id } }`, { o: owner });
+    if (!o.organization) throw new CommandError(`${owner} isn't an organization you can create Projects in`);
+    const d = await this.user<{ createProjectV2: { projectV2: ProjectInfo } }>(email,
+      `mutation($o: ID!, $t: String!) { createProjectV2(input: {ownerId: $o, title: $t}) { projectV2 { id number title url } } }`,
+      { o: o.organization.id, t: title });
+    return d.createProjectV2.projectV2;
+  }
+
+  /** Open Projects of the organization, to pick an existing one. */
+  async listProjects(owner: string): Promise<ProjectInfo[]> {
+    const d = await this.gh.graphql<{ organization: { projectsV2: { nodes: ((ProjectInfo & { closed: boolean }) | null)[] } } | null }>(
+      await this.gh.planToken(),
+      `query($o: String!) { organization(login: $o) { projectsV2(first: 50) { nodes { id number title url closed } } } }`, { o: owner });
+    return (d.organization?.projectsV2.nodes ?? []).flatMap((p) => (p && !p.closed ? [{ id: p.id, number: p.number, title: p.title, url: p.url }] : []));
+  }
+
+  /**
+   * The Project's Priority and Estimate fields, created if missing. A field
+   * that has the name but doesn't fit is an error: it's the user's, so it is
+   * never changed.
+   */
+  async ensureFields(email: string, projectId: string): Promise<ProjectFields> {
+    type Fields = {
+      priority: { __typename: string; id?: string; options?: { id: string; name: string }[] } | null;
+      estimate: { __typename: string; id?: string; dataType?: string } | null;
+    };
+    const read = async () => {
+      const d = await this.user<{ node: Fields | null }>(email, FIELDS, { id: projectId });
+      if (!d.node) throw new CommandError("GitHub can't find that Project", 404);
+      return d.node;
+    };
+    let f = await read();
+    if (!f.priority || !f.estimate) {
+      if (!f.priority) {
+        await this.user(email, `mutation($p: ID!) { createProjectV2Field(input: {projectId: $p, dataType: SINGLE_SELECT, name: "Priority", singleSelectOptions: [
+          {name: "P0", color: RED, description: ""}, {name: "P1", color: ORANGE, description: ""}, {name: "P2", color: GRAY, description: ""}]}) { clientMutationId } }`, { p: projectId });
+      }
+      if (!f.estimate) {
+        await this.user(email, `mutation($p: ID!) { createProjectV2Field(input: {projectId: $p, dataType: NUMBER, name: "Estimate"}) { clientMutationId } }`, { p: projectId });
+      }
+      f = await read();
+    }
+    const options = Object.fromEntries((f.priority?.options ?? []).map((o) => [o.name, o.id]));
+    if (!f.priority?.id || PRIORITIES.some((p) => !options[p])) {
+      throw new CommandError("the Project's Priority field must be a single select with the options P0, P1 and P2");
+    }
+    if (!f.estimate?.id || f.estimate.dataType !== "NUMBER") throw new CommandError("the Project's Estimate field must be a number");
+    return { priority: { id: f.priority.id, options: options as Record<Priority, string> }, estimate: { id: f.estimate.id } };
+  }
+
+  /** Adding an issue that is already there returns its existing item. */
+  async addItem(email: string, projectId: string, issueId: string): Promise<string> {
+    const d = await this.user<{ addProjectV2ItemById: { item: { id: string } } }>(email,
+      `mutation($p: ID!, $c: ID!) { addProjectV2ItemById(input: {projectId: $p, contentId: $c}) { item { id } } }`, { p: projectId, c: issueId });
+    return d.addProjectV2ItemById.item.id;
+  }
+
+  async setFields(email: string, projectId: string, itemId: string, fields: ProjectFields, v: { priority?: Priority; estimate?: number }): Promise<void> {
+    const set = (field: string, value: object) => this.user(email,
+      `mutation($p: ID!, $i: ID!, $f: ID!, $v: ProjectV2FieldValue!) {
+        updateProjectV2ItemFieldValue(input: {projectId: $p, itemId: $i, fieldId: $f, value: $v}) { clientMutationId } }`,
+      { p: projectId, i: itemId, f: field, v: value });
+    if (v.priority) await set(fields.priority.id, { singleSelectOptionId: fields.priority.options[v.priority] });
+    if (v.estimate !== undefined) await set(fields.estimate.id, { number: v.estimate });
+  }
+
+  /** Move an item right after another one, or to the top. */
+  async moveItem(email: string, projectId: string, itemId: string, afterId?: string): Promise<void> {
+    await this.user(email, `mutation($p: ID!, $i: ID!, $a: ID) {
+      updateProjectV2ItemPosition(input: {projectId: $p, itemId: $i, afterId: $a}) { clientMutationId } }`,
+    { p: projectId, i: itemId, a: afterId ?? null });
+  }
+}
+
+function toIssue(n: IssueNode, found: { item: ItemNode; position: number } | undefined): PlanIssueData {
+  const deps = n.blockedBy.nodes.filter((d) => d !== null);
+  const blockedBy: Dependency[] = deps.map((d) => ({ ref: refOf(d.repository.nameWithOwner, d.number), closed: closedOf(d) }));
+  const priority = PRIORITIES.find((p) => p === found?.item.priority?.name);
+  const estimate = found?.item.estimate?.number;
+  const repo = n.repository.nameWithOwner;
+  return {
+    ref: refOf(repo, n.number), id: n.id, databaseId: Number(n.fullDatabaseId), repo, number: n.number,
+    title: n.title, body: n.body, blockedBy, closed: closedOf(n),
+    // Dependencies in repositories the App can't see are counted but not listed.
+    complete: deps.length === n.blockedBy.totalCount,
+    priority: priority ?? "P2",
+    estimate: typeof estimate === "number" && estimate > 0 ? estimate : 0,
+    position: found?.position ?? Number.MAX_SAFE_INTEGER,
+    itemId: found?.item.id,
+    author: n.author?.login ?? "ghost", created: n.createdAt,
+    editor: n.editor?.login, edited: n.lastEditedAt ?? undefined,
+  };
+}
