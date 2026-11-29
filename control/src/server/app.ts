@@ -19,10 +19,13 @@ const grant = z.object({
 }).strict();
 const host = z.string().min(3).max(253);
 const binding = z.object({ name: z.string().regex(CRED_RE), envVar: z.string().regex(/^[A-Z_][A-Z0-9_]{0,63}$/) });
+const variable = z.object({ name: z.string().regex(/^[A-Z_][A-Z0-9_]{0,63}$/), value: z.string().min(1).max(500) }).strict();
 const spec = z.object({
   grants: z.array(grant).min(1).max(30),
   hosts: z.array(host).max(100),
   credentials: z.array(binding).max(30),
+  // No default: leaving it out of an edit must not clear it.
+  variables: z.array(variable).max(30).optional(),
   logOnly: z.boolean().optional(),
 });
 const credential = z.object({
@@ -60,8 +63,12 @@ const Bodies = {
     approve: z.boolean(),
     narrowed: z.string().min(1).max(253).optional(),
     expiry: z.enum(["run", "1h", "24h", "7d", "never"]).optional(),
+    value: z.string().min(1).max(500).optional(),
+    option: z.number().int().min(0).max(5).optional(),
+    answer: z.string().min(1).max(1000).optional(),
     note: z.string().max(1000).optional(),
-  }).strict().refine((b) => !b.approve || !!b.expiry, "an approval needs an expiry"),
+    // wb checks these against the kind of request; only questions take answers.
+  }).strict().refine((b) => !b.approve || !!b.expiry || b.option !== undefined || !!b.answer, "an approval needs an expiry"),
   notify: z.object({ action: z.enum(["on", "off", "new-topic", "test"]) }),
   review: z.object({ kind: z.enum(["approve", "merge", "send-back"]), comment: z.string().max(4000).optional() }),
 };

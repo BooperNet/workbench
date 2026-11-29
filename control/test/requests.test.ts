@@ -123,6 +123,36 @@ describe("request API", () => {
     expect(ctx.ran("revoke")).toEqual([]);
   });
 
+  it("sends answers and variable values to wb, and audits them", async () => {
+    ctx.ask("rq-00000001", { kind: "question", question: "Which\none?", options: ["A", "B"], reason: "" });
+    ctx.ask("rq-00000002", { kind: "variable", name: "ACCOUNT_ID", suggested: "guess" });
+    const s = (await app.inject("/api/state")).json();
+    const byKind = Object.fromEntries(s.requests.map((r: { kind: string }) => [r.kind, r]));
+    expect(byKind.question).toMatchObject({ question: "Which\none?", options: ["A", "B"], reason: "" });
+    expect(byKind.variable).toMatchObject({ name: "ACCOUNT_ID", suggested: "guess" });
+    expect((await post(url, { approve: true, option: 0 })).statusCode).toBe(200);
+    const varUrl = url.replace("00000001", "00000002");
+    expect((await post(varUrl, { approve: true, value: "42" })).statusCode).toBe(400);
+    expect((await post(varUrl, { approve: true, expiry: "1h", value: "42" })).statusCode).toBe(200);
+    expect(ctx.ran("decide").map((c) => JSON.parse(c.input!))).toEqual([
+      { approve: true, option: 0 }, { approve: true, expiry: "1h", value: "42" }]);
+    for (const bad of [{ option: 9 }, { option: "0" }, { answer: "" }]) {
+      expect((await post(url, { approve: true, ...bad })).statusCode).toBe(400);
+    }
+    expect(readAudit(ctx.cfg.dataDir).find((a) => a.action === "answered question")!.target).toBe("“Which one?” for demo");
+    // Neither adds a network rule.
+    expect(existsSync(join(ctx.home, "rules.json"))).toBe(false);
+  });
+
+  it("changing one part of a setup leaves the variables alone", async () => {
+    const put = (body: unknown) => app.inject({ method: "PUT", url: "/api/workbenches/demo/setup", payload: JSON.stringify(body),
+      headers: { "content-type": "application/json", origin: ORIGIN } });
+    await put({ hosts: [] });
+    await put({ variables: [{ name: "REGION", value: "eu" }] });
+    expect(ctx.ran("set").map((c) => JSON.parse(c.input!))).toEqual([{ hosts: [] }, { variables: [{ name: "REGION", value: "eu" }] }]);
+    expect((await put({ variables: [{ name: "bad name", value: "x" }] })).statusCode).toBe(400);
+  });
+
   it("manages notifications", async () => {
     expect((await post("/api/notify", { action: "test" })).statusCode).toBe(400);
     await post("/api/notify", { action: "on" });
@@ -242,14 +272,17 @@ describe("tick", () => {
     ctx.ask("rq-00000001", { kind: "egress", domain: "secret-host.example.org" });
     ctx.ask("rq-00000002", { kind: "secret", name: "leaky-name", scope: "leaky-scope" });
     ctx.ask("rq-00000003", { kind: "repo", repo: "O/leaky-repo", permission: "write" });
+    ctx.ask("rq-00000004", { kind: "variable", name: "LEAKY_NAME", suggested: "leaky-value" });
+    ctx.ask("rq-00000005", { kind: "question", question: "leaky question", options: ["leaky a", "leaky b"] });
     block();
     for (let i = 0; i < 3; i++) await ctx.control.tick();
     // The block waits on those requests, so it isn't announced on its own.
     expect(ctx.sent.map((m) => m.body)).toEqual([
-      "demo: network access request", "demo: credential request", "demo: repository access request"]);
+      "demo: network access request", "demo: credential request", "demo: repository access request",
+      "demo: variable request", "demo: question for you"]);
     const all = JSON.stringify(ctx.sent);
     for (const s of ["leaky", "secret-host", "IGNORE", "workbench.example"]) expect(all).not.toContain(s);
-    expect(readAudit(ctx.cfg.dataDir).filter((a) => a.actor === "agent:demo")).toHaveLength(3);
+    expect(readAudit(ctx.cfg.dataDir).filter((a) => a.actor === "agent:demo")).toHaveLength(5);
   });
 
   it("announces a blocked run, but not ones from before the first start", async () => {

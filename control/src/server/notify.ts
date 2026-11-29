@@ -11,12 +11,14 @@ import type { NotifyInfo } from "../shared/types.ts";
 import { CommandError } from "./exec.ts";
 import { readJson } from "./state.ts";
 
-export type NotifyEvent = "egress" | "secret" | "repo" | "blocked" | "test";
+export type NotifyEvent = "egress" | "secret" | "repo" | "variable" | "question" | "blocked" | "test";
 
 const TEXT: Record<NotifyEvent, string> = {
   egress: "network access request",
   secret: "credential request",
   repo: "repository access request",
+  variable: "variable request",
+  question: "question for you",
   blocked: "run is blocked",
   test: "test notification",
 };

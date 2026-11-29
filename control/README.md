@@ -13,7 +13,8 @@ bot's.
 **Live today:** standalone headless workbenches (create with per-repo
 permissions, hosts and credentials; start, stop, destroy; log-only), runs
 (start on an issue, live log, stop, resume a blocked run), agent requests
-(approve, narrow, deny, revoke; blocked runs resume by themselves), phone
+(approve, narrow, deny, revoke; answer questions; blocked runs resume by
+themselves), plain variables, phone
 notifications, network rules,
 credentials, PR approve / merge / send back, the audit log and egress.
 **Still mock data** (`?mock`, or when no server answers): plans and the scheduler (Phase 5), interactive workbenches and
@@ -38,8 +39,12 @@ Every 5 seconds the server reads new requests from `$WB_HOME`, adds them to
 the audit log, and runs `wb sweep` where something could have expired.
 Decisions go through `wb decide`, which checks again that they only narrow
 what was asked. When a run is blocked and all its requests are decided
-(approved or denied), the server resumes it, unless the workbench is stopped or
+(approved, denied, answered or dismissed), the server resumes it, unless the workbench is stopped or
 busy. After five failed attempts it shows an error in the Inbox instead.
+
+A question and its options are the agent's text, so you select an option and
+then send it. The reserved variable names in `src/web/credentials.ts` mirror
+`bin/wb`; a test fails if they differ.
 
 **Phone notifications** use [ntfy](https://ntfy.sh) and are off until you turn
 them on under **Activity**:

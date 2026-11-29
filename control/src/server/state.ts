@@ -4,7 +4,7 @@
 import { existsSync, openSync, readFileSync, readSync, readdirSync, statSync, closeSync } from "node:fs";
 import { join } from "node:path";
 import type {
-  Addition, AgentRequest, AuditEntry, Decision, RequestState, Credential, EgressEntry, NetworkRule, RepoGrant, Run, RunEvent, RunStatus, Workbench,
+  Addition, AgentRequest, AuditEntry, Decision, EnvVariable, RequestState, Credential, EgressEntry, NetworkRule, RepoGrant, Run, RunEvent, RunStatus, Workbench,
 } from "../shared/types.ts";
 
 export const LABEL = "dev.boopernet.workbench";
@@ -52,6 +52,7 @@ interface RawWorkbench {
   repos?: string[];
   grants?: RepoGrant[];
   credentials?: { name: string; envVar: string }[];
+  variables?: EnvVariable[];
   allow?: string[];
   github?: "app" | "pat" | "none";
   log_only?: boolean;
@@ -65,6 +66,7 @@ interface RawWorkbench {
 type RawAddition = { id: string; expires?: string; run?: string } & (
   | { kind: "egress"; host: string }
   | { kind: "secret"; name: string; envVar: string }
+  | { kind: "variable"; name: string; value: string }
   | { kind: "repo"; grant: RepoGrant });
 
 /** A decision in requests.json (written by `wb decide` and `wb sweep`). */
@@ -75,6 +77,7 @@ interface RawDecision {
   narrowed?: string;
   expiry?: Decision["expiry"];
   note?: string;
+  answer?: string;
   delivered?: boolean;
 }
 
@@ -255,7 +258,7 @@ export class StateReader {
     }
     const additions: Addition[] = added.map((a) => ({
       ...meta(a), kind: a.kind,
-      what: a.kind === "egress" ? a.host : a.kind === "secret" ? `${a.envVar} (${a.name})` : `${a.grant.repo} (${a.grant.contents})`,
+      what: a.kind === "egress" ? a.host : a.kind === "secret" ? `${a.envVar} (${a.name})` : a.kind === "variable" ? `${a.name}=${a.value}` : `${a.grant.repo} (${a.grant.contents})`,
     }));
     return {
       name: w.name,
@@ -264,6 +267,7 @@ export class StateReader {
       repos: grants.map((g) => g.repo),
       grants,
       credentials,
+      variables: w.variables ?? [],
       github: w.github ?? "none",
       allow,
       additions,
@@ -299,10 +303,10 @@ export class StateReader {
       const base = {
         id, workbench: name, runId: typeof e.run === "string" ? e.run : undefined, created: String(e.ts),
         state, reason: String(e.reason ?? ""), decidedAt: d?.decidedAt,
-        decision: d?.approve === undefined ? undefined : { approve: d.approve, narrowed: d.narrowed, expiry: d.expiry, note: d.note },
+        decision: d?.approve === undefined ? undefined : { approve: d.approve, narrowed: d.narrowed, expiry: d.expiry, note: d.note, answer: d.answer },
         // As in wb: the agent knows what check_requests told it, unless the
         // access only arrives with the next round.
-        delivered: !!d?.delivered || (seen.has(id) && (state !== "approved" || e.kind === "egress")),
+        delivered: !!d?.delivered || (seen.has(id) && (state !== "approved" || e.kind === "egress" || e.kind === "variable")),
       };
       if (e.kind === "egress") return [{ ...base, kind: "egress", domain: String(e.domain) }];
       if (e.kind === "secret") {
@@ -310,6 +314,12 @@ export class StateReader {
         const cred = String(e.name);
         const hosts = Object.hasOwn(creds, cred) ? creds[cred]!.hosts ?? [] : [];
         return [{ ...base, kind: "secret", name: cred, scope: String(e.scope ?? ""), hosts }];
+      }
+      if (e.kind === "variable") {
+        return [{ ...base, kind: "variable", name: String(e.name), suggested: typeof e.suggested === "string" ? e.suggested : undefined }];
+      }
+      if (e.kind === "question") {
+        return [{ ...base, kind: "question", question: String(e.question), options: Array.isArray(e.options) ? e.options.map(String) : [] }];
       }
       if (e.kind === "repo") {
         return [{ ...base, kind: "repo", repo: String(e.repo), permission: e.permission === "write" ? "write" : "read" }];

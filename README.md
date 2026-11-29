@@ -45,8 +45,8 @@ missing access, and their runs resume after your decision (Phase 4).
   into). **Network rules** live in `rules.json`: base hosts for every
   workbench, and a library workbenches opt into.
 - **Agent requests.** An agent that is missing access asks for it with MCP
-  tools (`request_egress`, `request_secret`, `request_repo`, plus
-  `list_credentials`, `check_requests` and `report_status`). The gateway itself answers them at
+  tools (`request_egress`, `request_secret`, `request_repo`,
+  `request_variable`, `ask_user`, plus `list_credentials`, `check_requests` and `report_status`). The gateway itself answers them at
   `http://workbench.internal/mcp` ([`agent_api.py`](gateway/agent_api.py)) and
   records them in `logs/requests.jsonl`. Nothing is forwarded, so a workbench
   has no path to the control plane and needs no token: its gateway identifies
@@ -56,6 +56,16 @@ missing access, and their runs resume after your decision (Phase 4).
   it is attached and under which variable, so agents can ask for the right one
   by its exact name. It never shows values. Every workbench sees the whole
   list, so don't put anything sensitive in those fields.
+- **Plain variables** are non-secret `NAME=value` pairs, set in a workbench's
+  setup (`variables` in its spec) or approved through `request_variable`. You
+  always give the value; the agent can only suggest one, and can use yours
+  straight away through `check_requests`. The variable itself is set from the
+  next round. Agents can read them, so never use them for secrets. Names that
+  change how programs start, load code or find servers are refused
+  (`VAR_RESERVED` and `VAR_PREFIXES` in `bin/wb`), because an approval can
+  outlive the run that asked.
+- **Questions** (`ask_user`) come with 2 to 6 ready-made answers. You pick one
+  or write your own. An answer never gives access to anything.
 - **Approved requests are additions** on top of the setup. An approval can only
   be what was asked or narrower, and always has an expiry: the end of the run,
   1h, 24h, 7d or never. Changing the setup doesn't change them. Run-only
@@ -151,7 +161,8 @@ session id and the token usage in `runs/<id>/run.json`, next to the full
 | Store a credential | `bin/wb cred add sentry --meta '{"envVar":"SENTRY_AUTH_TOKEN","hosts":["sentry.io"]}'` (value on stdin); `cred rotate`, `cred edit`, `cred rm`, `cred ls` |
 | Re-push policies (after `rules.json` changes) | `bin/wb apply [names…]` |
 | Agents' requests | `bin/wb requests demo` |
-| Decide on one | `echo '{"approve":true,"expiry":"run"}' \| bin/wb decide demo rq-…` (optional `narrowed`, `note`) |
+| Decide on one | `echo '{"approve":true,"expiry":"run"}' \| bin/wb decide demo rq-…` (optional `narrowed`, `note`; a variable needs `value`) |
+| Answer a question | `echo '{"approve":true,"option":0}' \| bin/wb decide demo rq-…` (or `"answer":"…"`; `{"approve":false}` dismisses it) |
 | Take approved access back | `bin/wb revoke demo rq-…` |
 | Clean up expired access | `bin/wb sweep` (the control plane does this every 5 s) |
 | Stop one run | `bin/wb stop demo --run <id>` |

@@ -66,7 +66,7 @@ export interface CredentialBinding {
 export interface Addition {
   requestId: string;
   kind: RequestKind;
-  /** The host, "NAME (credential)", or "owner/name (permission)". */
+  /** The host, "NAME (credential)", "owner/name (permission)", or "NAME=value". */
   what: string;
   expires?: Iso;
   untilRun?: string;
@@ -80,12 +80,20 @@ export interface NotifyInfo {
   error?: string;
 }
 
+/** A plain, non-secret environment variable. Readable by the agent. */
+export interface EnvVariable {
+  name: string;
+  value: string;
+}
+
 /** What a workbench is created with; plans can recommend one. */
 export interface WorkbenchSpec {
   grants: RepoGrant[];
   hosts: string[]; // extra hosts beyond the shared base
   /** Credential bindings (env var name per credential). */
   credentials: { name: string; envVar: string }[];
+  /** Non-secret variables. Left out: none, or unchanged when editing. */
+  variables?: EnvVariable[];
   logOnly?: boolean;
 }
 
@@ -120,6 +128,8 @@ export interface Workbench {
   repos: string[]; // "owner/name", same order as grants
   grants: RepoGrant[];
   credentials: CredentialBinding[];
+  /** The setup's plain variables (approved ones are in `additions`). */
+  variables?: EnvVariable[];
   github: GithubAuth;
   /** Extra hosts on top of the shared base allowlist. */
   allow: AllowEntry[];
@@ -198,8 +208,9 @@ export type RunEvent =
 
 // --- Agent requests ---------------------------------------------------------
 
-export type RequestKind = "egress" | "secret" | "repo";
-export type RequestState = "pending" | "approved" | "denied" | "expired";
+export type RequestKind = "egress" | "secret" | "repo" | "variable" | "question";
+/** A question is "answered", or "denied" when dismissed without an answer. */
+export type RequestState = "pending" | "approved" | "answered" | "denied" | "expired";
 
 interface RequestBase {
   id: string;
@@ -231,7 +242,24 @@ export interface RepoRequest extends RequestBase {
   permission: "read" | "write";
 }
 
-export type AgentRequest = EgressRequest | SecretRequest | RepoRequest;
+/** A non-secret variable. The user gives the value; the suggestion is untrusted. */
+export interface VariableRequest extends RequestBase {
+  kind: "variable";
+  name: string;
+  suggested?: string;
+}
+
+/**
+ * A question with ready-made answers, all written by the agent (untrusted).
+ * `reason` is its optional context. An answer never gives access.
+ */
+export interface QuestionRequest extends RequestBase {
+  kind: "question";
+  question: string;
+  options: string[];
+}
+
+export type AgentRequest = EgressRequest | SecretRequest | RepoRequest | VariableRequest | QuestionRequest;
 
 export type Expiry = "run" | "1h" | "24h" | "7d" | "never";
 
@@ -239,7 +267,13 @@ export interface Decision {
   approve: boolean;
   /** Narrowed value, if approved with changes (host or permission). */
   narrowed?: string;
+  /** Not for questions. */
   expiry?: Expiry;
+  /** The value, for an approved variable. */
+  value?: string;
+  /** For a question: an option's index, or your own answer. Once decided, `answer` is the text. */
+  option?: number;
+  answer?: string;
   note?: string;
 }
 

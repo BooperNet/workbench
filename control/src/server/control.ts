@@ -349,11 +349,12 @@ export class Control {
     this.announce(); // the audit log has the request before the decision
     // Same lock as sweeps and runs, so nothing changes the workbench meanwhile.
     const out = await this.locks.run(`wb:${name}`, () =>
-      this.wbJson<{ granted?: string; applied: string }>(["decide", name, id], JSON.stringify(d)));
+      this.wbJson<{ granted?: string; answer?: string; applied: string }>(["decide", name, id], JSON.stringify(d)));
     const asked = describeRequest(req);
-    const verb = !d.approve ? "denied" : d.narrowed ? "approved with changes" : "approved";
+    const question = req.kind === "question";
+    const verb = question ? (d.approve ? "answered" : "dismissed") : !d.approve ? "denied" : d.narrowed ? "approved with changes" : "approved";
     this.audit(`${verb} ${req.kind}`, `${asked} for ${name}`,
-      [out.granted && `granted: ${out.granted}`, d.approve && `expires: ${d.expiry}`, appliedNote(out.applied), d.note]
+      [out.answer && `answer: ${out.answer}`, out.granted && `granted: ${out.granted}`, d.approve && !question && `expires: ${d.expiry}`, !question && appliedNote(out.applied), d.note]
         .filter(Boolean).join("; ") || undefined);
     if (d.approve && req.kind === "egress") await this.ensureLibraryRule(out.granted ?? req.domain, "approved request");
     void this.tick();
@@ -657,7 +658,8 @@ function setupHosts(w: Workbench): string[] {
 
 function describeRequest(r: AgentRequest): string {
   if (r.kind === "egress") return r.domain;
-  return r.kind === "secret" ? r.name : `${r.repo} (${r.permission})`;
+  if (r.kind === "question") return `“${r.question.replace(/\s+/g, " ").slice(0, 200)}”`;
+  return r.kind === "secret" || r.kind === "variable" ? r.name : `${r.repo} (${r.permission})`;
 }
 
 function logError(what: string, e: unknown): void {
@@ -690,6 +692,7 @@ export function describeSpec(s: Partial<WorkbenchSpec>): string {
   }
   if (s.hosts) parts.push(s.hosts.length ? `hosts: ${s.hosts.join(", ")}` : "no extra hosts");
   if (s.credentials) parts.push(s.credentials.length ? `credentials: ${s.credentials.map((c) => `${c.name} as ${c.envVar}`).join(", ")}` : "no credentials");
+  if (s.variables) parts.push(s.variables.length ? `variables: ${s.variables.map((v) => v.name).join(", ")}` : "no variables");
   if (s.logOnly !== undefined) parts.push(s.logOnly ? "log-only" : "enforcing");
   return parts.join(", ");
 }

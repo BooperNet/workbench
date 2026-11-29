@@ -520,7 +520,7 @@ class Requests(Base):
         tools = json.loads((await self.rpc("tools/list")).content)["result"]["tools"]
         self.assertEqual([t["name"] for t in tools], [
             "request_egress", "list_credentials", "request_secret", "request_repo",
-            "check_requests", "report_status"])
+            "request_variable", "ask_user", "check_requests", "report_status"])
 
     async def test_bad_http(self):
         self.assertEqual((await self.post(b"", method="GET")).status_code, 405)
@@ -653,6 +653,55 @@ class Requests(Base):
         text, _ = await self.tool("request_secret", name="stripe", scope="s", reason="x")
         self.assertIn("No credential named stripe is stored", text)
         self.assertEqual([e["name"] for e in self.entries()], ["stripe-test", "stripe"])
+
+    async def test_request_variable(self):
+        write_policy(self.policy, variables=["REGION"], attached={"sentry": "SENTRY_TOKEN"}, agent={
+            "run": "r1", "reserved_env": {"names": ["PATH"], "prefixes": ["PYTHON"],
+                                          "suffixes": ["_PROXY"]}})
+        self.addon.reload(force=True)
+        for name in ("PATH", "PYTHONSTARTUP", "MY_PROXY", "lower", "A-B", "1X", ""):
+            self.assertTrue((await self.tool("request_variable", name=name, reason="x"))[1], name)
+        for bad in ("a\nb", "", 5, "x" * 501):
+            self.assertTrue((await self.tool("request_variable", name="OK_NAME", reason="x",
+                                             suggested_value=bad))[1], bad)
+        for name in ("REGION", "SENTRY_TOKEN"):
+            text, err = await self.tool("request_variable", name=name, reason="x")
+            self.assertFalse(err)
+            self.assertIn("already set", text)
+        self.assertEqual(self.entries(), [])
+        await self.tool("request_variable", name="ACCOUNT_ID", reason="x", suggested_value="42")
+        # Another guess for the same variable is the same request.
+        text, _ = await self.tool("request_variable", name="ACCOUNT_ID", reason="y")
+        self.assertIn("Already requested", text)
+        [e] = self.entries()
+        self.assertEqual((e["kind"], e["name"], e["suggested"]), ("variable", "ACCOUNT_ID", "42"))
+        write_policy(self.policy, agent={"run": "r1", "decisions": {
+            e["id"]: {"state": "approved", "granted": "ACCOUNT_ID=43"}}})
+        self.addon.reload(force=True)
+        [row] = json.loads((await self.tool("check_requests"))[0])
+        self.assertEqual(row["granted"], "ACCOUNT_ID=43")
+        self.assertIn("Use this value now", row["info"])
+
+    async def test_ask_user(self):
+        write_policy(self.policy, agent={"run": "r1"})
+        self.addon.reload(force=True)
+        for bad in (None, "a", [], ["one"], [str(i) for i in range(7)], ["a", 1], ["a", " "],
+                    ["Same", "same"], ["a", "x" * 201]):
+            self.assertTrue((await self.tool("ask_user", question="Q?", options=bad))[1], bad)
+        self.assertTrue((await self.tool("ask_user", question=" ", options=["a", "b"]))[1])
+        self.assertEqual(self.entries(), [])
+        for ctx in ({}, {"context": "Both work."}):
+            await self.tool("ask_user", question="Which one?",
+                            options=["Keep\nit", "Drop\u202e it"], **ctx)
+        [e] = self.entries()
+        self.assertEqual((e["kind"], e["question"], e["options"], e["reason"]),
+                         ("question", "Which one?", ["Keep it", "Drop it"], ""))
+        for decision, want in (({"state": "answered", "answer": "Keep it"}, "answered"),
+                               ({"state": "denied"}, "dismissed without an answer")):
+            write_policy(self.policy, agent={"run": "r1", "decisions": {e["id"]: decision}})
+            self.addon.reload(force=True)
+            [row] = json.loads((await self.tool("check_requests"))[0])
+            self.assertEqual((row["state"], row.get("answer")), (want, decision.get("answer")))
 
     async def test_status(self):
         self.assertFalse((await self.tool("report_status", state="working", summary="tests"))[1])

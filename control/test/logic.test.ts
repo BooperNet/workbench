@@ -47,14 +47,22 @@ describe("decisions", () => {
     expect(s.audit[0]!.detail).toBe("infra is out of scope");
   });
 
+  it("an answer changes no access", () => {
+    const before = initialState();
+    const s = applyDecision(before, "rq-7", { approve: true, option: 1 });
+    expect(s.requests.find((r) => r.id === "rq-7")).toMatchObject({ state: "answered", decision: { answer: "Latest sample" } });
+    expect(s.workbenches).toEqual(before.workbenches);
+    expect(s.rules).toEqual(before.rules);
+  });
+
   it("ignores decisions on requests that are already decided", () => {
     const s0 = initialState();
     expect(applyDecision(s0, "rq-1", { approve: false })).toBe(s0);
   });
 
   it("counts what is waiting on the user", () => {
-    // 3 pending requests, 1 blocked run, 3 PRs, 1 deployment, 1 changed issue, 3 unplanned
-    expect(inboxCount(getState())).toBe(12);
+    // 5 pending requests, 1 blocked run, 3 PRs, 1 deployment, 1 changed issue, 3 unplanned
+    expect(inboxCount(getState())).toBe(14);
   });
 });
 

@@ -142,7 +142,23 @@ HEADER_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 # Env vars a credential may not take: set by the workbench, or too dangerous.
 RESERVED_ENV = {"PATH", "HOME", "USER", "SHELL", "LD_PRELOAD", "LD_LIBRARY_PATH", "NODE_OPTIONS",
                 "PYTHONPATH", "GH_TOKEN", "GITHUB_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
-                "ANTHROPIC_API_KEY", "GIT_ASKPASS", "BASH_ENV", "ENV"}
+                "ANTHROPIC_API_KEY", "GIT_ASKPASS", "BASH_ENV", "ENV",
+                "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PIP_CERT"}
+RESERVED_PREFIXES = ("WB_", "WORKBENCH_", "GIT_", "SSL_", "NODE_")
+# Plain variables may not take these either. An agent can suggest both the name
+# and the value, and an approval can outlive its run, so nothing that changes
+# how programs start, load code or find their servers (mirrored in
+# control/src/web/credentials.ts).
+VAR_RESERVED = {"IFS", "PS4", "PROMPT_COMMAND", "SHELLOPTS", "BASHOPTS", "CDPATH", "TMPDIR",
+                "EDITOR", "VISUAL", "PAGER", "BROWSER", "PERL5OPT", "PERL5LIB", "RUBYOPT",
+                "RUBYLIB", "JAVA_TOOL_OPTIONS", "GOFLAGS", "RUSTC_WRAPPER", "MAKEFLAGS",
+                "DISABLE_AUTOUPDATER", "PWD", "LOGNAME"}
+VAR_PREFIXES = ("ANTHROPIC_", "CLAUDE_", "MCP_", "GH_", "GITHUB_", "LD_", "DYLD_", "PYTHON",
+                "NPM_CONFIG_", "PIP_", "UV_", "CARGO_", "BASH_", "XDG_")
+MAX_VARIABLES = 30
+MAX_VALUE = 500
+MAX_ANSWER = 1000
+REQUEST_KINDS = ("egress", "secret", "repo", "variable", "question")
 REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
 HOST_RE = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 
@@ -218,6 +234,7 @@ def normalize_wb(wb: dict, cfg: dict) -> dict:
     wb.setdefault("credentials", [])
     wb.setdefault("allow", [])
     wb.setdefault("additions", [])
+    wb.setdefault("variables", [])
     return wb
 
 
@@ -284,16 +301,20 @@ def effective(wb: dict, now: float | None = None) -> dict:
     """The workbench with its additions merged in (a copy, never saved)."""
     out = {**wb, "additions": [], "allow": list(wb.get("allow", [])),
            "grants": [dict(g) for g in wb.get("grants", [])],
-           "credentials": list(wb.get("credentials", []))}
+           "credentials": list(wb.get("credentials", [])),
+           "variables": list(wb.get("variables", []))}
     for a in active_additions(wb, now):
         if a["kind"] == "egress":
             if a["host"] not in out["allow"]:
                 out["allow"].append(a["host"])
         elif a["kind"] == "secret":
             # The setup wins if it has since taken the credential or variable.
-            if not any(b["name"] == a["name"] or b["envVar"] == a["envVar"]
-                       for b in out["credentials"]):
+            if not any(b["name"] == a["name"] for b in out["credentials"]) \
+                    and a["envVar"] not in env_names(out):
                 out["credentials"].append({"name": a["name"], "envVar": a["envVar"]})
+        elif a["kind"] == "variable":
+            if a["name"] not in env_names(out):
+                out["variables"].append({"name": a["name"], "value": a["value"]})
         elif a["kind"] == "repo":
             have = next((g for g in out["grants"]
                          if g["repo"].lower() == a["grant"]["repo"].lower()), None)
@@ -304,6 +325,12 @@ def effective(wb: dict, now: float | None = None) -> dict:
                     have[k] = max(have[k], a["grant"][k], key=RANK.__getitem__)
     out["repos"] = [g["repo"] for g in out["grants"]]
     return out
+
+
+def env_names(wb: dict) -> set[str]:
+    """Variable names taken by the setup's credentials and plain variables."""
+    return {b["envVar"] for b in wb.get("credentials", [])} | \
+           {v["name"] for v in wb.get("variables", [])}
 
 
 def decisions_path(name: str) -> Path:
@@ -330,14 +357,15 @@ def load_requests(name: str) -> list[dict]:
             continue
         if e.get("event") == "seen":
             seen.add(e["id"])
-        elif e.get("event") == "request" and e.get("kind") in ("egress", "secret", "repo"):
+        elif e.get("event") == "request" and e.get("kind") in REQUEST_KINDS:
             rows.append(e)
     for r in rows:
         d = decided.get(r["id"], {})
         r["state"] = d.get("state", "pending")
         # The agent already knows what check_requests told it, unless the
         # access only arrives with the next round.
-        told = r["id"] in seen and (r["state"] != "approved" or r["kind"] == "egress")
+        told = r["id"] in seen and (r["state"] != "approved"
+                                     or r["kind"] in ("egress", "variable"))
         r["delivered"] = bool(d.get("delivered")) or told
         r["decided"] = d
     return rows
@@ -374,15 +402,23 @@ def request_target(r: dict) -> str:
         return f"network access to {r['domain']}"
     if r["kind"] == "secret":
         return f"credential {r['name']}"
+    if r["kind"] == "variable":
+        return f"variable {r['name']}"
+    if r["kind"] == "question":
+        return f"question \"{' '.join(r['question'].split())[:200]}\""
     return f"{r['permission']} access to {r['repo']}"
 
 
 def decision_message(requests: list[dict]) -> str:
     """What the agent is told about decisions when its run resumes."""
-    lines = ["The user decided on your access requests:"]
+    lines = ["The user responded to your requests:"]
     for r in requests:
         d = r["decided"]
         line = f"- {r['id']}, {request_target(r)}: {r['state']}"
+        if r["state"] == "answered":
+            line += f": {d.get('answer')}"
+        elif r["kind"] == "question" and r["state"] == "denied":
+            line = line.removesuffix("denied") + "dismissed without an answer"
         if r["state"] == "approved":
             if d.get("granted"):
                 line += f" as {d['granted']}"
@@ -393,7 +429,8 @@ def decision_message(requests: list[dict]) -> str:
         if d.get("note"):
             line += f". Note from the user: {d['note']}"
         lines.append(line)
-    lines.append("Continue the task. Don't work around a denied request. If you still can't "
+    lines.append("Continue the task. Don't work around a denied request. An answer doesn't "
+                 "give you access to anything. If you still can't "
                  "finish, end with BLOCKED and say what you need.")
     return "\n".join(lines)
 
@@ -428,7 +465,18 @@ def make_addition(cfg: dict, wb: dict, req: dict, decision: dict) -> tuple[dict,
             raise WbError(f"{req['name']} is already attached")
         binding = validate_bindings([*current, {"name": req["name"]}], creds)[-1]
         add.update(binding)
+        if binding["envVar"] in {v["name"] for v in effective(wb)["variables"]}:
+            raise WbError(f"a plain variable already uses {binding['envVar']}")
         granted = f"the variable {binding['envVar']}"
+    elif req["kind"] == "variable":
+        # The user's value, never the agent's suggestion on its own.
+        if narrowed:
+            raise WbError("a variable has a value, not a narrower form")
+        var = validate_variable({"name": req["name"], "value": decision.get("value")})
+        if var["name"] in env_names(effective(wb)):
+            raise WbError(f"{var['name']} is already set")
+        add.update(var)
+        granted = f"{var['name']}={var['value']}"
     else:
         perm = narrowed or req["permission"]
         if perm not in ("read", "write") or RANK[perm] > RANK[req["permission"]]:
@@ -472,10 +520,24 @@ def cred_secret(name: str) -> str:
 def validate_env(env: str) -> str:
     if not ENV_RE.match(env):
         raise WbError(f"env var must be UPPER_SNAKE_CASE: {env!r}")
-    if env in RESERVED_ENV or env.startswith(("WB_", "WORKBENCH_", "GIT_", "SSL_", "NODE_")) \
-            or env.lower().endswith("_proxy") or env in ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"):
+    if env in RESERVED_ENV or env.startswith(RESERVED_PREFIXES) \
+            or env.lower().endswith("_proxy"):
         raise WbError(f"{env} is set by the workbench itself or is not allowed")
     return env
+
+
+def validate_variable(v: dict) -> dict:
+    """A plain, non-secret variable: a safe name and a one-line value."""
+    name = validate_env(str(v.get("name", "")))
+    if name in VAR_RESERVED or name.startswith(VAR_PREFIXES):
+        raise WbError(f"{name} can't be set as a plain variable")
+    value = v.get("value")
+    if not isinstance(value, str) or not value.strip():
+        raise WbError(f"{name} needs a value")
+    value = value.strip()
+    if len(value) > MAX_VALUE or not value.isprintable():
+        raise WbError(f"{name}: the value must be one line of at most {MAX_VALUE} characters")
+    return {"name": name, "value": value}
 
 
 def validate_bindings(bindings: list[dict], creds: dict[str, dict]) -> list[dict]:
@@ -543,13 +605,17 @@ def build_policy(cfg: dict, wb: dict) -> dict:
     policy["agent"] = {
         "run": wb.get("active_run"),
         "closed": sorted(decided),
-        "decisions": {i: {k: d[k] for k in ("state", "granted", "expires", "note") if d.get(k)}
+        "decisions": {i: {k: d[k] for k in ("state", "granted", "expires", "note", "answer") if d.get(k)}
                       for i, d in recent},
         # What agents may know about stored credentials, so they can ask for
         # the right one by name. Built field by field: never a value.
         "credentials": [{"name": n, "description": c.get("description", ""),
                          "scope": c.get("scope", ""), "hosts": c.get("hosts", []),
                          "delivery": c["delivery"]} for n, c in sorted(load_creds().items())],
+        # So the gateway can refuse a request the user could never approve.
+        "reserved_env": {"names": sorted(RESERVED_ENV | VAR_RESERVED),
+                         "prefixes": [*RESERVED_PREFIXES, *VAR_PREFIXES],
+                         "suffixes": ["_PROXY"]},
     }
     return policy
 
@@ -574,6 +640,8 @@ def plain_policy(cfg: dict, wb: dict) -> dict:
         "allow": allow,
         # Part of each step of the policy, so it follows expiry.
         "attached": {b["name"]: b["envVar"] for b, _ in bound_creds(wb)},
+        # Names only: each step repeats them, and the policy must stay small.
+        "variables": [v["name"] for v in wb.get("variables", [])],
         "secrets": [],
     }
     auth = wb.get("github", "none")
@@ -672,6 +740,8 @@ def workbench_env(cfg: dict, wb: dict, mode: str) -> list[str]:
     if mode == "rc" and wb["repos"]:
         env["WORKBENCH_DIR"] = f"/workspace/{wb['repos'][0].split('/', 1)[1]}"
         env["WB_CONTAINER"] = f"wb-{wb['name']}-rc"
+    for v in wb["variables"]:
+        env.setdefault(v["name"], v["value"])  # never over the workbench's own
     out: list[str] = []
     for k, v in env.items():
         out += ["-e", f"{k}={v}"]
@@ -1070,6 +1140,17 @@ def apply_spec(cfg: dict, wb: dict, spec: dict) -> dict:
         wb["allow"] = sorted({validate_host(h) for h in spec["hosts"]})
     if "credentials" in spec:
         wb["credentials"] = validate_bindings(spec["credentials"], load_creds())
+    if "variables" in spec:
+        variables = [validate_variable(v) for v in spec["variables"]]
+        if len(variables) > MAX_VARIABLES:
+            raise WbError(f"at most {MAX_VARIABLES} variables")
+        if len({v["name"] for v in variables}) != len(variables):
+            raise WbError("a variable is listed twice")
+        wb["variables"] = variables
+    both = {b["envVar"] for b in wb.get("credentials", [])} & \
+           {v["name"] for v in wb.get("variables", [])}
+    if both:
+        raise WbError(f"{sorted(both)[0]} is both a credential's variable and a plain one")
     if "logOnly" in spec:
         wb["log_only"] = bool(spec["logOnly"])
     check_owner(wb)
@@ -1226,6 +1307,21 @@ def cmd_requests(args: argparse.Namespace) -> None:
         print("no requests")
 
 
+def pick_answer(req: dict, decision: dict) -> str:
+    """The chosen option (by number) or the user's own words; exactly one."""
+    option, answer = decision.get("option"), decision.get("answer")
+    if (option is None) == (answer is None):
+        raise WbError("answer with either an option or your own text")
+    if option is not None:
+        options = req.get("options") or []
+        if type(option) is not int or not 0 <= option < len(options):
+            raise WbError("no such option")
+        return str(options[option])
+    if not isinstance(answer, str) or not answer.strip() or len(answer) > MAX_ANSWER:
+        raise WbError(f"the answer must be 1 to {MAX_ANSWER} characters")
+    return answer.strip()
+
+
 def cmd_decide(args: argparse.Namespace) -> None:
     """Record the user's decision on a request and apply it."""
     cfg = load_config()
@@ -1242,9 +1338,13 @@ def cmd_decide(args: argparse.Namespace) -> None:
     record: dict = {"state": "approved" if decision["approve"] else "denied",
                     "decidedAt": now_iso(), "approve": decision["approve"],
                     **({"note": note} if note else {})}
-    if decision["approve"]:
-        if run_over(thread_status(args.name), req.get("run")):
-            raise WbError("the run that asked has ended")
+    if decision["approve"] and run_over(thread_status(args.name), req.get("run")):
+        raise WbError("the run that asked has ended")
+    if req["kind"] == "question":
+        # Only an answer: no addition, so it can't give access to anything.
+        if decision["approve"]:
+            record.update(state="answered", answer=pick_answer(req, decision))
+    elif decision["approve"]:
         if len(wb["additions"]) >= MAX_ADDITIONS:
             raise WbError(f"{args.name} already has {MAX_ADDITIONS} approved additions; "
                           "revoke some first")
@@ -1713,7 +1813,9 @@ def main(argv: list[str] | None = None) -> None:
 
     s = sub.add_parser("decide", help="approve or deny a request (decision JSON on stdin)",
                        description='Reads {"approve": bool, "expiry": "run|1h|24h|7d|never", '
-                                   '"narrowed": "...", "note": "..."} from stdin.')
+                                   '"narrowed": "...", "note": "..."} from stdin. For a variable, '
+                                   'add "value". For a question, give "option" (a number from 0) '
+                                   'or "answer" instead of an expiry.')
     s.add_argument("name")
     s.add_argument("id")
     s.set_defaults(func=cmd_decide)

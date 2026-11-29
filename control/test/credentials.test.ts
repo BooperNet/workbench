@@ -1,5 +1,6 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { credentialHosts, envValue, envVarError, placeholder } from "../src/web/credentials";
+import { credentialHosts, envValue, envVarError, placeholder, variableError } from "../src/web/credentials";
 import { recommendation } from "../src/web/grants";
 import { CREDENTIALS, plans } from "../src/web/mock";
 import { applyDecision, initialState } from "../src/web/store";
@@ -47,5 +48,29 @@ describe("plan recommendations", () => {
     expect(recommendation("BooperNet/workbench", 8, plans).spec.credentials)
       .toEqual([{ name: "cloudflare-api", envVar: "CLOUDFLARE_API_TOKEN" }]);
     expect(recommendation("BooperNet/phone-remote", 15, plans).spec.credentials.map((c) => c.name)).toEqual(["sentry"]);
+  });
+});
+
+describe("plain variables", () => {
+  it("refuses reserved names, duplicates and bad values", () => {
+    expect(variableError({ name: "ACCOUNT_ID", value: "42" }, [])).toBeUndefined();
+    for (const name of ["PATH", "ANTHROPIC_BASE_URL", "PYTHONSTARTUP", "ALL_PROXY", "TMPDIR", "lower", ""]) {
+      expect(variableError({ name, value: "x" }, []), name).toBeDefined();
+    }
+    expect(variableError({ name: "A", value: "x" }, ["A"])).toContain("already used");
+    for (const value of ["", " ", "a\nb", "x".repeat(501)]) expect(variableError({ name: "A", value }, [])).toBeDefined();
+  });
+
+  it("has the same reserved names as bin/wb", () => {
+    const wb = readFileSync(new URL("../../bin/wb", import.meta.url), "utf8");
+    const list = (start: string, end: string) =>
+      [...wb.split(start)[1]!.split(end)[0]!.matchAll(/"([A-Z0-9_]+)"/g)].map((m) => m[1]!);
+    const names = [...list("\nRESERVED_ENV = {", "}"), ...list("\nVAR_RESERVED = {", "}")];
+    const prefixes = [...list("\nRESERVED_PREFIXES = (", ")"), ...list("\nVAR_PREFIXES = (", ")")];
+    expect(names.length).toBeGreaterThan(35);
+    expect(prefixes.length).toBeGreaterThan(15);
+    for (const name of [...names, ...prefixes.map((p) => `${p}X`)]) {
+      expect(variableError({ name, value: "x" }, []), name).toContain("can't be set");
+    }
   });
 });

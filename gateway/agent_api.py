@@ -34,10 +34,16 @@ MAX_REQUESTS_PER_DAY = 50
 MAX_STATUS_PER_DAY = 200
 MAX_REASON = 1000
 MAX_SHORT = 300
+MAX_VALUE = 500
+MAX_OPTION = 200
+MIN_OPTIONS, MAX_OPTIONS = 2, 6
+# What makes two requests the same, whatever else they say.
+SAME = ("kind", "domain", "name", "repo", "permission", "question")
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26")
 
 HOST_RE = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+ENV_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
 CRED_RE = re.compile(r"^[a-z][a-z0-9-]{1,39}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
 # Names that resolve inside the host or its networks, never public services.
@@ -46,9 +52,9 @@ INTERNAL_SUFFIXES = (".internal", ".local", ".localhost", ".localdomain", ".lan"
 STATES = ["working", "waiting", "blocked", "done"]
 
 
-def _schema(props: dict[str, Any]) -> dict[str, Any]:
-    return {"type": "object", "properties": props, "required": list(props),
-            "additionalProperties": False}
+def _schema(props: dict[str, Any], optional: tuple[str, ...] = ()) -> dict[str, Any]:
+    return {"type": "object", "properties": props,
+            "required": [p for p in props if p not in optional], "additionalProperties": False}
 
 
 def _text(description: str, limit: int) -> dict[str, Any]:
@@ -84,8 +90,31 @@ TOOLS = [
          "repo": _text("OWNER/NAME", 140),
          "permission": {"type": "string", "enum": ["read", "write"]},
          "reason": REASON})},
+    {"name": "request_variable",
+     "description": "Ask the user for a non-secret setting you can't work out yourself, for "
+                    "example an account ID or a region, as an environment variable. Never for "
+                    "passwords, tokens or keys: use request_secret.",
+     "inputSchema": _schema({
+         "name": _text("Variable name in UPPER_SNAKE_CASE.", 64),
+         "suggested_value": _text("Your best guess, if you have one. The user decides the value.",
+                                  MAX_VALUE),
+         "reason": REASON}, optional=("suggested_value",))},
+    {"name": "ask_user",
+     "description": "Ask the user to make a decision, with ready-made answers. They pick one or "
+                    "write their own. Use it when the choice is really theirs, not for "
+                    "confirmation. An answer never gives access: use the request tools for that. "
+                    "Never ask for secrets.",
+     "inputSchema": _schema({
+         "question": _text("One clear question that makes sense on its own.", MAX_REASON),
+         "options": {"type": "array", "minItems": MIN_OPTIONS, "maxItems": MAX_OPTIONS,
+                     "description": "Different, specific answers, the recommended one first. "
+                                    "Don't add 'Other': the user can always write their own.",
+                     "items": {"type": "string", "maxLength": MAX_OPTION}},
+         "context": _text("What the user needs to know to decide.", MAX_REASON)},
+         optional=("context",))},
     {"name": "check_requests",
-     "description": "List your access requests in this run and the user's decisions.",
+     "description": "List your requests and questions in this run, with the user's decisions "
+                    "and answers.",
      "inputSchema": _schema({})},
     {"name": "report_status",
      "description": "Tell the user what you are doing. This is not a request and gets no answer.",
@@ -173,8 +202,8 @@ class AgentApi:
             asked = [e for e in self._read("requests.jsonl") if e.get("event") == "request"]
             pending = [e for e in asked if e.get("id") not in closed]
             for e in pending:
-                if e.get("run") == run and all(e.get(k) == v for k, v in what.items()):
-                    return f"Already requested as {e['id']}; the user hasn't decided yet."
+                if e.get("run") == run and all(e.get(k) == what.get(k) for k in SAME):
+                    return f"Already requested as {e['id']}; the user hasn't responded yet."
             if len(pending) >= MAX_PENDING:
                 raise ToolError(f"{MAX_PENDING} requests are already waiting for the user")
             if self._today(asked) >= MAX_REQUESTS_PER_DAY:
@@ -184,9 +213,10 @@ class AgentApi:
                 "event": "request", "id": rid,
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "run": run, **what, "reason": reason})
-        return (f"Request {rid} was sent to the user. It is not approved yet. Continue with work "
-                "that doesn't need it and use check_requests later. If nothing else is left, end "
-                "your final message with BLOCKED; the run resumes when the user has decided.")
+        return (f"Request {rid} was sent to the user, who hasn't responded yet. Continue with "
+                "work that doesn't need it and use check_requests later. If nothing else is left, "
+                "end your final message with BLOCKED; the run resumes when the user has "
+                "responded to all your requests.")
 
     def _check(self, agent: dict[str, Any]) -> str:
         decisions = agent.get("decisions") or {}
@@ -199,12 +229,17 @@ class AgentApi:
                 if e.get("event") != "request" or e.get("run") != run:
                     continue
                 rid = e["id"]
-                row = {k: e[k] for k in ("id", "kind", "domain", "name", "repo", "permission")
-                       if k in e}
+                row = {k: e[k] for k in ("id", *SAME) if k in e}
                 d = decisions.get(rid)
                 row["state"] = d["state"] if d else "pending"
                 if d:
-                    row.update({k: d[k] for k in ("granted", "expires", "note") if d.get(k)})
+                    row.update({k: d[k] for k in ("granted", "expires", "note", "answer")
+                                if d.get(k)})
+                    if d["state"] == "denied" and e.get("kind") == "question":
+                        row["state"] = "dismissed without an answer"
+                    if d["state"] == "approved" and e.get("kind") == "variable":
+                        row["info"] = ("Use this value now. The variable itself is set when the "
+                                       "run resumes.")
                     if d["state"] == "approved" and e.get("kind") == "secret":
                         row["info"] = ("Available when the run resumes. If you need it, end your "
                                        "final message with BLOCKED.")
@@ -230,6 +265,19 @@ class AgentApi:
                     "request_repo.")
         return json.dumps(rows, indent=1)
 
+    def _ask(self, agent: dict[str, Any], args: dict[str, Any]) -> str:
+        question = clean(args.get("question"), "question", MAX_REASON)
+        options = args.get("options")
+        if not isinstance(options, list) or not MIN_OPTIONS <= len(options) <= MAX_OPTIONS:
+            raise ToolError(f"options must be a list of {MIN_OPTIONS} to {MAX_OPTIONS} answers")
+        options = [" ".join(clean(o, "each option", MAX_OPTION).split()) for o in options]
+        if len({o.lower() for o in options}) != len(options):
+            raise ToolError("options must be different from each other")
+        context = args.get("context")
+        context = clean(context, "context", MAX_REASON) if context is not None else ""
+        return self._request(agent, {"kind": "question", "question": question,
+                                     "options": options}, context)
+
     def call(self, name: str, args: dict[str, Any], agent: dict[str, Any], allowed: Any) -> str:
         tool = next((t for t in TOOLS if t["name"] == name), None)
         if tool is None:
@@ -253,6 +301,8 @@ class AgentApi:
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     "run": agent.get("run"), "state": state, "summary": summary})
             return "Recorded."
+        if name == "ask_user":
+            return self._ask(agent, args)
         reason = clean(args.get("reason"), "reason", MAX_REASON)
         if name == "request_egress":
             domain = check_domain(args.get("domain"))
@@ -273,6 +323,25 @@ class AgentApi:
                 text += (f" No credential named {cred} is stored, so the user has to create it "
                          "first. If one in list_credentials fits, request that one instead.")
             return text
+        if name == "request_variable":
+            var = clean(args.get("name"), "name", 64)
+            if not ENV_RE.match(var):
+                raise ToolError("name must be UPPER_SNAKE_CASE")
+            rules = agent.get("reserved_env") or {}
+            if var in rules.get("names", []) or var.startswith(tuple(rules.get("prefixes", []))) \
+                    or var.endswith(tuple(rules.get("suffixes", []))):
+                raise ToolError(f"{var} is reserved and can't be requested")
+            if var in (agent.get("variables") or []) \
+                    or var in (agent.get("attached") or {}).values():
+                return (f"{var} is already set. If it isn't in your environment, it arrives with "
+                        "the run's next round. If you need another value, use ask_user.")
+            what = {"kind": "variable", "name": var}
+            if args.get("suggested_value") is not None:
+                value = clean(args["suggested_value"], "suggested_value", MAX_VALUE)
+                if "\n" in value:
+                    raise ToolError("suggested_value must be one line")
+                what["suggested"] = value
+            return self._request(agent, what, reason)
         repo = clean(args.get("repo"), "repo", 140)
         if not REPO_RE.match(repo):
             raise ToolError("repo must be OWNER/NAME")

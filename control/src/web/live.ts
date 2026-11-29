@@ -121,7 +121,7 @@ const notLive = (what: string) => () => { say(`${what} isn't live yet`); };
 
 const liveActions: Partial<typeof actions> = {
   async createWorkbench(input: CreateInput) {
-    const spec: WorkbenchSpec = { grants: input.grants, hosts: input.allow, credentials: input.credentials, logOnly: input.logOnly };
+    const spec: WorkbenchSpec = { grants: input.grants, hosts: input.allow, credentials: input.credentials, variables: input.variables ?? [], logOnly: input.logOnly };
     const w = await act(`Creating ${input.name}…`, () => api<Workbench>("POST", "/api/workbenches", {
       name: input.name, spec,
       ...(input.startIssue ? { startIssue: { repo: input.startIssue.repo, number: input.startIssue.number } } : {}),
@@ -161,6 +161,10 @@ const liveActions: Partial<typeof actions> = {
   },
   setGrants(name, grants) {
     void setup(name, { grants }, "Saving permissions…", `${name}: permissions saved`);
+  },
+  setVariables(name, variables) {
+    void act("Saving variables…", () => api("PUT", `/api/workbenches/${enc(name)}/setup`, { variables }),
+      () => `${name}: variables saved; they apply from the next round`);
   },
   allowHost(name, host) {
     const w = wbOf(name);
@@ -256,8 +260,9 @@ const liveActions: Partial<typeof actions> = {
   decide(id, d) {
     const r = getState().requests.find((x) => x.id === id);
     if (!r) return;
-    const note = d.approve ? "Approved" : "Denied";
-    void act(d.approve ? "Approving…" : "Denying…",
+    const question = r.kind === "question";
+    const note = question ? (d.approve ? "Answer sent" : "Question dismissed") : d.approve ? "Approved" : "Denied";
+    void act(question ? "Sending…" : d.approve ? "Approving…" : "Denying…",
       () => api<{ applied: string }>("POST", `/api/workbenches/${enc(r.workbench)}/requests/${enc(id)}/decision`, d),
       ({ applied }) => (d.approve && applied === "next-run" ? `${note}; applies when the run resumes` : note));
   },

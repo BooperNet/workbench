@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { AgentRequest, Deployment, Expiry, PlanIssue, PullRequest, Run } from "../../shared/types";
 import { ChecksPill } from "../components/status";
 import { Card, Empty, Icon, Pill, Section, Segmented, Sheet, Untrusted } from "../components/ui";
-import { envValue } from "../credentials";
+import { envValue, variableError } from "../credentials";
 import { relTime, runRef, shortRepo, validHost, withinPattern } from "../format";
 import { href } from "../router";
 import { actions, changedIssues, EXPIRY_LABEL, useStore } from "../store";
@@ -16,6 +16,7 @@ function warnings(r: AgentRequest): string[] {
   }
   if (r.kind === "repo" && r.permission === "write") w.push("Write lets the agent push branches and open PRs there.");
   if (r.kind === "egress" && r.domain.startsWith("*.")) w.push("Wildcard: covers every subdomain. Narrow it if you can.");
+  if (r.kind === "variable") w.push("Agents can read the value, and it can end up in logs. Never enter a secret.");
   if (r.kind === "secret") w.push("The agent can use everything the stored credential allows, whatever scope it asked for.");
   return w;
 }
@@ -24,9 +25,59 @@ const KIND = {
   egress: { icon: "globe", title: "Network access" },
   secret: { icon: "key", title: "Credential" },
   repo: { icon: "repo", title: "Repository access" },
+  variable: { icon: "terminal", title: "Variable" },
 } as const;
 
-function RequestCard({ r }: { r: AgentRequest }) {
+type AccessRequest = Exclude<AgentRequest, { kind: "question" }>;
+
+/**
+ * The question and its options are the agent's text, so picking an option and
+ * sending it are separate steps, and the buttons only hold our own words.
+ */
+function QuestionCard({ r }: { r: Extract<AgentRequest, { kind: "question" }> }) {
+  const run = useStore((s) => s.runs.find((x) => x.id === r.runId && x.workbench === r.workbench));
+  const [pick, setPick] = useState<number | "own">();
+  const [text, setText] = useState("");
+  const own = pick === "own";
+  const words = text.trim();
+  return (
+    <Card className="request">
+      <div className="row between">
+        <div className="row gap-s muted small"><Icon name="alert" size={15} /> Question</div>
+        <span className="muted small">{relTime(r.created)}</span>
+      </div>
+      <div className="row gap-s wrap small">
+        <a className="chip" href={href({ name: "workbench", wb: r.workbench, tab: "overview" })}><Icon name="bench" size={13} /> {r.workbench}</a>
+        {run && <a className="chip" href={href({ name: "run", id: run.id })}>run {run.id} · {runRef(run)}</a>}
+      </div>
+      <Untrusted label="Agent's question">{r.question}</Untrusted>
+      {r.reason && <Untrusted label="Context">{r.reason}</Untrusted>}
+      <fieldset className="question-options">
+        <legend className="small muted">Answers suggested by the agent (untrusted)</legend>
+        {r.options.map((o, i) => (
+          <label key={i}><input type="radio" name={r.id} checked={pick === i} onChange={() => setPick(i)} /><span>{o}</span></label>
+        ))}
+        <label><input type="radio" name={r.id} checked={own} onChange={() => setPick("own")} /><span><em>Write your own answer</em></span></label>
+      </fieldset>
+      {pick !== undefined && (
+        <label className="field">
+          <span>{own ? "Your answer" : "Comment (optional)"}</span>
+          <textarea rows={2} maxLength={1000} value={text} onChange={(e) => setText(e.target.value)} />
+        </label>
+      )}
+      <div className="actions">
+        <button className="btn" onClick={() => actions.decide(r.id, { approve: false })}>Dismiss</button>
+        <button className="btn primary" disabled={pick === undefined || (own && !words)} onClick={() => {
+          actions.decide(r.id, own ? { approve: true, answer: words }
+            : { approve: true, option: pick as number, note: words || undefined });
+        }}>Send answer</button>
+      </div>
+      <p className="fine">An answer never gives the agent access to anything, whatever the question says. Don't include secrets.</p>
+    </Card>
+  );
+}
+
+function RequestCard({ r }: { r: AccessRequest }) {
   const [open, setOpen] = useState(false);
   const run = useStore((s) => s.runs.find((x) => x.id === r.runId));
   const k = KIND[r.kind];
@@ -43,6 +94,7 @@ function RequestCard({ r }: { r: AgentRequest }) {
       <div className="target mono">
         {r.kind === "egress" && r.domain}
         {r.kind === "secret" && <>{r.name}<span className="target-sub">{r.hosts.length ? `stored, for ${r.hosts.join(", ")}` : "not stored, or has no hosts"}</span></>}
+        {r.kind === "variable" && r.name}
         {r.kind === "repo" && <>{r.repo}<span className="target-sub">{r.permission}</span></>}
       </div>
       <div className="row gap-s wrap small">
@@ -52,6 +104,7 @@ function RequestCard({ r }: { r: AgentRequest }) {
         {run && <a className="chip" href={href({ name: "run", id: run.id })}>run {run.id} · {runRef(run)}</a>}
       </div>
       {r.kind === "secret" && <Untrusted label="Scope the agent asked for">{r.scope}</Untrusted>}
+      {r.kind === "variable" && r.suggested && <Untrusted label="Suggested value">{r.suggested}</Untrusted>}
       <Untrusted>{r.reason}</Untrusted>
       {warns.map((w) => <p key={w} className="warn-line"><Icon name="alert" size={14} /> {w}</p>)}
       <div className="actions">
@@ -98,14 +151,16 @@ function SecretEffect({ r }: { r: Extract<AgentRequest, { kind: "secret" }> }) {
   );
 }
 
-function DecideForm({ r, onDone }: { r: AgentRequest; onDone: () => void }) {
-  const requested = r.kind === "egress" ? r.domain : r.kind === "repo" ? r.permission : r.scope;
+function DecideForm({ r, onDone }: { r: AccessRequest; onDone: () => void }) {
+  const requested = r.kind === "egress" ? r.domain : r.kind === "repo" ? r.permission : r.kind === "variable" ? r.suggested ?? "" : r.scope;
   const [value, setValue] = useState(requested);
   const [expiry, setExpiry] = useState<Expiry>(r.runId ? "run" : "1h");
   const missing = useStore((s) => r.kind === "secret" && !s.credentials.some((c) => c.name === r.name));
   const [note, setNote] = useState("");
   const egressError = r.kind === "egress" && (!validHost(value) || !withinPattern(value, r.domain))
     ? `Must be ${r.domain} or narrower` : undefined;
+  const isVar = r.kind === "variable";
+  const varError = isVar ? variableError({ name: r.name, value }, []) : undefined;
   return (
     <form className="form" onSubmit={(e) => { e.preventDefault(); }}>
       {r.kind === "egress" && (
@@ -125,6 +180,15 @@ function DecideForm({ r, onDone }: { r: AgentRequest; onDone: () => void }) {
             options={[{ value: "read", label: "Read" }, ...(r.permission === "write" ? [{ value: "write", label: "Write" }] : [])]} />
         </label>
       )}
+      {isVar && (
+        <label className="field">
+          <span>Value for <span className="mono">{r.name}</span></span>
+          <input className="mono" value={value} maxLength={500} onChange={(e) => setValue(e.target.value)}
+            autoCapitalize="off" autoCorrect="off" spellCheck={false} />
+          <small className={varError ? "error" : "muted"}>{varError ?? (r.suggested
+            ? "Filled in with the agent's suggestion. Check it before you approve." : "Not a secret: the agent can read it.")}</small>
+        </label>
+      )}
       {r.kind === "secret" && <SecretEffect r={r} />}
       <div className="field">
         <span>Expires</span>
@@ -141,12 +205,13 @@ function DecideForm({ r, onDone }: { r: AgentRequest; onDone: () => void }) {
       <div className="actions">
         <button type="button" className="btn danger"
           onClick={() => { actions.decide(r.id, { approve: false, note: note || undefined }); onDone(); }}>Deny</button>
-        <button type="button" className="btn primary" disabled={!!egressError || missing}
+        <button type="button" className="btn primary" disabled={!!egressError || !!varError || missing}
           onClick={() => {
-            actions.decide(r.id, { approve: true, expiry, narrowed: value !== requested ? value : undefined, note: note || undefined });
+            actions.decide(r.id, { approve: true, expiry, note: note || undefined,
+              ...(isVar ? { value: value.trim() } : { narrowed: value !== requested ? value : undefined }) });
             onDone();
           }}>
-          Approve{value !== requested ? " narrowed" : ""}
+          Approve{!isVar && value !== requested ? " narrowed" : ""}
         </button>
       </div>
     </form>
@@ -166,7 +231,7 @@ function BlockedCard({ run }: { run: Run }) {
       </div>
       <p className="title">{run.issueTitle}</p>
       <Untrusted label="Agent's question">{run.detail ?? ""}</Untrusted>
-      {waiting > 0 && <p className="small">Resumes by itself when you have decided on its {waiting === 1 ? "request" : `${waiting} requests`} above.</p>}
+      {waiting > 0 && <p className="small">Resumes by itself when you have responded to its {waiting === 1 ? "request" : `${waiting} requests`} above.</p>}
       <label className="field">
         <span>Your answer</span>
         <textarea rows={3} value={answer} placeholder="The run resumes in the same session with this message."
@@ -318,7 +383,7 @@ export function Inbox() {
 
       {pending.length > 0 && (
         <Section title="Agent requests" count={pending.length}>
-          {pending.map((r) => <RequestCard key={r.id} r={r} />)}
+          {pending.map((r) => (r.kind === "question" ? <QuestionCard key={r.id} r={r} /> : <RequestCard key={r.id} r={r} />))}
         </Section>
       )}
       {blocked.length > 0 && (
@@ -362,9 +427,9 @@ export function Inbox() {
           <ul className="list">
             {decided.map((r) => (
               <li key={r.id} className="list-row">
-                <Pill tone={r.state === "approved" ? "ok" : r.state === "expired" ? "warn" : "danger"}>{r.state}</Pill>
+                <Pill tone={r.state === "approved" || r.state === "answered" ? "ok" : r.state === "expired" ? "warn" : "danger"}>{r.kind === "question" && r.state === "denied" ? "dismissed" : r.state}</Pill>
                 <span className="mono grow ellipsis">
-                  {r.kind === "egress" ? (r.decision?.narrowed ?? r.domain) : r.kind === "repo" ? r.repo : r.name}
+                  {r.kind === "egress" ? (r.decision?.narrowed ?? r.domain) : r.kind === "repo" ? r.repo : r.kind === "question" ? r.decision?.answer ?? r.question : r.name}
                 </span>
                 <span className="muted small">{r.workbench} · {r.decidedAt && relTime(r.decidedAt)}</span>
               </li>

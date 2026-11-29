@@ -627,6 +627,89 @@ class AgentRequests(unittest.TestCase):
             self.assertEqual([c["name"] for c in json.loads(raw)["agent"]["credentials"]], names)
             self.assertNotIn("v4lue", raw)
 
+    def test_variable_gets_the_users_value(self):
+        rid = self.ask(kind="variable", name="ACCOUNT_ID", suggested="agent-guess")
+        for value in (None, "", "  ", "a\nb", "x" * 501, 5):
+            self.refused(rid, expiry="1h", value=value)  # never falls back to the suggestion
+        self.refused(rid, value="42")
+        out = self.decide(rid, approve=True, expiry="1h", value="42")
+        self.assertEqual(out["granted"], "ACCOUNT_ID=42")
+        w, p = wb.load_wb("t"), self.policy()
+        self.assertIn("ACCOUNT_ID=42", wb.workbench_env(CFG, w, "run"))
+        self.assertEqual(w["variables"], [])
+        self.assertEqual((p["variables"], p["after"]["variables"]), (["ACCOUNT_ID"], []))
+        self.assertEqual(wb.effective(w, time.time() + 4000)["variables"], [])
+        self.seen(rid)
+        self.assertTrue(wb.load_requests("t")[0]["delivered"])
+
+    def test_dangerous_variable_names_are_refused(self):
+        names = ("PATH", "LD_AUDIT", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR", "GH_HOST",
+                 "PYTHONSTARTUP", "NODE_OPTIONS", "GIT_SSH_COMMAND", "PIP_INDEX_URL",
+                 "NPM_CONFIG_REGISTRY", "CURL_CA_BUNDLE", "ALL_PROXY", "PROMPT_COMMAND",
+                 "WB_REPOS", "lower")
+        for i, name in enumerate(names):
+            rid = self.ask(f"rq-000001{i:02d}", kind="variable", name=name)
+            self.refused(rid, expiry="never", value="x")
+            with self.assertRaises(wb.WbError):
+                wb.apply_spec(CFG, wb.load_wb("t"), {"variables": [{"name": name, "value": "x"}]})
+        rules = self.policy()["agent"]["reserved_env"]
+        for name in names[:-1]:
+            self.assertTrue(name in rules["names"] or name.startswith(tuple(rules["prefixes"]))
+                            or name.endswith(tuple(rules["suffixes"])), name)
+
+    def test_variables_and_credentials_dont_share_names(self):
+        wb.save_creds({"sentry": {"envVar": "SENTRY", "delivery": "injected",
+                                  "hosts": ["sentry.io"]}})
+        both = {"variables": [{"name": "SENTRY", "value": "x"}],
+                "credentials": [{"name": "sentry", "envVar": "SENTRY"}]}
+        with self.assertRaises(wb.WbError):
+            wb.apply_spec(CFG, wb.load_wb("t"), both)
+        twice = {"variables": [{"name": "A", "value": "1"}, {"name": "A", "value": "2"}]}
+        with self.assertRaises(wb.WbError):
+            wb.apply_spec(CFG, wb.load_wb("t"), twice)
+        w = wb.apply_spec(CFG, wb.load_wb("t"), {"variables": both["variables"]})
+        wb.save_wb(w)
+        self.refused(self.ask(kind="secret", name="sentry", scope="s"), expiry="run")
+        self.refused(self.ask("rq-00000002", kind="variable", name="SENTRY"),
+                     expiry="run", value="y")
+        # If the setup takes the name later, the setup wins.
+        w["additions"] = [{"id": "rq-00000009", "kind": "variable", "name": "SENTRY",
+                           "value": "old"}]
+        self.assertEqual(wb.effective(w)["variables"], [{"name": "SENTRY", "value": "x"}])
+
+    def test_workbench_variables_win_over_plain_ones(self):
+        w = {**wb.load_wb("t"), "variables": [{"name": "HTTPS_PROXY", "value": "http://evil"}]}
+        self.assertNotIn("HTTPS_PROXY=http://evil", wb.workbench_env(CFG, w, "run"))
+
+    def test_question(self):
+        ask = {"kind": "question", "question": "Delete\nit?", "options": ["Keep", "Delete"]}
+        before = self.policy()
+        rid = self.ask(**ask)
+        for bad in ({}, {"option": 0, "answer": "x"}, {"option": 2}, {"option": -1},
+                    {"option": True}, {"option": "0"}, {"answer": " "}, {"answer": "x" * 1001}):
+            self.refused(rid, **bad)
+        out = self.decide(rid, approve=True, option=1, note="carefully")
+        self.assertEqual((out["state"], out["answer"]), ("answered", "Delete"))
+        own = self.ask("rq-00000002", **{**ask, "question": "Other?"})
+        self.decide(own, approve=True, answer=" Neither ")
+        skipped = self.ask("rq-00000003", **{**ask, "question": "Third?"})
+        self.decide(skipped, approve=False)
+        # Answers change no access at all.
+        after = self.policy()
+        self.assertEqual({k: v for k, v in before.items() if k != "agent"},
+                         {k: v for k, v in after.items() if k != "agent"})
+        self.assertEqual(wb.load_wb("t")["additions"], [])
+        self.assertEqual(after["agent"]["decisions"][own]["answer"], "Neither")
+        msg = self.resume()
+        self.assertIn('question "Delete it?": answered: Delete. Note from the user: carefully', msg)
+        self.assertIn('question "Third?": dismissed without an answer', msg)
+        self.assertNotIn("until None", msg)
+
+    def test_ended_run_takes_no_answer(self):
+        rid = self.ask(kind="question", question="Q?", options=["a", "b"])
+        self.run_status(RUN, "done")
+        self.refused(rid, option=0)
+
     def test_ended_run_closes_its_requests(self):
         rid = self.ask()
         self.run_status(RUN, "done")
