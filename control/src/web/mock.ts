@@ -1,7 +1,7 @@
 // Mock data for the UI mockup. Timestamps are relative to page load so the
 // screens always look current.
 import type {
-  AgentRequest, AuditEntry, Credential, Deployment, EgressEntry, ManagedRepo, NetworkRule, Plan, PlanIssue, PullRequest,
+  AgentRequest, AuditEntry, Credential, Deployment, EgressEntry, IssueContent, ManagedRepo, NetworkRule, Plan, PlanIssue, PullRequest,
   RepoGrant, Run, RunEvent, UnplannedIssue, UsageReading, Workbench,
 } from "../shared/types";
 
@@ -298,8 +298,11 @@ export const deployments: Deployment[] = [
 ];
 
 /** Mock-only: `acceptance` is folded into the Markdown body, as a real issue would have it. */
-type RawIssue = Omit<PlanIssue, "origin" | "body"> & { acceptance?: string[] }
-  & Partial<Pick<PlanIssue, "origin" | "body" | "approved" | "lastEdit">>;
+type RawContent = Omit<IssueContent, "blockedBy"> & { blockedBy: number[] };
+type RawIssue = Omit<PlanIssue, "ref" | "origin" | "body" | "blockedBy" | "approved"> & {
+  blockedBy: number[]; acceptance?: string[]; body?: string; origin?: PlanIssue["origin"];
+  approved?: { content: RawContent; by: "you"; at: string };
+};
 type RawPlan = Omit<Plan, "issues"> & { issues: RawIssue[] };
 
 const rawPlans: RawPlan[] = [
@@ -352,14 +355,19 @@ const rawPlans: RawPlan[] = [
 function finalize(p: RawPlan): Plan {
   return {
     ...p,
-    issues: p.issues.map((r): PlanIssue => {
-      const { acceptance, ...rest } = r;
+    issues: p.issues.map((raw): PlanIssue => {
+      // The mock data uses numbers, which are unique in each mock plan.
+      const refs = (ns: number[]) => ns.map((n) => `${p.issues.find((x) => x.number === n)!.repo}#${n}`);
+      const { acceptance, approved, blockedBy, ...rest } = raw;
+      const r = { ...raw, blockedBy: refs(blockedBy), approved: approved && { ...approved, content: { ...approved.content, blockedBy: refs(approved.content.blockedBy) } } };
       const done = r.state === "done" ? "x" : " ";
       const body = r.body ?? `${r.title}.${acceptance?.length ? `\n\n### Done when\n\n${acceptance.map((a) => `- [${done}] ${a}`).join("\n")}` : ""}`;
       const content = { title: r.title, body, blockedBy: r.blockedBy, estimate: r.estimate };
       const draft = r.number === 15; // never approved
       return {
         ...rest,
+        ref: `${r.repo}#${r.number}`,
+        blockedBy: r.blockedBy,
         body,
         origin: r.origin ?? { by: "you", at: ago(60 * 24 * 5) },
         approved: draft ? undefined : r.approved ?? { by: "you", at: ago(60 * 24 * 4), content },

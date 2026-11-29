@@ -5,7 +5,7 @@ import { variablesError } from "../components/VariableList";
 import { IssuePill } from "../components/status";
 import { credentialHosts } from "../credentials";
 import { Card, Icon, Pill, Segmented } from "../components/ui";
-import { shortRepo } from "../format";
+import { shortRef, shortRepo } from "../format";
 import { recommendation, summary, tokenGroups } from "../grants";
 import { go, href } from "../router";
 import { actions, baseHosts, isLive, useStore } from "../store";
@@ -50,7 +50,7 @@ function IssuePicker({ plans, value, onPick }: { plans: Plan[]; value?: IssueRef
         aria-label="Search issues" />
       <ul className="list pick">
         {shown.map((i) => {
-          const waitingOn = i.pi?.blockedBy.filter((n) => i.plan?.issues.find((x) => x.number === n)?.state !== "done") ?? [];
+          const waitingOn = i.pi?.blockedBy.filter((r) => i.plan?.issues.find((x) => x.ref === r)?.state !== "done") ?? [];
           return (
             <li key={`${i.repo}#${i.number}`}>
               <button type="button" className={`list-row pick-row${value?.repo === i.repo && value.number === i.number ? " on" : ""}`}
@@ -60,7 +60,7 @@ function IssuePicker({ plans, value, onPick }: { plans: Plan[]; value?: IssueRef
                   <span className="tiny muted">
                     <span className="mono">{shortRepo(i.repo)}#{i.number}</span>
                     {i.plan && <> · {i.plan.title}</>}
-                    {waitingOn.length > 0 && <span className="warn-text"> · waits on {waitingOn.map((n) => `#${n}`).join(", ")}</span>}
+                    {waitingOn.length > 0 && <span className="warn-text"> · waits on {waitingOn.map(shortRef).join(", ")}</span>}
                   </span>
                 </span>
                 {i.plan?.recommended && <Pill tone="accent">setup</Pill>}

@@ -54,6 +54,24 @@ export function withinPattern(host: string, pattern: string): boolean {
   return host.endsWith(suffix) && host.length > suffix.length;
 }
 
+/** "hello#4" for "BooperNet/hello#4". */
+export const shortRef = (ref: string): string => ref.slice(ref.indexOf("/") + 1);
+
+// Control, format, private-use and unassigned characters and lone surrogates,
+// plus other characters that show up as nothing or as plain space. Tabs, line
+// breaks and the joiner used in emoji are fine.
+const INVISIBLE = /(?![\t\n\r\u200d])[\p{C}\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2028\u2029\u2800\u3164\uffa0\ufe00-\ufe0e\u{e0100}-\u{e01ef}]/gu;
+
+/** How many characters can't be seen. */
+export function hiddenCount(text: string): number {
+  return text.match(INVISIBLE)?.length ?? 0;
+}
+
+/** The text with those characters written out, such as ⟨U+202E⟩. */
+export function showHidden(text: string): string {
+  return text.replace(INVISIBLE, (c) => `⟨U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟩`);
+}
+
 /** "#4 Add /healthz" for issue runs, the prompt's first line otherwise. */
 export function runName(r: { issue?: number; issueTitle: string }): string {
   return r.issue ? `#${r.issue} ${r.issueTitle}` : r.issueTitle;

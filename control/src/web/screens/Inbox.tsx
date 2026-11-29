@@ -3,7 +3,7 @@ import type { AgentRequest, Deployment, Expiry, PlanIssue, PullRequest, Run } fr
 import { ChecksPill } from "../components/status";
 import { Card, Empty, Icon, Pill, Section, Segmented, Sheet, Untrusted } from "../components/ui";
 import { envValue, variableError } from "../credentials";
-import { relTime, runRef, shortRepo, validHost, withinPattern } from "../format";
+import { relTime, runRef, shortRef, shortRepo, validHost, withinPattern } from "../format";
 import { href } from "../router";
 import { actions, changedIssues, EXPIRY_LABEL, useStore } from "../store";
 import { actorLabel } from "./Issue";
@@ -340,7 +340,7 @@ function ChangedIssueCard({ plan, issue }: { plan: string; issue: PlanIssue }) {
   return (
     <Card className="changed-issue">
       <div className="row between gap-s">
-        <span className="small muted"><Icon name="plan" size={14} /> {planTitle} · <span className="mono">{shortRepo(issue.repo)}#{issue.number}</span></span>
+        <span className="small muted"><Icon name="plan" size={14} /> {planTitle} · <span className="mono">{shortRef(issue.ref)}</span></span>
         {issue.lastEdit && <span className="muted small">{relTime(issue.lastEdit.at)}</span>}
       </div>
       <p className="title">{issue.title}</p>
@@ -348,7 +348,7 @@ function ChangedIssueCard({ plan, issue }: { plan: string; issue: PlanIssue }) {
         Changed since your approval{issue.lastEdit && <> by <strong>{actorLabel(issue.lastEdit.by)}</strong>{issue.lastEdit.runId && <> in run {issue.lastEdit.runId}</>}</>}: {changedParts}.
       </p>
       <div className="actions">
-        <a className="btn primary" href={href({ name: "issue", plan, number: issue.number })}>Review changes</a>
+        <a className="btn primary" href={href({ name: "issue", plan, ref: issue.ref })}>Review changes</a>
       </div>
     </Card>
   );
@@ -393,7 +393,7 @@ export function Inbox() {
       )}
       {changed.length > 0 && (
         <Section title="Issues changed since approval" count={changed.length}>
-          {changed.map((c) => <ChangedIssueCard key={`${c.plan}#${c.issue.number}`} plan={c.plan} issue={c.issue} />)}
+          {changed.map((c) => <ChangedIssueCard key={`${c.plan} ${c.issue.ref}`} plan={c.plan} issue={c.issue} />)}
         </Section>
       )}
       {unplanned.length > 0 && (

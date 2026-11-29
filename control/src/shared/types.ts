@@ -312,7 +312,14 @@ export interface Deployment {
 
 // --- Plans and usage --------------------------------------------------------
 
-export type PlanIssueState = "done" | "running" | "ready" | "waiting" | "deferred" | "blocked" | "failed";
+/** "owner/name#number". Numbers alone can clash, because a plan can span repos. */
+export type IssueRef = string;
+
+/**
+ * review: its run ended, and the PR or issue is yours to merge or close.
+ * closed: closed in a way that doesn't count as done.
+ */
+export type PlanIssueState = "done" | "closed" | "running" | "ready" | "waiting" | "unapproved" | "review" | "deferred" | "blocked" | "failed";
 
 /**
  * The parts of an issue that define the work. Snapshotted on approval.
@@ -322,7 +329,7 @@ export type PlanIssueState = "done" | "running" | "ready" | "waiting" | "deferre
 export interface IssueContent {
   title: string;
   body: string; // GitHub Markdown, as is
-  blockedBy: number[]; // issue numbers in the same plan
+  blockedBy: IssueRef[];
   estimate: number; // output-token-equivalents
 }
 
@@ -340,6 +347,13 @@ export interface IssueActor {
  * current text.
  */
 export interface PlanIssue extends IssueContent {
+  ref: IssueRef;
+  /** Why it's in this state (live only). */
+  why?: string;
+  /** Worked out by the server (live only). */
+  approval?: "draft" | "approved" | "changed";
+  /** Identifies this version; sent back when approving or editing (live only). */
+  hash?: string;
   repo: string;
   number: number;
   state: PlanIssueState;
@@ -365,6 +379,7 @@ export interface UnplannedIssue {
   body: string;
   origin: IssueActor;
   labels: string[];
+  hash?: string;
 }
 
 /**
@@ -389,6 +404,18 @@ export interface Plan {
   scheduler: "running" | "paused";
   issues: PlanIssue[];
   note?: string;
+  /** GitHub couldn't be read: the issues are old or missing (live only). */
+  error?: string;
+  /** Identifies the title and description (live only). */
+  hash?: string;
+  projectUrl?: string;
+}
+
+export interface ProjectInfo { id: string; number: number; title: string; url: string }
+
+export interface UsageSettings {
+  reservePct: { five_hour: number; seven_day: number };
+  tokensPerPct: { five_hour: number; seven_day: number };
 }
 
 export interface UsageWindow {
@@ -402,9 +429,13 @@ export interface UsageWindow {
 }
 
 export interface UsageReading {
-  source: "reported" | "estimated";
+  /** unknown: no usable reading, so nothing scheduled starts. */
+  source: "reported" | "estimated" | "unknown";
   updated: Iso;
   windows: UsageWindow[];
+  /** What the scheduler is waiting for (live only). */
+  holding?: string;
+  settings?: UsageSettings;
 }
 
 // --- Logs ---------------------------------------------------------------------
