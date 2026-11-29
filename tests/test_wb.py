@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -379,12 +380,56 @@ class RunArgs(unittest.TestCase):
 def wb_args(*argv):
     import argparse
     ns = argparse.Namespace(name="t", issue=None, prompt=None, prompt_stdin=False, title=None, by=None,
-                            json=True, detach=True)
+                            json=True, detach=True, approved_stdin=False, plan=None, estimate=None)
     it = iter(argv)
     for a in it:
         key = a.lstrip("-").replace("-", "_")
-        ns.__dict__[key] = True if key == "prompt_stdin" else next(it)
+        if key in ("prompt_stdin", "approved_stdin"):
+            ns.__dict__[key] = True
+        else:
+            ns.__dict__[key] = int(next(it)) if key == "estimate" else next(it)
     return ns
+
+
+class ApprovedRuns(unittest.TestCase):
+    """Plan runs: the approved text, never what's on GitHub."""
+
+    setUp, tearDown, run_wb = RunArgs.setUp, RunArgs.tearDown, RunArgs.run_wb
+    ISSUE = {"title": "Add /healthz", "body": "Do it.\n\n`$(id)` \"quoted\" æøå"}
+
+    def approved(self, data=None, *argv):
+        data = self.ISSUE if data is None else data
+        stdin = data if isinstance(data, str) else json.dumps(data)
+        return self.run_wb("--issue", "#4", "--approved-stdin", *argv, stdin=stdin)
+
+    def test_text_plan_and_estimate_are_passed_on(self):
+        cmd, meta, env = self.approved(None, "--plan", "pl-0123abcd", "--estimate", "5000",
+                                       "--title", "Title on GitHub now", "--by", "scheduler")
+        self.assertEqual(cmd, ["run-issue.sh", "issue", "BooperNet/hello", "4"])
+        self.assertEqual(json.loads(env["WB_APPROVED_ISSUE"]), self.ISSUE)
+        self.assertEqual((meta["plan"], meta["estimate"], meta["issue_title"], meta["started_by"]),
+                         ("pl-0123abcd", 5000, "Add /healthz", "scheduler"))
+
+    def test_ordinary_runs_are_unchanged(self):
+        _, meta, env = self.run_wb("--issue", "#4")
+        self.assertNotIn("WB_APPROVED_ISSUE", env)
+        self.assertNotIn("plan", meta)
+
+    def test_bad_input_starts_nothing(self):
+        t = {"title": "T", "body": "B"}
+        for bad in ("", "not json", "[]", {"title": "T"}, {**t, "body": None}, {**t, "title": " "},
+                    {**t, "comments": []}, {**t, "body": "a\0b"}, {**t, "body": "x" * 100_000},
+                    {**t, "body": "æ" * 50_000}):
+            with self.assertRaises(wb.WbError, msg=str(bad)[:40]):
+                self.approved(bad)
+        for argv in (("--plan", "--help"), ("--plan", "x"), ("--estimate", "0")):
+            with self.assertRaises(wb.WbError, msg=argv):
+                self.approved(None, *argv)
+        for argv in (("--approved-stdin",), ("--issue", "#4", "--plan", "pl-0123abcd"),
+                     ("--issue", "#4", "--approved-stdin", "--prompt-stdin")):
+            with self.assertRaises(wb.WbError, msg=argv):
+                self.run_wb(*argv, stdin=json.dumps(t))
+        self.assertEqual(self.calls, [])
 
 
 class BuildPrune(unittest.TestCase):
@@ -940,6 +985,58 @@ class Checkouts(unittest.TestCase):
         self.assertNotIn("lost", r.stdout)
         self.assertIn("O/b was cloned", r.stdout)
         self.assertTrue((self.runs / "cur" / "a" / "wip").exists())
+
+    def issue_prompt(self, **env):
+        """The whole `issue` command, with stand-ins for gh and claude."""
+        shutil.rmtree(self.runs / "cur", ignore_errors=True)
+        stubs = self.root / "bin"
+        stubs.mkdir(exist_ok=True)
+        gh = {"number": 7, "title": "GH TITLE", "body": "GH BODY", "url": "u",
+              "comments": [{"author": {"login": "x"}, "body": "GH COMMENT"}]}
+        (self.root / "gh.json").write_text(json.dumps(gh))
+        (stubs / "gh").write_text(f"#!/bin/sh\ntouch {self.root}/gh-called\ncat {self.root}/gh.json\n")
+        (stubs / "claude").write_text(
+            f'#!/bin/sh\nfor a; do :; done\nprintf %s "$a" > {self.root}/prompt\n')
+        for f in stubs.iterdir():
+            f.chmod(0o755)
+        script = SCRIPT.replace("runs=/workspace/runs", f"runs={self.runs}").replace(
+            '"$(cat /usr/local/share/workbench/run-system-prompt.md)"', '""')
+        r = subprocess.run(
+            ["bash", "-c", script, "run-issue.sh", "issue", "O/a", "7"],
+            text=True, capture_output=True,
+            env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}", "WB_RUN_ID": "cur",
+                 "WB_RUNS_KEEP": "2", "WB_REPOS": "O/a", "GIT_CONFIG_COUNT": "1",
+                 "GIT_CONFIG_KEY_0": f"url.{self.root}/remote/.insteadOf",
+                 "GIT_CONFIG_VALUE_0": "https://github.com/", **env})
+        prompt = self.root / "prompt"
+        return r, prompt.read_text() if prompt.exists() else None
+
+    def test_approved_text_is_used_and_github_is_not_read(self):
+        body = 'Line 1\n$(touch pwned) `id` "q" \\n æøå'
+        r, prompt = self.issue_prompt(
+            WB_APPROVED_ISSUE=json.dumps({"title": "OK TITLE", "body": body}))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Resolve GitHub issue O/a#7: OK TITLE", prompt)
+        self.assertIn(f"<issue>\n{body}\n</issue>", prompt)
+        self.assertIn("version the user approved", prompt)
+        self.assertNotIn("GH ", prompt)
+        self.assertNotIn("<comments>", prompt)
+        self.assertFalse((self.root / "gh-called").exists())
+        self.assertFalse(list(self.root.rglob("pwned")))
+
+    def test_bad_approved_text_never_falls_back_to_github(self):
+        for bad in ("not json", "{}", '{"title":"T","body":null}', "[]"):
+            r, prompt = self.issue_prompt(WB_APPROVED_ISSUE=bad)
+            self.assertEqual((r.returncode, prompt), (1, None), bad)
+            self.assertIn("could not load issue", r.stdout)
+            self.assertFalse((self.root / "gh-called").exists(), bad)
+
+    def test_ordinary_runs_still_read_the_issue(self):
+        r, prompt = self.issue_prompt()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("GH TITLE", prompt)
+        self.assertIn("x: GH COMMENT", prompt)
+        self.assertNotIn("version the user approved", prompt)
 
     def test_clear_failures(self):
         r = self.sh(f'repo=O/gone; dir={self.runs}/cur/gone; restore')

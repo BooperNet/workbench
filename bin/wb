@@ -876,6 +876,10 @@ def parse_issue(ref: str, wb: dict) -> tuple[str, int]:
 
 
 MAX_PROMPT = 8000
+# One environment variable can hold 128 KiB on Linux. A longer approved text
+# is refused: cutting it off could drop a restriction.
+MAX_APPROVED_BYTES = 100_000
+PLAN_RE = re.compile(r"^pl-[0-9a-f]{8}$")
 FINAL_RE = re.compile(r"^(PR|DONE|BLOCKED|FAILED):\s*(.+)$", re.MULTILINE)
 
 
@@ -1627,17 +1631,49 @@ def validate_cred_meta(meta: dict) -> dict:
     return out
 
 
+def read_approved() -> dict:
+    """The approved version of an issue, from stdin: {"title", "body"}."""
+    try:
+        data = json.loads(sys.stdin.read())
+    except ValueError as e:
+        raise WbError(f"the approved issue is not JSON: {e}") from e
+    if not isinstance(data, dict) or set(data) != {"title", "body"} \
+            or not all(isinstance(v, str) for v in data.values()):
+        raise WbError("the approved issue needs exactly a title and a body")
+    if not data["title"].strip():
+        raise WbError("the approved issue has no title")
+    if "\0" in data["title"] + data["body"]:
+        raise WbError("the approved issue contains a null character")
+    if len(json.dumps(data, ensure_ascii=False).encode()) > MAX_APPROVED_BYTES:
+        raise WbError(f"the approved issue is longer than {MAX_APPROVED_BYTES} bytes")
+    return data
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     cfg = load_config()
     wb = load_wb(args.name)
+    approved = None
+    if args.approved_stdin:
+        if not args.issue or args.prompt_stdin:
+            raise WbError("--approved-stdin needs --issue, and can't be used with --prompt-stdin")
+        approved = read_approved()
+    if args.plan and not (approved and PLAN_RE.match(args.plan)):
+        raise WbError("--plan needs a plan ID and --approved-stdin")
+    if args.estimate is not None and args.estimate <= 0:
+        raise WbError("--estimate must be more than 0")
     prompt = sys.stdin.read().strip() if args.prompt_stdin else (args.prompt or "").strip()
     if len(prompt) > MAX_PROMPT:
         raise WbError(f"the prompt is longer than {MAX_PROMPT} characters")
     if not args.issue and not prompt:
         raise WbError("give --issue, a prompt (--prompt or --prompt-stdin), or both")
     run_id = new_run_id()
-    extra = {k: v for k, v in (("issue_title", args.title), ("started_by", args.by)) if v}
+    extra = {k: v for k, v in (("issue_title", args.title), ("started_by", args.by),
+                               ("plan", args.plan), ("estimate", args.estimate)) if v}
     env = {"WB_PROMPT": prompt} if prompt else {}
+    if approved:
+        # The run uses this text and doesn't read the issue from GitHub.
+        env["WB_APPROVED_ISSUE"] = json.dumps(approved, ensure_ascii=False)
+        extra["issue_title"] = approved["title"].strip()[:300]
     if prompt:
         extra["prompt"] = prompt
     if args.issue:
@@ -1923,6 +1959,11 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--prompt", help="what to do (with --issue: extra instructions)")
     s.add_argument("--prompt-stdin", action="store_true", help="read the prompt from stdin")
     s.add_argument("-d", "--detach", action="store_true")
+    s.add_argument("--approved-stdin", action="store_true",
+                   help='run this version of the issue instead of reading it from GitHub: '
+                        'JSON {"title", "body"} on stdin')
+    s.add_argument("--plan", help="plan ID, recorded in run.json (needs --approved-stdin)")
+    s.add_argument("--estimate", type=int, help="estimated output tokens, recorded in run.json")
     s.add_argument("--title", help="issue title, recorded in run.json")
     s.add_argument("--by", choices=["user", "scheduler"], help="recorded in run.json")
     s.add_argument("--json", action="store_true", help="print the run as JSON (implies -d)")
