@@ -7,7 +7,8 @@ a parameterised workbench, headless runs started from GitHub issues, and a
 per-workbench **egress gateway** with a default-deny allowlist and credential
 injection (Phases 1-2), driven by the `wb` CLI and by the phone-first
 **control plane** in [`control/`](control/README.md) (Phase 3), which runs
-`wb` behind Cloudflare Access at `workbench.boopernet.dev`.
+`wb` behind Cloudflare Access at `workbench.boopernet.dev`. Agents ask for
+missing access, and their runs resume after your decision (Phase 4).
 
 ```text
               wb-<name>  (internal network: no route out, no external DNS)
@@ -43,6 +44,34 @@ injection (Phases 1-2), driven by the `wb` CLI and by the phone-first
   *exposed* ones hold the real value (for clients the gateway can't inject
   into). **Network rules** live in `rules.json`: base hosts for every
   workbench, and a library workbenches opt into.
+- **Agent requests.** An agent that is missing access asks for it with MCP
+  tools (`request_egress`, `request_secret`, `request_repo`,
+  `request_variable`, `ask_user`, plus `list_credentials`, `check_requests` and `report_status`). The gateway itself answers them at
+  `http://workbench.internal/mcp` ([`agent_api.py`](gateway/agent_api.py)) and
+  records them in `logs/requests.jsonl`. Nothing is forwarded, so a workbench
+  has no path to the control plane and needs no token: its gateway identifies
+  it. Requests are validated and capped (10 pending, 50 a day).
+- **Agents know which credentials exist.** `list_credentials` shows every
+  stored credential's name, description, scope, hosts and delivery, and whether
+  it is attached and under which variable, so agents can ask for the right one
+  by its exact name. It never shows values. Every workbench sees the whole
+  list, so don't put anything sensitive in those fields.
+- **Plain variables** are non-secret `NAME=value` pairs, set in a workbench's
+  setup (`variables` in its spec) or approved through `request_variable`. You
+  always give the value; the agent can only suggest one, and can use yours
+  straight away through `check_requests`. The variable itself is set from the
+  next round. Agents can read them, so never use them for secrets. Names that
+  change how programs start, load code or find servers are refused
+  (`VAR_RESERVED` and `VAR_PREFIXES` in `bin/wb`), because an approval can
+  outlive the run that asked.
+- **Questions** (`ask_user`) come with 2 to 6 ready-made answers. You pick one
+  or write your own. An answer never gives access to anything.
+- **Approved requests are additions** on top of the setup. An approval can only
+  be what was asked or narrower, and always has an expiry: the end of the run,
+  1h, 24h, 7d or never. Changing the setup doesn't change them. Run-only
+  access applies only while that run is the workbench's current one. The
+  gateway enforces times itself, even if the control plane is down: its policy
+  carries the one that replaces it (`until`/`after`).
 - Each workbench has its own networks, gateway, CA, volumes and allowlist.
   Host state (policy, CA key, logs, run records) is in
   `~/.local/share/boopernet-workbench` (`WB_HOME`), mode 0700; only the gateway
@@ -131,7 +160,22 @@ session id and the token usage in `runs/<id>/run.json`, next to the full
 | Per-repo permissions, hosts, credentials | `bin/wb create x --spec spec.json` / `bin/wb set x --spec -` ([`WorkbenchSpec`](control/src/shared/types.ts); live, the gateway restarts only when its mounted secrets change) |
 | Store a credential | `bin/wb cred add sentry --meta '{"envVar":"SENTRY_AUTH_TOKEN","hosts":["sentry.io"]}'` (value on stdin); `cred rotate`, `cred edit`, `cred rm`, `cred ls` |
 | Re-push policies (after `rules.json` changes) | `bin/wb apply [names…]` |
+| Agents' requests | `bin/wb requests demo` |
+| Decide on one | `echo '{"approve":true,"expiry":"run"}' \| bin/wb decide demo rq-…` (optional `narrowed`, `note`; a variable needs `value`) |
+| Answer a question | `echo '{"approve":true,"option":0}' \| bin/wb decide demo rq-…` (or `"answer":"…"`; `{"approve":false}` dismisses it) |
+| Take approved access back | `bin/wb revoke demo rq-…` |
+| Clean up expired access | `bin/wb sweep` (the control plane does this every 5 s) |
 | Stop one run | `bin/wb stop demo --run <id>` |
+
+**What survives a resume.** A resume continues the same Claude session in the
+same checkout, `/workspace/runs/<first run id>/<repo>`. Only the newest
+`runs_keep` (3) checkouts are kept, but a running or blocked run's checkout is
+never pruned. If a checkout is gone anyway (for example, for a finished PR
+that is sent back), it is cloned again on the default branch and the agent is
+told. Pushed work survives; uncommitted and unpushed work doesn't. If cloning
+fails, the resume fails and says why. Repositories approved since the last
+round are cloned next to the checkout. Every resume also tells the agent about
+decisions it hasn't seen.
 
 **Interactive workbench** (Remote Control behind the gateway):
 
@@ -155,6 +199,7 @@ work should use `bin/wb create --mode rc` instead.
 
 ```sh
 make test     # gateway addon + wb CLI, both inside the gateway image
+python3 -m unittest discover -s tests   # also runs the checkout tests (bash, git, jq)
 bin/wb test <name>   # live leak/policy checks against a running workbench
 ```
 
@@ -170,6 +215,12 @@ bin/wb test <name>   # live leak/policy checks against a running workbench
 - Only HTTPS on 443 and HTTP on 80. No SSH, so use HTTPS remotes.
 - `api.anthropic.com` and `claude.ai` are always reachable; an agent could
   send data to another Claude account. Accepted for now.
+- When access expires or is revoked, new connections are refused but ones that
+  are already open aren't cut.
+- A temporary write grant ends when the gateway drops its token. A GitHub
+  token minted earlier stays valid at GitHub for up to an hour, but only the
+  gateway has it.
+- Interactive workbenches don't have the request tools yet (Phase 6).
 - The egress log grows without rotation (Phase 7).
 - The Podman machine has 2 GiB. A run container is capped at 1 GiB and an rc
   container at 1.5 GiB; more than one or two concurrent workbenches needs more

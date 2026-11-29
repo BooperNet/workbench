@@ -11,7 +11,9 @@ const control = new Control(cfg, execCommand, github);
 control.ensureRulesFile();
 const app = await buildApp(cfg, control, makeBrowserAuthenticator(cfg.auth));
 await app.listen({ host: cfg.host, port: cfg.port });
+void control.tick();
+const ticker = setInterval(() => void control.tick(), 5000);
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
-  process.on(sig, () => { void app.close().then(() => process.exit(0)); });
+  process.on(sig, () => { clearInterval(ticker); void app.close().then(() => process.exit(0)); });
 }

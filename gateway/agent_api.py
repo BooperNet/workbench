@@ -1,0 +1,408 @@
+"""The request API agents use to ask the user for access.
+
+A stateless MCP server (streamable HTTP, JSON responses only) that the gateway
+answers itself at ``http://workbench.internal/mcp``. Nothing is forwarded: a
+workbench has no network path to the control plane, and it needs no token,
+because each workbench has its own gateway.
+
+Agents can only *ask*. Requests are validated, capped and appended to
+``/logs/requests.jsonl``; ``wb`` and the control plane read them from there.
+The user's decisions come back inside the gateway's policy (``agent``), and
+the access itself is ordinary policy. Status reports go to
+``/logs/status.jsonl``.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import logging
+import os
+import re
+import secrets
+import threading
+import time
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+AGENT_HOST = "workbench.internal"
+MCP_PATH = "/mcp"
+MAX_BODY = 64 * 1024
+MAX_PENDING = 10
+MAX_REQUESTS_PER_DAY = 50
+MAX_STATUS_PER_DAY = 200
+MAX_REASON = 1000
+MAX_SHORT = 300
+MAX_VALUE = 500
+MAX_OPTION = 200
+MIN_OPTIONS, MAX_OPTIONS = 2, 6
+# What makes two requests the same, whatever else they say.
+SAME = ("kind", "domain", "name", "repo", "permission", "question")
+
+PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26")
+
+HOST_RE = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+ENV_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
+CRED_RE = re.compile(r"^[a-z][a-z0-9-]{1,39}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
+# Names that resolve inside the host or its networks, never public services.
+INTERNAL_SUFFIXES = (".internal", ".local", ".localhost", ".localdomain", ".lan", ".home.arpa")
+
+STATES = ["working", "waiting", "blocked", "done"]
+
+
+def _schema(props: dict[str, Any], optional: tuple[str, ...] = ()) -> dict[str, Any]:
+    return {"type": "object", "properties": props,
+            "required": [p for p in props if p not in optional], "additionalProperties": False}
+
+
+def _text(description: str, limit: int) -> dict[str, Any]:
+    return {"type": "string", "description": description, "maxLength": limit}
+
+
+REASON = _text("Why the task needs it, in one or two sentences. Shown to the user.", MAX_REASON)
+
+TOOLS = [
+    {"name": "request_egress",
+     "description": "Ask the user to allow network access (HTTPS) to a host the gateway denies.",
+     "inputSchema": _schema({
+         "domain": _text("Exact host name (preferred), or *.example.com for its subdomains.", 253),
+         "reason": REASON})},
+    {"name": "list_credentials",
+     "description": "List the user's stored credentials (never their values): what each is for, "
+                    "and whether it is attached to this workbench and under which variable. "
+                    "Look here before request_secret.",
+     "inputSchema": _schema({})},
+    {"name": "request_secret",
+     "description": "Ask the user to attach a credential to this workbench. Use the exact name "
+                    "from list_credentials. Only if none fits, suggest a new name; the user "
+                    "must then create that credential. Never ask for, or send, a secret value.",
+     "inputSchema": _schema({
+         "name": _text("Exact name from list_credentials, or a new lower-case name with dashes.",
+                       40),
+         "scope": _text("The narrowest permissions that are enough.", MAX_SHORT),
+         "reason": REASON})},
+    {"name": "request_repo",
+     "description": "Ask the user for access to another GitHub repository, or for write access "
+                    "to one you can only read.",
+     "inputSchema": _schema({
+         "repo": _text("OWNER/NAME", 140),
+         "permission": {"type": "string", "enum": ["read", "write"]},
+         "reason": REASON})},
+    {"name": "request_variable",
+     "description": "Ask the user for a non-secret setting you can't work out yourself, for "
+                    "example an account ID or a region, as an environment variable. Never for "
+                    "passwords, tokens or keys: use request_secret.",
+     "inputSchema": _schema({
+         "name": _text("Variable name in UPPER_SNAKE_CASE.", 64),
+         "suggested_value": _text("Your best guess, if you have one. The user decides the value.",
+                                  MAX_VALUE),
+         "reason": REASON}, optional=("suggested_value",))},
+    {"name": "ask_user",
+     "description": "Ask the user to make a decision, with ready-made answers. They pick one or "
+                    "write their own. Use it when the choice is really theirs, not for "
+                    "confirmation. An answer never gives access: use the request tools for that. "
+                    "Never ask for secrets.",
+     "inputSchema": _schema({
+         "question": _text("One clear question that makes sense on its own.", MAX_REASON),
+         "options": {"type": "array", "minItems": MIN_OPTIONS, "maxItems": MAX_OPTIONS,
+                     "description": "Different, specific answers, the recommended one first. "
+                                    "Don't add 'Other': the user can always write their own.",
+                     "items": {"type": "string", "maxLength": MAX_OPTION}},
+         "context": _text("What the user needs to know to decide.", MAX_REASON)},
+         optional=("context",))},
+    {"name": "check_requests",
+     "description": "List your requests and questions in this run, with the user's decisions "
+                    "and answers.",
+     "inputSchema": _schema({})},
+    {"name": "report_status",
+     "description": "Tell the user what you are doing. This is not a request and gets no answer.",
+     "inputSchema": _schema({
+         "state": {"type": "string", "enum": STATES},
+         "summary": _text("One sentence.", MAX_SHORT)})},
+]
+
+
+class ToolError(Exception):
+    """Bad input or a limit; the message goes back to the agent."""
+
+
+def clean(value: Any, name: str, limit: int) -> str:
+    """One bounded string with control characters removed (newlines kept)."""
+    if not isinstance(value, str):
+        raise ToolError(f"{name} must be a string")
+    text = "".join(c for c in value if c == "\n" or c.isprintable()).strip()
+    if not text:
+        raise ToolError(f"{name} is empty")
+    if len(text) > limit:
+        raise ToolError(f"{name} is longer than {limit} characters")
+    return text
+
+
+def check_domain(value: Any) -> str:
+    host = clean(value, "domain", 253).lower().rstrip(".")
+    if not HOST_RE.match(host):
+        raise ToolError("domain must be a host name or *.domain, without scheme, port or path")
+    bare = host.removeprefix("*.")
+    try:
+        ipaddress.ip_address(bare)
+    except ValueError:
+        pass
+    else:
+        raise ToolError("IP addresses can't be requested; use a host name")
+    if ("." + bare).endswith(INTERNAL_SUFFIXES):
+        raise ToolError("internal names can't be requested")
+    if host.startswith("*.") and bare.count(".") < 1:
+        raise ToolError("that wildcard is too broad")
+    return host
+
+
+class AgentApi:
+    def __init__(self, log_dir: str = "/logs"):
+        self.log_dir = log_dir
+        self._lock = threading.Lock()
+
+    # storage ---------------------------------------------------------------
+
+    def _path(self, name: str) -> str:
+        return os.path.join(self.log_dir, name)
+
+    def _read(self, name: str) -> list[dict[str, Any]]:
+        out = []
+        try:
+            with open(self._path(name), encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        e = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(e, dict):
+                        out.append(e)
+        except FileNotFoundError:
+            pass
+        return out
+
+    def _append(self, name: str, entry: dict[str, Any]) -> None:
+        with open(self._path(name), "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, separators=(",", ":")) + "\n")
+
+    @staticmethod
+    def _today(entries: list[dict[str, Any]]) -> int:
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 86400))
+        return sum(1 for e in entries if str(e.get("ts", "")) >= since)
+
+    # tools -------------------------------------------------------------------
+
+    def _request(self, agent: dict[str, Any], what: dict[str, Any], reason: str) -> str:
+        decisions = agent.get("decisions") or {}
+        closed = set(agent.get("closed") or []) | set(decisions)
+        run = agent.get("run")
+        with self._lock:
+            asked = [e for e in self._read("requests.jsonl") if e.get("event") == "request"]
+            pending = [e for e in asked if e.get("id") not in closed]
+            for e in pending:
+                if e.get("run") == run and all(e.get(k) == what.get(k) for k in SAME):
+                    return f"Already requested as {e['id']}; the user hasn't responded yet."
+            if len(pending) >= MAX_PENDING:
+                raise ToolError(f"{MAX_PENDING} requests are already waiting for the user")
+            if self._today(asked) >= MAX_REQUESTS_PER_DAY:
+                raise ToolError("too many requests in the last 24 hours")
+            rid = "rq-" + secrets.token_hex(4)
+            self._append("requests.jsonl", {
+                "event": "request", "id": rid,
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "run": run, **what, "reason": reason})
+        return (f"Request {rid} was sent to the user, who hasn't responded yet. Continue with "
+                "work that doesn't need it and use check_requests later. If nothing else is left, "
+                "end your final message with BLOCKED; the run resumes when the user has "
+                "responded to all your requests.")
+
+    def _check(self, agent: dict[str, Any]) -> str:
+        decisions = agent.get("decisions") or {}
+        run = agent.get("run")
+        with self._lock:
+            entries = self._read("requests.jsonl")
+            seen = {e.get("id") for e in entries if e.get("event") == "seen"}
+            rows = []
+            for e in entries:
+                if e.get("event") != "request" or e.get("run") != run:
+                    continue
+                rid = e["id"]
+                row = {k: e[k] for k in ("id", *SAME) if k in e}
+                d = decisions.get(rid)
+                row["state"] = d["state"] if d else "pending"
+                if d:
+                    row.update({k: d[k] for k in ("granted", "expires", "note", "answer")
+                                if d.get(k)})
+                    if d["state"] == "denied" and e.get("kind") == "question":
+                        row["state"] = "dismissed without an answer"
+                    if d["state"] == "approved" and e.get("kind") == "variable":
+                        row["info"] = ("Use this value now. The variable itself is set when the "
+                                       "run resumes.")
+                    if d["state"] == "approved" and e.get("kind") == "secret":
+                        row["info"] = ("Available when the run resumes. If you need it, end your "
+                                       "final message with BLOCKED.")
+                    if rid not in seen:
+                        self._append("requests.jsonl", {"event": "seen", "id": rid,
+                                     "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+                        seen.add(rid)
+                rows.append(row)
+        return json.dumps(rows, indent=1) if rows else "No requests in this run."
+
+    @staticmethod
+    def _credentials(agent: dict[str, Any]) -> str:
+        attached = agent.get("attached") or {}
+        rows = []
+        for c in agent.get("credentials") or []:
+            row = {k: c.get(k) for k in ("name", "description", "scope", "hosts", "delivery")}
+            row["attached"] = c.get("name") in attached
+            if row["attached"]:
+                row["variable"] = attached[c["name"]]
+            rows.append(row)
+        if not rows:
+            return ("No stored credentials. GitHub access is separate: it uses GH_TOKEN and "
+                    "request_repo.")
+        return json.dumps(rows, indent=1)
+
+    def _ask(self, agent: dict[str, Any], args: dict[str, Any]) -> str:
+        question = clean(args.get("question"), "question", MAX_REASON)
+        options = args.get("options")
+        if not isinstance(options, list) or not MIN_OPTIONS <= len(options) <= MAX_OPTIONS:
+            raise ToolError(f"options must be a list of {MIN_OPTIONS} to {MAX_OPTIONS} answers")
+        options = [" ".join(clean(o, "each option", MAX_OPTION).split()) for o in options]
+        if len({o.lower() for o in options}) != len(options):
+            raise ToolError("options must be different from each other")
+        context = args.get("context")
+        context = clean(context, "context", MAX_REASON) if context is not None else ""
+        return self._request(agent, {"kind": "question", "question": question,
+                                     "options": options}, context)
+
+    def call(self, name: str, args: dict[str, Any], agent: dict[str, Any], allowed: Any) -> str:
+        tool = next((t for t in TOOLS if t["name"] == name), None)
+        if tool is None:
+            raise ToolError(f"unknown tool {name}")
+        extra = set(args) - set(tool["inputSchema"]["properties"])
+        if extra:
+            raise ToolError(f"unknown argument {sorted(extra)[0][:40]}")
+        if name == "check_requests":
+            return self._check(agent)
+        if name == "list_credentials":
+            return self._credentials(agent)
+        if name == "report_status":
+            state = args.get("state")
+            if state not in STATES:
+                raise ToolError(f"state must be one of {', '.join(STATES)}")
+            summary = clean(args.get("summary"), "summary", MAX_SHORT)
+            with self._lock:
+                if self._today(self._read("status.jsonl")) >= MAX_STATUS_PER_DAY:
+                    raise ToolError("too many status reports in the last 24 hours")
+                self._append("status.jsonl", {
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "run": agent.get("run"), "state": state, "summary": summary})
+            return "Recorded."
+        if name == "ask_user":
+            return self._ask(agent, args)
+        reason = clean(args.get("reason"), "reason", MAX_REASON)
+        if name == "request_egress":
+            domain = check_domain(args.get("domain"))
+            if not domain.startswith("*.") and allowed(domain):
+                return f"{domain} is already allowed."
+            return self._request(agent, {"kind": "egress", "domain": domain}, reason)
+        if name == "request_secret":
+            cred = clean(args.get("name"), "name", 40)
+            if not CRED_RE.match(cred) or cred == "github":
+                raise ToolError("name must be lower-case letters, digits and dashes, not 'github'")
+            scope = clean(args.get("scope"), "scope", MAX_SHORT)
+            attached = agent.get("attached") or {}
+            if cred in attached:
+                return (f"{cred} is already attached as {attached[cred]}. If that variable isn't "
+                        "set, it arrives with the run's next round.")
+            text = self._request(agent, {"kind": "secret", "name": cred, "scope": scope}, reason)
+            if not any(c.get("name") == cred for c in agent.get("credentials") or []):
+                text += (f" No credential named {cred} is stored, so the user has to create it "
+                         "first. If one in list_credentials fits, request that one instead.")
+            return text
+        if name == "request_variable":
+            var = clean(args.get("name"), "name", 64)
+            if not ENV_RE.match(var):
+                raise ToolError("name must be UPPER_SNAKE_CASE")
+            rules = agent.get("reserved_env") or {}
+            if var in rules.get("names", []) or var.startswith(tuple(rules.get("prefixes", []))) \
+                    or var.endswith(tuple(rules.get("suffixes", []))):
+                raise ToolError(f"{var} is reserved and can't be requested")
+            if var in (agent.get("variables") or []) \
+                    or var in (agent.get("attached") or {}).values():
+                return (f"{var} is already set. If it isn't in your environment, it arrives with "
+                        "the run's next round. If you need another value, use ask_user.")
+            what = {"kind": "variable", "name": var}
+            if args.get("suggested_value") is not None:
+                value = clean(args["suggested_value"], "suggested_value", MAX_VALUE)
+                if "\n" in value:
+                    raise ToolError("suggested_value must be one line")
+                what["suggested"] = value
+            return self._request(agent, what, reason)
+        repo = clean(args.get("repo"), "repo", 140)
+        if not REPO_RE.match(repo):
+            raise ToolError("repo must be OWNER/NAME")
+        if args.get("permission") not in ("read", "write"):
+            raise ToolError("permission must be read or write")
+        return self._request(agent, {"kind": "repo", "repo": repo,
+                                     "permission": args["permission"]}, reason)
+
+    # MCP over HTTP -------------------------------------------------------------
+
+    def handle(self, method: str, path: str, body: bytes | None, agent: dict[str, Any],
+               allowed: Any) -> tuple[int, dict[str, Any] | None]:
+        """Answer one HTTP request: (status, JSON body or None)."""
+        if path.split("?", 1)[0] != MCP_PATH:
+            return 404, {"error": "not found"}
+        if method != "POST":
+            return 405, None  # no server-sent stream and no sessions
+        if body is None or len(body) > MAX_BODY:
+            return 413, {"error": "request too large"}
+        try:
+            msg = json.loads(body)
+        except (ValueError, RecursionError):
+            return 400, rpc_error(None, -32700, "parse error")
+        if not isinstance(msg, dict) or not isinstance(msg.get("method"), str):
+            # Batches aren't part of current MCP; replies to us are ignored.
+            if isinstance(msg, dict) and ("result" in msg or "error" in msg):
+                return 202, None
+            return 400, rpc_error(None, -32600, "invalid request")
+        if "id" not in msg:
+            return 202, None  # notification
+        rid, params = msg["id"], msg.get("params")
+        params = params if isinstance(params, dict) else {}
+        if msg["method"] == "initialize":
+            want = params.get("protocolVersion")
+            return 200, rpc_result(rid, {
+                "protocolVersion": want if want in PROTOCOLS else PROTOCOLS[1],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "workbench", "version": "1"}})
+        if msg["method"] == "ping":
+            return 200, rpc_result(rid, {})
+        if msg["method"] == "tools/list":
+            return 200, rpc_result(rid, {"tools": TOOLS})
+        if msg["method"] == "tools/call":
+            args = params.get("arguments")
+            try:
+                text, failed = self.call(str(params.get("name")),
+                                         args if isinstance(args, dict) else {},
+                                         agent, allowed), False
+            except ToolError as e:
+                text, failed = str(e), True
+            except OSError as e:
+                log.error(f"request log: {e}")
+                text, failed = "the request could not be recorded", True
+            return 200, rpc_result(rid, {"content": [{"type": "text", "text": text}],
+                                         "isError": failed})
+        return 200, rpc_error(rid, -32601, "method not found")
+
+
+def rpc_result(rid: Any, result: dict[str, Any]) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": rid, "result": result}
+
+
+def rpc_error(rid: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}

@@ -8,6 +8,8 @@
 set -euo pipefail
 
 note() { jq -cn --arg msg "$*" '{type:"workbench", msg:$msg}'; }
+# Stop with a reason that `wb` records as the run's outcome.
+die() { jq -cn --arg msg "$*" '{type:"workbench", msg:$msg, error:true}'; exit 1; }
 
 cmd=$1 repo=$2
 : "${WB_RUN_ID:?}" "${WB_RUNS_KEEP:=3}"
@@ -17,16 +19,51 @@ dir=$runs/$WB_RUN_ID/$name
 
 claude_args=(-p --output-format stream-json --verbose
              --dangerously-skip-permissions
+             --mcp-config /usr/local/share/workbench/mcp.json
              --append-system-prompt "$(cat /usr/local/share/workbench/run-system-prompt.md)")
 [ -n "${WB_MODEL:-}" ] && claude_args+=(--model "$WB_MODEL")
 [ -n "${WB_MAX_TURNS:-}" ] && claude_args+=(--max-turns "$WB_MAX_TURNS")
 
+# Delete old checkouts: keep the newest WB_RUNS_KEEP, plus every run that can
+# still be resumed (WB_KEEP_RUNS, from wb: only the host has the run records).
+prune_checkouts() {
+  local old kept=0
+  while read -r old; do
+    case " $WB_RUN_ID ${WB_KEEP_RUNS:-} " in *" $old "*) continue ;; esac
+    kept=$((kept + 1))
+    if [ "$kept" -gt "$WB_RUNS_KEEP" ]; then rm -rf "${runs:?}/$old"; fi
+  done < <(ls -1t "$runs")
+}
+
+# Before a resume: clone what is missing, and collect in $restored what the
+# agent must know. Claude finds its session by directory, so the path has to
+# be the original one; never continue in an empty or different folder.
+restore() {
+  local r target
+  restored=""
+  mkdir -p "$runs/$WB_RUN_ID"
+  if [ ! -d "$dir/.git" ]; then
+    [ -z "$(ls -A "$dir" 2>/dev/null)" ] || die "cannot resume: $dir exists but is not a git checkout"
+    note "the checkout is gone; cloning $repo again"
+    git clone --quiet "https://github.com/$repo.git" "$dir" \
+      || die "cannot resume: the checkout of $repo is gone and cloning it again failed"
+    restored+="Your checkout in $dir was deleted and has been cloned again, on the default branch. Uncommitted and unpushed work is lost. If you pushed a branch, fetch it and check it out before continuing. "
+  fi
+  for r in ${WB_REPOS:-}; do
+    target=$runs/$WB_RUN_ID/${r#*/}
+    [ "$target" = "$dir" ] || [ -e "$target" ] && continue
+    note "cloning $r"
+    if git clone --quiet "https://github.com/$r.git" "$target"; then
+      restored+="$r was cloned to $target. "
+    else
+      restored+="Cloning $r to $target failed. "
+    fi
+  done
+}
+
 checkout() {
   mkdir -p "$runs"
-  # Keep the newest runs only; older checkouts are disposable.
-  ls -1t "$runs" | tail -n +"$((WB_RUNS_KEEP + 1))" | while read -r old; do
-    [ "$old" != "$WB_RUN_ID" ] && rm -rf "${runs:?}/$old"
-  done
+  prune_checkouts
   mkdir -p "$runs/$WB_RUN_ID"
   for r in ${WB_REPOS:-$repo}; do
     note "cloning $r"
@@ -90,9 +127,12 @@ prompt)
   ;;
 resume)
   session=$3; shift 3
-  cd "$dir"
+  restore
+  cd "$dir" || die "cannot resume: $dir is missing"
   note "resuming session $session"
-  exec claude "${claude_args[@]}" --resume "$session" "$*"
+  exec claude "${claude_args[@]}" --resume "$session" "${restored:+[workbench] $restored
+
+}$*"
   ;;
 *)
   echo "usage: run-issue.sh issue|prompt|resume ..." >&2; exit 2 ;;

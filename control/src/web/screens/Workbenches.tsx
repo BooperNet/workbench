@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { Run, Workbench } from "../../shared/types";
 import { CredentialList } from "../components/CredentialList";
 import { EgressList } from "../components/EgressList";
+import { VariablesEditor } from "../components/VariableList";
 import { HostChecklist } from "../components/HostChecklist";
 import { RepoGrantsEditor } from "../components/SetupEditor";
 import { RunPill, runLabel, WorkbenchPill } from "../components/status";
@@ -148,6 +149,20 @@ function Overview({ w, runs, current }: { w: Workbench; runs: Run[]; current?: R
           <p className="fine">{tokenGroups(w.grants).length} installation token{tokenGroups(w.grants).length > 1 ? "s" : ""}: one per distinct permission set, picked by the gateway per request.</p>
         )}
       </Section>
+      {(w.additions ?? []).length > 0 && (
+        <Section title="Approved requests" count={w.additions!.length}>
+          <ul className="list">
+            {w.additions!.map((a) => (
+              <li key={a.requestId} className="list-row">
+                <span className="grow"><span className="mono host">{a.what}</span>
+                  <span className="tiny muted">{a.untilRun ? "until its run ends" : a.expires ? `expires ${relTime(a.expires)}` : "no expiry"}</span></span>
+                <button className="btn" onClick={() => actions.revoke(w.name, a.requestId)}>Revoke</button>
+              </li>
+            ))}
+          </ul>
+          <p className="fine">Added on top of the setup. Connections that are already open aren't cut when access ends.</p>
+        </Section>
+      )}
       <Section title="Credentials">
         <KeyVal items={[
           ["GitHub", w.github === "app" ? "App installation token, these repos only, refreshed hourly"
@@ -155,6 +170,7 @@ function Overview({ w, runs, current }: { w: Workbench; runs: Run[]; current?: R
           ["Environment", <span className="mono env-list">
             {w.github !== "none" && <span>GH_TOKEN=wb-placeholder-github</span>}
             {w.credentials.map((c) => <span key={c.name}>{c.envVar} ← {c.name}</span>)}
+            {(w.variables ?? []).map((v) => <span key={v.name}>{v.name}={v.value}</span>)}
           </span>],
           ["Claude", w.mode === "interactive" ? (w.loggedIn ? "claude.ai login (home volume)" : "Not logged in") : "setup-token (model requests only)"],
           ["Never allowed", "merge, settings, secrets, workflow runs, deployments, DELETE, push to main"],
@@ -273,6 +289,12 @@ function Settings({ w }: { w: Workbench }) {
           Injection changes immediately. Environment variables reach {w.mode === "headless" ? "the next run" : "the workbench after a restart (Stop, then Start below)"}.
           Detaching an injected credential makes its placeholder worthless at once.
         </p>
+      </Section>
+
+      <Section title="Variables">
+        <VariablesEditor key={JSON.stringify(w.variables ?? [])} variables={w.variables ?? []}
+          taken={w.credentials.map((c) => c.envVar)} onSave={(v) => actions.setVariables(w.name, v)} />
+        <p className="fine">Changes reach {w.mode === "headless" ? "the next run, or the next round of a resumed one" : "the workbench when its container is recreated"}.</p>
       </Section>
       </>}
 

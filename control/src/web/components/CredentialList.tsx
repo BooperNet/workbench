@@ -79,6 +79,7 @@ function CredentialRow({ c, binding, recommended, others, onToggle, onEnv }: {
           <span className="tiny muted">
             {c.usedBy.length ? `used by ${c.usedBy.join(", ")}` : "not used yet"}{c.lastUsed && ` · ${relTime(c.lastUsed)}`}
             {binding?.addedBy === "request" && " · approved request"}
+            {binding?.untilRun && " · until its run ends"}
             {binding?.expires && ` · expires ${relTime(binding.expires)}`}
           </span>
         </span>
@@ -140,6 +141,7 @@ export function NewCredentialForm({ onDone }: { onDone: (c?: Credential) => void
       <label className="field">
         <span>Description</span>
         <input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="What it's for" />
+        <small className="muted">Agents in every workbench can see the name, description, hosts and what it can do, so they can ask for it. Never the value.</small>
       </label>
       <div className="field">
         <span>Delivery</span>

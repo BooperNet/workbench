@@ -35,6 +35,8 @@ export interface Config {
   wbCommand: string[];
   podman: string;
   github: GithubConfig;
+  /** ntfy server for push notifications (used only once they are turned on). */
+  ntfyServer: string;
 }
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
@@ -86,6 +88,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const devToken = env.GITHUB_DEV_TOKEN?.trim() || undefined;
   if (devToken && auth.mode !== "dev") throw new Error("GITHUB_DEV_TOKEN is only allowed with AUTH_MODE=dev");
 
+  const ntfyServer = env.NTFY_SERVER?.trim() || "https://ntfy.sh";
+  if (new URL(ntfyServer).protocol !== "https:") throw new Error("NTFY_SERVER must be https");
+
   const here = new URL(".", import.meta.url).pathname;
   return {
     host,
@@ -98,6 +103,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     dataDir: join(wbHome, "control"),
     wbCommand: ["python3", resolve(env.WB_BIN ?? join(here, "../../../bin/wb"))],
     podman: env.PODMAN ?? "podman",
+    ntfyServer,
     github: {
       appId: gh.app_id ? String(gh.app_id) : undefined,
       installationId: gh.installation_id ? String(gh.installation_id) : undefined,

@@ -270,7 +270,8 @@ function CredentialEditor({ c, users }: { c: Credential; users: number }) {
     <Section title="Rule">
       <div className="form">
         <label className="field"><span>Description</span>
-          <input value={description} onChange={(e) => setDescription(e.target.value)} /></label>
+          <input value={description} onChange={(e) => setDescription(e.target.value)} />
+          <small className="muted">Agents in every workbench can see the name, description, hosts and what it can do, so they can ask for it. Never the value.</small></label>
         <div className="field">
           <span>Delivery</span>
           <Segmented label="Delivery" value={delivery} onChange={setDelivery} options={[

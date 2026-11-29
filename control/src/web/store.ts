@@ -4,7 +4,7 @@
 // and swaps in actions that call the API (see live.ts).
 import { useRef, useSyncExternalStore } from "react";
 import type {
-  AgentRequest, AllowEntry, AuditEntry, Credential, CredentialBinding, Decision, IssueContent, ManagedRepo, NetworkRule,
+  AgentRequest, AllowEntry, AuditEntry, Credential, CredentialBinding, Decision, EnvVariable, IssueContent, ManagedRepo, NetworkRule, NotifyInfo,
   PlanIssue, UnplannedIssue, WorkbenchSpec, Deployment, EgressEntry, Plan, PullRequest,
   RepoGrant, Run, RunEvent, UsageReading, Workbench, WorkbenchMode, GithubAuth,
 } from "../shared/types";
@@ -29,6 +29,8 @@ export interface State {
   repos: ManagedRepo[];
   /** Open issues per repo (loaded on demand when live). */
   openIssues: Record<string, { number: number; title: string }[]>;
+  /** Push notifications (live only). */
+  notify?: NotifyInfo;
   /** Set when the page talks to a real control plane. */
   live?: LiveInfo;
   toast?: { id: number; text: string };
@@ -156,16 +158,28 @@ export function requestTarget(r: AgentRequest): string {
     case "egress": return r.domain;
     case "secret": return `${r.name} (${r.scope})`;
     case "repo": return `${r.repo} (${r.permission})`;
+    case "variable": return r.name;
+    case "question": return r.question;
   }
+}
+
+/** An answer changes nothing but the request and the audit log. */
+function answerQuestion(s: State, req: Extract<AgentRequest, { kind: "question" }>, d: Decision): State {
+  const answer = d.option !== undefined ? req.options[d.option] : d.answer;
+  const decided: AgentRequest = { ...req, state: d.approve ? "answered" : "denied", decidedAt: nowIso(), decision: { ...d, answer } };
+  const next = withAudit({ ...s, requests: s.requests.map((r) => (r.id === req.id ? decided : r)) },
+    "you", d.approve ? "answered question" : "dismissed question", `${req.question} for ${req.workbench}`, answer ?? d.note);
+  return toast(next, d.approve ? "Answer sent" : "Question dismissed");
 }
 
 /** Approve, deny, or approve with changes. Pure, so it can be unit tested. */
 export function applyDecision(s: State, id: string, d: Decision): State {
   const req = s.requests.find((r) => r.id === id);
   if (!req || req.state !== "pending") return s;
+  if (req.kind === "question") return answerQuestion(s, req, d);
   const decided: AgentRequest = { ...req, state: d.approve ? "approved" : "denied", decidedAt: nowIso(), decision: d };
   let next: State = { ...s, requests: s.requests.map((r) => (r.id === id ? decided : r)) };
-  const value = d.narrowed ?? (req.kind === "egress" ? req.domain : req.kind === "repo" ? req.permission : req.scope);
+  const value = d.narrowed ?? (req.kind === "egress" ? req.domain : req.kind === "repo" ? req.permission : req.kind === "variable" ? d.value ?? "" : req.scope);
   if (d.approve && req.kind === "egress") {
     const entry: AllowEntry = { host: value, addedBy: "request", requestId: id, expires: expiryIso(d.expiry) };
     next = {
@@ -187,6 +201,13 @@ export function applyDecision(s: State, id: string, d: Decision): State {
         w.name === req.workbench ? { ...w, credentials: [...w.credentials.filter((c) => c.name !== req.name), binding] } : w),
     };
   }
+  if (d.approve && req.kind === "variable") {
+    const added = { requestId: id, kind: req.kind, what: `${req.name}=${value}`, expires: expiryIso(d.expiry) };
+    next = {
+      ...next,
+      workbenches: next.workbenches.map((w) => (w.name === req.workbench ? { ...w, additions: [...(w.additions ?? []), added] } : w)),
+    };
+  }
   if (d.approve && req.kind === "repo") {
     next = {
       ...next,
@@ -205,6 +226,17 @@ export const actions = {
   decide(id: string, d: Decision) {
     set(applyDecision(state, id, d));
   },
+
+  setVariables(name: string, variables: EnvVariable[]) {
+    const next = { ...state, workbenches: state.workbenches.map((w) => (w.name === name ? { ...w, variables } : w)) };
+    set(toast(withAudit(next, "you", "changed variables", name, variables.map((v) => v.name).join(", ")), "Variables saved"));
+  },
+
+  /** Take back access approved through a request (live only). */
+  revoke(_workbench: string, _requestId: string) {},
+
+  /** Push notification settings (live only). */
+  setNotify(_action: "on" | "off" | "new-topic" | "test") {},
 
   reviewPr(repo: string, number: number, kind: "approve" | "merge" | "send-back", comment?: string) {
     const pr = state.pulls.find((p) => p.repo === repo && p.number === number);
@@ -676,6 +708,7 @@ export const actions = {
 export interface CreateInput {
   name: string; mode: WorkbenchMode; grants: RepoGrant[]; github: GithubAuth; allow: string[]; logOnly: boolean;
   credentials: { name: string; envVar: string }[];
+  variables?: EnvVariable[];
   startIssue?: { repo: string; number: number; title: string };
   startPrompt?: string;
   /** Link to a plan: its setup is used, and a headless one becomes the scheduler's target. */
@@ -706,12 +739,13 @@ function mockCreateWorkbench(input: CreateInput): void {
   const linked = input.plan ? state.plans.find((p) => p.id === input.plan) : undefined;
   if (linked?.recommended) {
     input = { ...input, grants: linked.recommended.grants, allow: linked.recommended.hosts,
-      credentials: linked.recommended.credentials, logOnly: !!linked.recommended.logOnly };
+      credentials: linked.recommended.credentials, variables: linked.recommended.variables, logOnly: !!linked.recommended.logOnly };
   }
   const repos = input.grants.map((g) => g.repo);
   const wb: Workbench = {
     name: input.name, mode: input.mode, plan: linked?.id, state: "starting", repos, grants: input.grants, github: input.github,
     credentials: input.credentials.map((c) => ({ ...c, addedBy: linked ? "plan" as const : "user" as const })),
+    variables: input.variables ?? [],
     gateway: "running", memoryMb: input.mode === "interactive" ? 1536 : 1024, created: nowIso(),
     logOnly: input.logOnly, allow: input.allow.map((host) => ({ host, addedBy: "user" })),
     loggedIn: input.mode === "interactive" ? false : undefined,

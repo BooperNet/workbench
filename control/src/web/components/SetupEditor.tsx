@@ -5,6 +5,7 @@ import { grantFor, grantWarnings, PRESETS, presetOf, SCOPE_LABEL, setAccess, sum
 import { useStore } from "../store";
 import { CredentialList } from "./CredentialList";
 import { HostChecklist } from "./HostChecklist";
+import { VariableRows } from "./VariableList";
 import { Icon, Pill, Section, Segmented } from "./ui";
 
 const SCOPES: Scope[] = ["contents", "pullRequests", "issues", "actions", "checks"];
@@ -194,6 +195,11 @@ export function SetupEditor({ spec, setSpec, recommended, issueRepo }: {
           }))}
           onEnv={(n, envVar) => setSpec((s) => ({ ...s, credentials: s.credentials.map((x) => (x.name === n ? { ...x, envVar } : x)) }))} />
         <p className="fine">Each one becomes an environment variable. Injected credentials hold a placeholder; the gateway adds the real value on their hosts only.</p>
+      </Section>
+
+      <Section title="Variables">
+        <VariableRows value={spec.variables ?? []} taken={spec.credentials.map((c) => c.envVar)}
+          onChange={(variables) => setSpec((s) => ({ ...s, variables }))} />
       </Section>
 
       <Section title="Network">

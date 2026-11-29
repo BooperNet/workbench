@@ -234,6 +234,16 @@ export const liveScript: RunEvent[] = [
 
 export const requests: AgentRequest[] = [
   {
+    id: "rq-7", kind: "question", workbench: "remote", runId: "r-104", created: ago(1), state: "pending",
+    question: "Should the latency header show the median or the latest sample?",
+    options: ["Median of the last 10 samples", "Latest sample", "Both"],
+    reason: "The latest sample jumps around on mobile networks; the median is steadier but slower to react.",
+  },
+  {
+    id: "rq-6", kind: "variable", workbench: "cp", runId: "r-103", created: ago(3), state: "pending",
+    name: "CF_ACCOUNT_ID", suggested: "0123456789abcdef", reason: "The Access API needs the account ID.",
+  },
+  {
     id: "rq-3", kind: "egress", workbench: "cp", runId: "r-103", created: ago(9), state: "pending",
     domain: "*.cloudflareaccess.com",
     reason: "Need to fetch the Access JWKS (certs endpoint) to test JWT verification against real keys.",

@@ -19,10 +19,13 @@ const grant = z.object({
 }).strict();
 const host = z.string().min(3).max(253);
 const binding = z.object({ name: z.string().regex(CRED_RE), envVar: z.string().regex(/^[A-Z_][A-Z0-9_]{0,63}$/) });
+const variable = z.object({ name: z.string().regex(/^[A-Z_][A-Z0-9_]{0,63}$/), value: z.string().min(1).max(500) }).strict();
 const spec = z.object({
   grants: z.array(grant).min(1).max(30),
   hosts: z.array(host).max(100),
   credentials: z.array(binding).max(30),
+  // No default: leaving it out of an edit must not clear it.
+  variables: z.array(variable).max(30).optional(),
   logOnly: z.boolean().optional(),
 });
 const credential = z.object({
@@ -56,6 +59,17 @@ const Bodies = {
   credCreate: z.object({ credential, value: z.string().min(1).max(8192) }),
   credPatch: credential.omit({ name: true }).partial(),
   credRotate: z.object({ value: z.string().min(1).max(8192) }),
+  decision: z.object({
+    approve: z.boolean(),
+    narrowed: z.string().min(1).max(253).optional(),
+    expiry: z.enum(["run", "1h", "24h", "7d", "never"]).optional(),
+    value: z.string().min(1).max(500).optional(),
+    option: z.number().int().min(0).max(5).optional(),
+    answer: z.string().min(1).max(1000).optional(),
+    note: z.string().max(1000).optional(),
+    // wb checks these against the kind of request; only questions take answers.
+  }).strict().refine((b) => !b.approve || !!b.expiry || b.option !== undefined || !!b.answer, "an approval needs an expiry"),
+  notify: z.object({ action: z.enum(["on", "off", "new-topic", "test"]) }),
   review: z.object({ kind: z.enum(["approve", "merge", "send-back"]), comment: z.string().max(4000).optional() }),
 };
 
@@ -145,6 +159,18 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
     control.resume(params(req).wb!, params(req).id!, p(Bodies.resume, req.body).message));
   app.post("/api/workbenches/:wb/runs/:id/stop", async (req) => {
     await control.stopRun(params(req).wb!, params(req).id!);
+    return { ok: true };
+  });
+
+  // --- agent requests -------------------------------------------------------------
+  app.post("/api/workbenches/:wb/requests/:id/decision", async (req) =>
+    control.decide(params(req).wb!, params(req).id!, p(Bodies.decision, req.body)));
+  app.delete("/api/workbenches/:wb/additions/:id", async (req) =>
+    ({ applied: await control.revoke(params(req).wb!, params(req).id!) }));
+  app.post("/api/notify", async (req) => {
+    const { action } = p(Bodies.notify, req.body);
+    if (action === "test") await control.notifier.test();
+    else control.setNotify(action);
     return { ok: true };
   });
 

@@ -4,10 +4,11 @@
 import { existsSync, openSync, readFileSync, readSync, readdirSync, statSync, closeSync } from "node:fs";
 import { join } from "node:path";
 import type {
-  AuditEntry, Credential, EgressEntry, NetworkRule, RepoGrant, Run, RunEvent, RunStatus, Workbench,
+  Addition, AgentRequest, AuditEntry, Decision, EnvVariable, RequestState, Credential, EgressEntry, NetworkRule, RepoGrant, Run, RunEvent, RunStatus, Workbench,
 } from "../shared/types.ts";
 
 export const LABEL = "dev.boopernet.workbench";
+export const REQUEST_RE = /^rq-[0-9a-f]{8}$/;
 
 export interface Container { name: string; workbench: string; state: string; created: number }
 
@@ -51,12 +52,37 @@ interface RawWorkbench {
   repos?: string[];
   grants?: RepoGrant[];
   credentials?: { name: string; envVar: string }[];
+  variables?: EnvVariable[];
   allow?: string[];
   github?: "app" | "pat" | "none";
   log_only?: boolean;
   created?: string;
   model?: string | null;
+  /** The run thread whose run-only additions apply (its first round's id). */
+  active_run?: string;
+  additions?: RawAddition[];
 }
+
+type RawAddition = { id: string; expires?: string; run?: string } & (
+  | { kind: "egress"; host: string }
+  | { kind: "secret"; name: string; envVar: string }
+  | { kind: "variable"; name: string; value: string }
+  | { kind: "repo"; grant: RepoGrant });
+
+/** A decision in requests.json (written by `wb decide` and `wb sweep`). */
+interface RawDecision {
+  state: RequestState;
+  decidedAt?: string;
+  approve?: boolean;
+  narrowed?: string;
+  expiry?: Decision["expiry"];
+  note?: string;
+  answer?: string;
+  delivered?: boolean;
+}
+
+/** An agent request plus whether its run has been told the decision. */
+export type TrackedRequest = AgentRequest & { delivered: boolean };
 
 interface RawRun {
   id: string;
@@ -217,21 +243,103 @@ export class StateReader {
     else if (running) state = "running";
     else if (latest?.status === "blocked") state = "blocked";
     const grants = w.grants ?? [];
+    const now = Date.now();
+    const added = (w.additions ?? []).filter((a) =>
+      (!a.expires || Date.parse(a.expires) > now) && (!a.run || a.run === w.active_run));
+    const meta = (a: RawAddition) => ({ requestId: a.id, expires: a.expires, untilRun: a.run });
+    const allow: Workbench["allow"] = (w.allow ?? []).map((host) => ({ host, addedBy: "user" as const }));
+    const credentials: Workbench["credentials"] = (w.credentials ?? []).map((c) => ({ ...c, addedBy: "user" as const }));
+    for (const a of added) {
+      if (a.kind === "egress" && !allow.some((x) => x.host === a.host)) {
+        allow.push({ host: a.host, addedBy: "request", ...meta(a) });
+      } else if (a.kind === "secret" && !credentials.some((x) => x.name === a.name || x.envVar === a.envVar)) {
+        credentials.push({ name: a.name, envVar: a.envVar, addedBy: "request", ...meta(a) });
+      }
+    }
+    const additions: Addition[] = added.map((a) => ({
+      ...meta(a), kind: a.kind,
+      what: a.kind === "egress" ? a.host : a.kind === "secret" ? `${a.envVar} (${a.name})` : a.kind === "variable" ? `${a.name}=${a.value}` : `${a.grant.repo} (${a.grant.contents})`,
+    }));
     return {
       name: w.name,
       mode: w.mode === "rc" ? "interactive" : "headless",
       state,
       repos: grants.map((g) => g.repo),
       grants,
-      credentials: (w.credentials ?? []).map((c) => ({ ...c, addedBy: "user" as const })),
+      credentials,
+      variables: w.variables ?? [],
       github: w.github ?? "none",
-      allow: (w.allow ?? []).map((host) => ({ host, addedBy: "user" as const })),
+      allow,
+      additions,
       logOnly: !!w.log_only,
       gateway,
       memoryMb: w.mode === "rc" ? 1536 : runMemoryMb,
       created: w.created ?? "",
       currentRunId: running?.id,
     };
+  }
+
+  /** Agents' requests (written by the gateway) with the user's decisions (wb). */
+  requests(name: string): TrackedRequest[] {
+    const path = join(this.wbDir(name), "logs", "requests.jsonl");
+    if (!existsSync(path)) return [];
+    const decided = readJson<Record<string, RawDecision>>(join(this.wbDir(name), "requests.json"), {});
+    const creds = readJson<{ credentials?: Record<string, { hosts?: string[] }> }>(
+      join(this.wbHome, "credentials.json"), {}).credentials ?? {};
+    const rows: Record<string, unknown>[] = [];
+    const seen = new Set<string>();
+    for (const line of readFileSync(path, "utf8").split("\n")) {
+      if (!line) continue;
+      let e: Record<string, unknown>;
+      try { e = JSON.parse(line); } catch { continue; }
+      if (!e || !REQUEST_RE.test(String(e.id))) continue;
+      if (e.event === "seen") seen.add(String(e.id));
+      else if (e.event === "request") rows.push(e);
+    }
+    return rows.flatMap((e): TrackedRequest[] => {
+      const id = String(e.id);
+      const d = Object.hasOwn(decided, id) ? decided[id] : undefined;
+      const state = d?.state ?? "pending";
+      const base = {
+        id, workbench: name, runId: typeof e.run === "string" ? e.run : undefined, created: String(e.ts),
+        state, reason: String(e.reason ?? ""), decidedAt: d?.decidedAt,
+        decision: d?.approve === undefined ? undefined : { approve: d.approve, narrowed: d.narrowed, expiry: d.expiry, note: d.note, answer: d.answer },
+        // As in wb: the agent knows what check_requests told it, unless the
+        // access only arrives with the next round.
+        delivered: !!d?.delivered || (seen.has(id) && (state !== "approved" || e.kind === "egress" || e.kind === "variable")),
+      };
+      if (e.kind === "egress") return [{ ...base, kind: "egress", domain: String(e.domain) }];
+      if (e.kind === "secret") {
+        // The hosts are the stored credential's, never the agent's claim.
+        const cred = String(e.name);
+        const hosts = Object.hasOwn(creds, cred) ? creds[cred]!.hosts ?? [] : [];
+        return [{ ...base, kind: "secret", name: cred, scope: String(e.scope ?? ""), hosts }];
+      }
+      if (e.kind === "variable") {
+        return [{ ...base, kind: "variable", name: String(e.name), suggested: typeof e.suggested === "string" ? e.suggested : undefined }];
+      }
+      if (e.kind === "question") {
+        return [{ ...base, kind: "question", question: String(e.question), options: Array.isArray(e.options) ? e.options.map(String) : [] }];
+      }
+      if (e.kind === "repo") {
+        return [{ ...base, kind: "repo", repo: String(e.repo), permission: e.permission === "write" ? "write" : "read" }];
+      }
+      return [];
+    });
+  }
+
+  hasAdditions(name: string): boolean {
+    return (this.rawWorkbench(name)?.additions ?? []).length > 0;
+  }
+
+  /** Agents' status reports for one run thread. */
+  statusEvents(name: string, run: string): RunEvent[] {
+    return tailLines(join(this.wbDir(name), "logs", "status.jsonl")).flatMap((l): RunEvent[] => {
+      try {
+        const e = JSON.parse(l) as Record<string, unknown>;
+        return e.run === run ? [{ t: String(e.ts), type: "status", state: String(e.state), summary: String(e.summary) }] : [];
+      } catch { return []; }
+    });
   }
 
   egress(name: string, limit = 300): EgressEntry[] {

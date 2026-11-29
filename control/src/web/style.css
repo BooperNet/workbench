@@ -480,3 +480,11 @@ del { background: var(--danger-bg); color: var(--danger); border-radius: 3px; pa
 .plan-body { padding: 10px 14px; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--border); }
 .plan-body summary { cursor: pointer; font-weight: 600; }
 .plan-body[open] summary { margin-bottom: 8px; }
+
+/* Agent questions and plain variables */
+.question-options { border: 0; margin: 0; padding: 0; display: grid; gap: 8px; min-width: 0; }
+.question-options legend { padding: 0; margin-bottom: 6px; }
+.question-options label { display: flex; gap: 10px; align-items: flex-start; min-height: 32px; }
+.question-options input { flex: none; margin-top: 4px; }
+.question-options span { min-width: 0; overflow-wrap: anywhere; }
+.variable-row input { flex: 1 1 0; min-width: 0; }

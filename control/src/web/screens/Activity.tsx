@@ -4,7 +4,31 @@ import { EgressList } from "../components/EgressList";
 import { Empty, Section, Segmented } from "../components/ui";
 import { relTime } from "../format";
 import { go } from "../router";
-import { useStore } from "../store";
+import { actions, useStore } from "../store";
+
+/** ntfy settings. The topic is a secret: whoever has it can read the messages. */
+function Notifications() {
+  const n = useStore((s) => s.notify);
+  if (!n) return null;
+  return (
+    <Section title="Phone notifications" action={n.enabled && <button className="link" onClick={() => actions.setNotify("off")}>Turn off</button>}>
+      {n.enabled ? (
+        <>
+          <p className="small">In the ntfy app, subscribe to this topic on <span className="mono">{n.server}</span>:</p>
+          <div className="mono box small">{n.topic}</div>
+          <div className="actions">
+            <button className="btn" onClick={() => actions.setNotify("new-topic")}>New topic</button>
+            <button className="btn primary" onClick={() => actions.setNotify("test")}>Send test</button>
+          </div>
+        </>
+      ) : (
+        <div className="actions"><button className="btn primary" onClick={() => actions.setNotify("on")}>Turn on</button></div>
+      )}
+      {n.error && <p className="warn-line">Last message wasn't sent: {n.error}</p>}
+      <p className="fine">Sent for new agent requests and blocked runs through ntfy. The server can read the messages, so they only hold the workbench name and the kind of event. Keep the topic private.</p>
+    </Section>
+  );
+}
 
 type Filter = "all" | "deny" | "inject";
 
@@ -28,6 +52,7 @@ export function Activity({ tab }: { tab: "audit" | "egress" }) {
         <Segmented label="Log" value={tab} onChange={(t) => go({ name: "activity", tab: t })}
           options={[{ value: "audit", label: "Audit" }, { value: "egress", label: "Egress" }]} />
       </header>
+      {tab === "audit" && <Notifications />}
       {tab === "audit" ? (
         <Section title="Audit log" action={
           <select value={actor} onChange={(e) => setActor(e.target.value)} aria-label="Actor">
