@@ -176,10 +176,6 @@ class DefaultGithubRules(unittest.TestCase):
                 self.assertTrue(self.denied(method, path, body))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 import os  # noqa: E402
 import tempfile  # noqa: E402
 
@@ -381,3 +377,70 @@ def wb_args(*argv):
         key = a.lstrip("-").replace("-", "_")
         ns.__dict__[key] = True if key == "prompt_stdin" else next(it)
     return ns
+
+
+class BuildPrune(unittest.TestCase):
+    """wb build prunes only labelled, untagged images (podman stubbed)."""
+
+    def setUp(self):
+        import argparse
+        self.argparse = argparse
+        self.calls = []
+        self.saved = wb.podman
+        wb.podman = self.fake_podman
+
+    def tearDown(self):
+        wb.podman = self.saved
+
+    def fake_podman(self, *args, **kw):
+        import subprocess
+        self.calls.append(args)
+        out = ""
+        if args[0] == "images":
+            out = json.dumps([{"Size": 1_000_000}, {"Size": 2_000_000}])
+        elif args[:2] == ("image", "prune"):
+            out = "sha1\nsha2\n"
+        return subprocess.CompletedProcess(["podman", *args], 0, out, "")
+
+    def build(self, **kw):
+        import io
+        ns = self.argparse.Namespace(no_cache=False, no_prune=False, **kw)
+        old, sys.stdout = sys.stdout, io.StringIO()
+        try:
+            wb.cmd_build(ns)
+            return sys.stdout.getvalue()
+        finally:
+            sys.stdout = old
+
+    def prunes(self):
+        return [c for c in self.calls if c[:2] == ("image", "prune")]
+
+    def test_prune_args_exact(self):
+        out = self.build()
+        self.assertEqual(self.prunes(), [
+            ("image", "prune", "-f", "--filter", "label=dev.boopernet.workbench.image")])
+        self.assertIn("pruned 2", out)
+        self.assertIn("3 MB", out)
+
+    def test_never_all_and_always_label(self):
+        self.build()
+        for c in self.calls:
+            if c[0] in ("image", "images"):
+                self.assertNotIn("-a", c)
+                self.assertNotIn("--all", c)
+                self.assertIn("label=dev.boopernet.workbench.image", c)
+
+    def test_prune_after_builds(self):
+        self.build()
+        kinds = [c[0] if c[0] == "build" else c[:2] for c in self.calls]
+        self.assertEqual(kinds.index(("image", "prune")), len(kinds) - 1)
+
+    def test_no_prune(self):
+        ns = self.argparse.Namespace(no_cache=False, no_prune=True)
+        wb.cmd_build(ns)
+        self.assertEqual(self.prunes(), [])
+        self.assertEqual(len([c for c in self.calls if c[0] == "build"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

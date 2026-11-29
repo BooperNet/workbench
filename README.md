@@ -52,8 +52,16 @@ injection (Phases 1-2), driven by the `wb` CLI and by the phone-first
 
 ```sh
 bin/wb build                 # workbench + gateway images
+bin/wb build --no-prune      # keep the old untagged images
 bin/wb init                  # writes $WB_HOME/config.json, lists missing secrets
 ```
+
+`bin/wb build` then removes the old, now-untagged images it left behind:
+`podman image prune -f --filter label=dev.boopernet.workbench.image`. Only
+images carrying that label (set in the three Containerfiles) and no tag are
+touched; tagged images, images in use, and other stacks' images are not. Pass
+`--no-prune` to skip it. Images built before the labels existed don't match;
+clean those up by hand.
 
 **Claude token** (non-interactive runs). `claude setup-token` creates a
 long-lived token that can only make model requests. It is given to run

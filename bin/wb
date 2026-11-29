@@ -759,10 +759,33 @@ def cmd_init(args: argparse.Namespace) -> None:
         print(f"  secret {s}: {'present' if exists('secret', s) else 'missing'}")
 
 
+IMAGE_LABEL = "dev.boopernet.workbench.image"
+
+
+def prune_images() -> None:
+    """Remove untagged images this repo built (label-scoped; never -a)."""
+    flt = f"label={IMAGE_LABEL}"
+    listed = podman("images", "--filter", "dangling=true", "--filter", flt,
+                    "--format", "json", check=False)
+    try:
+        size = sum(int(i.get("Size") or 0) for i in json.loads(listed.stdout or "[]"))
+    except (ValueError, AttributeError):
+        size = 0
+    proc = podman("image", "prune", "-f", "--filter", flt, check=False)
+    if proc.returncode != 0:
+        print(f"image prune failed (build is fine): {(proc.stderr or '').strip()}",
+              file=sys.stderr)
+        return
+    n = len(proc.stdout.split())
+    print(f"pruned {n} old workbench image(s), freed ~{size / 1e6:.0f} MB")
+
+
 def cmd_build(args: argparse.Namespace) -> None:
     extra = ["--pull=newer"] + (["--no-cache"] if args.no_cache else [])
     podman("build", *extra, "-t", WORKBENCH_IMAGE, str(REPO_ROOT / "image"), capture=False)
     podman("build", *extra, "-t", GATEWAY_IMAGE, str(REPO_ROOT / "gateway"), capture=False)
+    if not args.no_prune:
+        prune_images()
 
 
 def cmd_secret(args: argparse.Namespace) -> None:
@@ -1248,6 +1271,8 @@ def main(argv: list[str] | None = None) -> None:
 
     s = sub.add_parser("build", help="build the workbench and gateway images")
     s.add_argument("--no-cache", action="store_true")
+    s.add_argument("--no-prune", action="store_true",
+                   help="keep old untagged workbench images")
     s.set_defaults(func=cmd_build)
 
     s = sub.add_parser("secret", help="store a secret from stdin as a Podman secret")
