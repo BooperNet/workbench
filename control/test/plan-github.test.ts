@@ -21,12 +21,14 @@ function setup(answer: (c: Call) => unknown, cfg: ConstructorParameters<typeof G
   return { gh, plans: new PlanGitHub(gh), calls };
 }
 
+/** As GraphQL does: an app's login comes without "[bot]". */
+const actor = (login: string) => (login.endsWith("[bot]") ? { login: login.slice(0, -5), __typename: "Bot" } : { login, __typename: "User" });
 const last = { hasNextPage: false, endCursor: null };
 const open = { state: "OPEN", stateReason: null, timelineItems: { nodes: [] } };
-const closed = (stateReason: string, login?: string) => ({ state: "CLOSED", stateReason, timelineItems: { nodes: [{ actor: login ? { login } : null }] } });
+const closed = (stateReason: string, login?: string) => ({ state: "CLOSED", stateReason, timelineItems: { nodes: [{ actor: login ? actor(login) : null }] } });
 const node = (number: number, over: object = {}) => ({
   id: `I_${number}`, fullDatabaseId: `${4_000_000_000 + number}`, number, title: `T${number}`, body: "B", createdAt: "2026-11-29T10:00:00Z",
-  lastEditedAt: null, author: { login: "bjornarfl" }, editor: null, repository: { nameWithOwner: "O/hello" },
+  lastEditedAt: null, author: actor("bjornarfl"), editor: null, repository: { nameWithOwner: "O/hello" },
   blockedBy: { totalCount: 0, nodes: [] }, ...open, ...over,
 });
 const parent = (nodes: unknown[], pageInfo: object = last) => ({ data: { node: {
@@ -71,6 +73,15 @@ describe("reading a plan", () => {
     ]);
     // A deleted account closed it: unknown, so not done.
     expect(statusOf(b!, undefined, "bjornarfl").state).toBe("closed");
+  });
+
+  it("doesn't mistake an app with the user's name for the user", async () => {
+    const { plans } = setup((c) => (isProject(c) ? project([]) : parent([
+      node(2, { ...closed("COMPLETED", "bjornarfl[bot]"), author: actor("bjornarfl[bot]") }), node(3, closed("COMPLETED", "bjornarfl"))])));
+    const [app, me] = (await plans.readPlan("I_p", "PVT")).issues;
+    expect([app!.author, app!.closed!.by]).toEqual(["bjornarfl[bot]", "bjornarfl[bot]"]);
+    expect(statusOf(app!, undefined, "bjornarfl").state).toBe("closed");
+    expect(statusOf(me!, undefined, "bjornarfl").state).toBe("done");
   });
 
   it("marks an issue incomplete if GitHub hides one of its dependencies", async () => {

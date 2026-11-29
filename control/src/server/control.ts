@@ -11,6 +11,10 @@ import type { Config } from "./config.ts";
 import { CommandError, Locks, wbError, type Exec } from "./exec.ts";
 import type { GitHub, OpenIssue } from "./github.ts";
 import { Notifier } from "./notify.ts";
+import { PlanGitHub } from "./plan-github.ts";
+import { PlanOps, type Actor, type PlanView, type UnplannedView, type UsageView } from "./plan-ops.ts";
+import { Plans, type RunInfo, type StartInput } from "./plans.ts";
+import type { Reading } from "./schedule.ts";
 import { LABEL, REQUEST_RE, StateReader, gatewayEvents, parseContainers, parseStream, readAudit, readJson, threadRun, toRun, type Container } from "./state.ts";
 
 export const NAME_RE = /^[a-z][a-z0-9-]{0,19}$/;
@@ -32,6 +36,9 @@ export interface Snapshot {
   pulls: PullRequest[];
   egress: EgressEntry[];
   audit: AuditEntry[];
+  plans: PlanView[];
+  unplanned: UnplannedView[];
+  usage: UsageView;
   errors: string[];
 }
 
@@ -63,7 +70,10 @@ export class Control {
   private exec: Exec;
   readonly github: GitHub;
   readonly notifier: Notifier;
+  readonly plans: Plans;
+  readonly ops: PlanOps;
   private ticking = false;
+  private scheduling = false;
   /** Failed automatic resumes, by the blocked round's id. */
   private resumeFailures = new Map<string, { tries: number; error: string; workbench: string }>();
 
@@ -74,6 +84,96 @@ export class Control {
     this.state = new StateReader(cfg.wbHome);
     this.notifier = notifier;
     mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
+
+    const planGithub = new PlanGitHub(github);
+    const userLogin = cfg.github.allowedLogin ?? "";
+    const reading = () => readJson<Reading | undefined>(join(cfg.wbHome, "usage.json"), undefined);
+    const audit = this.audit.bind(this);
+    this.plans = new Plans(cfg.dataDir, {
+      userLogin, github: planGithub, reading, audit,
+      runs: (name) => this.planRuns(name),
+      available: (name) => this.available(name),
+      start: (input) => this.startPlanRun(input),
+      checkUsage: async () => { await this.locks.run("usage", () => this.wb(["usage", "--check", "--json"])); },
+      now: () => Date.now(),
+    });
+    this.ops = new PlanOps({
+      plans: this.plans, github: planGithub, userLogin, reading, audit,
+      owner: () => github.installationOwner(),
+      repos: async () => (await github.repos()).map((r) => r.repo),
+      createWorkbench: async (name, setup) => {
+        for (const h of setup.hosts) await this.ensureLibraryRule(h);
+        await this.createWorkbench({ name, spec: wholeSetup(setup) });
+      },
+      applySetup: async (name, setup) => {
+        for (const h of setup.hosts) await this.ensureLibraryRule(h);
+        await this.applySetup(name, wholeSetup(setup), "from its plan");
+      },
+      isHeadless: (name) => this.getWorkbench(name, []).mode === "headless",
+      actor: (login, at, repo, number) => this.actor(login, at, repo, number),
+      prOf: (name, id) => { const t = this.state.thread(name, id); return t && threadRun(t).pr; },
+    });
+  }
+
+  // --- plans ------------------------------------------------------------------
+
+  private planRuns(name: string): RunInfo[] {
+    return this.state.runs(name).map((r) => ({
+      id: r.id, plan: r.planId, repo: r.repo, issue: r.issue, started: r.started, status: r.status,
+      outputTokens: r.usage?.outputTokens ?? 0,
+    }));
+  }
+
+  private async available(name: string): Promise<boolean> {
+    const containers = await this.containers();
+    const w = this.state.workbench(name, containers, 0);
+    // Any running container counts, also one whose record isn't there yet.
+    return !!w && w.mode === "headless" && w.gateway === "running" && !w.currentRunId
+      && !containers.some((c) => c.workbench === name && c.state === "running" && c.name.startsWith(`wb-${name}-run-`));
+  }
+
+  /** Runs the approved text: it goes on stdin, and wb never reads the issue. */
+  private async startPlanRun(i: StartInput): Promise<{ id: string }> {
+    const w = this.getWorkbench(i.workbench, []);
+    if (!REPO_RE.test(i.repo) || !Number.isInteger(i.number) || i.number < 1) throw new CommandError("bad issue");
+    if (!w.repos.some((r) => r.toLowerCase() === i.repo.toLowerCase())) {
+      throw new CommandError(`${i.repo} is not one of ${i.workbench}'s repositories`);
+    }
+    return this.locks.run(`wb:${i.workbench}`, () => this.wbJson<{ id: string }>(
+      ["run", i.workbench, `--issue=${i.repo}#${i.number}`, "--approved-stdin", `--plan=${i.plan}`,
+        ...(i.estimate > 0 ? [`--estimate=${i.estimate}`] : []), `--by=${i.startedBy}`, "--json"],
+      JSON.stringify({ title: i.content.title, body: i.content.body })));
+  }
+
+  /** One round of scheduling. Separate from tick: a usage check can take a while. */
+  async schedule(): Promise<void> {
+    if (this.scheduling) return;
+    this.scheduling = true;
+    try {
+      await this.plans.schedule();
+    } catch (e) {
+      logError("schedule", e);
+    } finally {
+      this.scheduling = false;
+    }
+  }
+
+  /**
+   * Who acted on GitHub. Every agent acts as the App, so which one is a guess:
+   * the only workbench whose gateway passed a matching write at that time.
+   */
+  private actor(login: string, at: string, repo: string, number: number): Actor {
+    const me = this.cfg.github.allowedLogin;
+    if (me && login.toLowerCase() === me.toLowerCase()) return { by: "you", at };
+    const bot = readJson<{ github?: { git_name?: string } }>(join(this.cfg.wbHome, "config.json"), {}).github?.git_name;
+    if (!bot?.endsWith("[bot]") || login !== bot) return { by: `github:${login || "unknown"}`, at };
+    const t = Date.parse(at);
+    const near = this.state.workbenchNames().filter((n) => this.state.issueWrites(n).some((w) =>
+      Math.abs(w.at - t) <= 5000 && (!w.repo || w.repo === repo.toLowerCase()) && (!w.number || w.number === number)));
+    if (near.length !== 1) return { by: "agent", at };
+    const run = this.state.runs(near[0]!).find((r) =>
+      Date.parse(r.started) <= t + 5000 && (!r.finished || Date.parse(r.finished) >= t - 5000));
+    return { by: `agent:${near[0]}`, at, runId: run?.id };
   }
 
   // --- plumbing -------------------------------------------------------------
@@ -174,6 +274,10 @@ export class Control {
     const requests = workbenches.flatMap((w) => this.state.requests(w.name))
       .map(({ delivered: _, ...r }) => r as AgentRequest)
       .sort((a, b) => b.created.localeCompare(a.created)).slice(0, 200);
+    const unplanned = this.github.canRead ? await this.ops.unplanned().catch((e) => {
+      errors.push(`Unplanned issues: ${(e as Error).message}`);
+      return [];
+    }) : [];
     const egress = workbenches.flatMap((w) => this.state.egress(w.name, 200)).sort((a, b) => b.ts.localeCompare(a.ts)).slice(0, 400);
     return {
       live: true,
@@ -188,6 +292,9 @@ export class Control {
       pulls,
       egress,
       audit: readAudit(this.cfg.dataDir),
+      plans: this.ops.views(),
+      unplanned,
+      usage: this.ops.usage(),
       errors,
     };
   }
@@ -262,12 +369,19 @@ export class Control {
     if (missing.length) throw new CommandError(`the GitHub App is not installed on ${missing.join(", ")}`);
   }
 
-  async setSetup(name: string, spec: Partial<WorkbenchSpec>, what?: string): Promise<string> {
+  async setSetup(name: string, spec: Partial<WorkbenchSpec>): Promise<string> {
+    if (this.plans.list().some((p) => p.workbench === name)) {
+      throw new CommandError(`${name} gets its setup from its plan; change it there, or unlink it first`, 409);
+    }
+    return this.applySetup(name, spec);
+  }
+
+  private async applySetup(name: string, spec: Partial<WorkbenchSpec>, what?: string): Promise<string> {
     if (!NAME_RE.test(name)) throw new CommandError("no such workbench", 404);
     if (spec.grants) await this.checkRepos(spec.grants.map((g) => g.repo));
     const out = await this.locks.run(`wb:${name}`, () =>
       this.wbJson<{ applied: string }>(["set", name, "--spec", "-", "--json"], JSON.stringify(spec)));
-    this.audit("changed workbench setup", name, [what ?? describeSpec(spec), appliedNote(out.applied)].filter(Boolean).join("; "));
+    this.audit("changed workbench setup", name, [what, describeSpec(spec), appliedNote(out.applied)].filter(Boolean).join("; "));
     return out.applied;
   }
 
@@ -285,6 +399,8 @@ export class Control {
 
   async destroy(name: string): Promise<void> {
     this.getWorkbench(name, []);
+    // First, so the scheduler can't start a run in it meanwhile.
+    for (const p of this.plans.list()) if (p.workbench === name) this.ops.unlink(p.id);
     await this.locks.run(`wb:${name}`, () => this.wb(["destroy", name, "-y", "--keep-logs"]));
     this.audit("destroyed workbench", name, "logs archived");
   }
@@ -301,6 +417,8 @@ export class Control {
       const repo = t.repo ?? "";
       if (!REPO_RE.test(repo) || !Number.isInteger(t.issue) || t.issue < 1) throw new CommandError("bad issue");
       if (!w.repos.some((r) => r.toLowerCase() === repo.toLowerCase())) throw new CommandError(`${repo} is not one of ${name}'s repositories`);
+      // Otherwise it would run the current text, and the scheduler could run it too.
+      if (this.plans.planOf(repo, t.issue)) throw new CommandError("that issue is in a plan; run it from there", 409);
       title = (this.github.canRead && (await this.github.issueTitle(repo, t.issue))) || undefined;
       args.push(`--issue=${repo}#${t.issue}`);
       if (title) args.push(`--title=${title.slice(0, 300)}`);
@@ -540,6 +658,10 @@ export class Control {
         if (wasBase && patch.tier === "library" && keepOn && !next.includes(to)) next = [...next, to];
         if (next.join() !== hosts.join()) await this.locks.run(`wb:${w.name}`, () => this.wb(["set", w.name, "--spec", "-"], JSON.stringify({ hosts: next })));
       }
+      if (to !== host) this.plans.editSetups((s) => ({ ...s, hosts: [...new Set(s.hosts.map((h) => (h === host ? to : h)))] }));
+      if (wasBase && patch.tier === "library" && keepOn) {
+        this.plans.editSetups((s) => ({ ...s, hosts: [...new Set([...s.hosts, to])] }));
+      }
       await this.applyAll();
     });
     this.audit("edited network rule", host, [to !== host && `host → ${to}`, patch.tier && `tier → ${patch.tier}`].filter(Boolean).join(", ") || undefined);
@@ -552,6 +674,7 @@ export class Control {
       const rules = this.rules();
       if (!rules.some((r) => r.host === host)) throw new CommandError("no such rule", 404);
       this.saveRules(rules.filter((r) => r.host !== host));
+      this.plans.editSetups((s) => ({ ...s, hosts: s.hosts.filter((h) => h !== host) }));
       for (const w of this.workbenches([])) {
         if (!w.allow.some((a) => a.host === host)) continue;
         users.push(w.name);
@@ -612,6 +735,7 @@ export class Control {
   async deleteCredential(name: string): Promise<void> {
     if (!CRED_RE.test(name)) throw new CommandError("no such credential", 404);
     const out = await this.locks.run("creds", () => this.wbJson<{ workbenches: string[] }>(["cred", "rm", name]));
+    this.plans.editSetups((s) => ({ ...s, credentials: s.credentials.filter((c) => c.name !== name) }));
     this.audit("deleted credential", name, out.workbenches.length ? `detached from ${out.workbenches.join(", ")}` : undefined);
   }
 
@@ -649,6 +773,11 @@ export class Control {
     }
     return `Requested changes on ${target}`;
   }
+}
+
+/** Every part of a setup, so applying it leaves nothing of the old one. */
+function wholeSetup(s: WorkbenchSpec): WorkbenchSpec {
+  return { grants: s.grants, hosts: s.hosts, credentials: s.credentials, variables: s.variables ?? [], logOnly: !!s.logOnly };
 }
 
 /** Hosts in the setup itself, without approved requests. */

@@ -174,7 +174,7 @@ export class Plans {
   }
 
   /** An issue or workbench in two plans could be run twice. */
-  private checkLinks(p: { parent?: { id: string }; workbench?: string }, self?: string): void {
+  checkLinks(p: { parent?: { id: string }; workbench?: string }, self?: string): void {
     for (const other of this.saved.plans) {
       if (other.id === self) continue;
       if (p.parent && other.parent.id === p.parent.id) throw new CommandError("that issue is already a plan");
@@ -185,6 +185,32 @@ export class Plans {
   link(id: string, workbench: string): void {
     this.checkLinks({ workbench }, id);
     this.updatePlan(id, (p) => { p.workbench = workbench; });
+  }
+
+  /** Also when the workbench is destroyed. Without one, the plan can't run. */
+  unlink(id: string): void {
+    this.updatePlan(id, (p) => {
+      if (p.scheduler === "running") p.note = `Paused: ${p.workbench} is no longer linked.`;
+      p.workbench = "";
+      p.scheduler = "paused";
+    });
+  }
+
+  /** The plan an issue is in, from the last reads and from past approvals. */
+  planOf(repo: string, number: number): StoredPlan | undefined {
+    const ref = `${repo}#${number}`.toLowerCase();
+    return this.saved.plans.find((p) => Object.keys(p.records).some((r) => r.toLowerCase() === ref)
+      || this.cache.get(p.id)?.data?.issues.some((i) => i.ref.toLowerCase() === ref));
+  }
+
+  /** Keep setups in step when a rule or credential is renamed or deleted. */
+  editSetups(f: (s: WorkbenchSpec) => WorkbenchSpec): void {
+    if (this.saved.plans.length) this.update((s) => { for (const p of s.plans) p.setup = f(p.setup); });
+  }
+
+  /** For text the user wrote themselves, or put back. */
+  saveApproved(id: string, ref: IssueRef, content: Content): void {
+    this.updatePlan(id, (p) => { p.records[ref] = { ...p.records[ref], approved: { content: structuredClone(content), at: this.iso() } }; });
   }
 
   setSetup(id: string, setup: WorkbenchSpec): void {
@@ -252,8 +278,12 @@ export class Plans {
         const run = this.findRun(plan.id, ref, attempt);
         if (!run) {
           // The server stopped while starting it, and no run appeared.
-          if (attempt.outcome === "starting" && now - Date.parse(attempt.at) > START_TIMEOUT_MS) {
+          const old = now - Date.parse(attempt.at) > START_TIMEOUT_MS;
+          if (old && attempt.outcome === "starting") {
             this.finish(plan.id, ref, { outcome: "failed", error: "starting it was interrupted" });
+          } else if (old && (attempt.outcome === "running" || attempt.outcome === "blocked")) {
+            // Its workbench was destroyed. Otherwise it would block the queue.
+            this.finish(plan.id, ref, { outcome: "failed", error: "its run record is gone" });
           }
           continue;
         }
@@ -334,7 +364,8 @@ export class Plans {
     this.sync();
     this.holding = undefined;
     const on = this.saved.plans.filter((p) => p.scheduler === "running");
-    for (const p of on) {
+    // Paused plans too: the UI shows them, and they are prepared while paused.
+    for (const p of this.saved.plans) {
       const c = this.cache.get(p.id);
       if (!c || this.deps.now() - c.at >= READ_GAP_MS) await this.read(p.id).catch(() => undefined);
     }

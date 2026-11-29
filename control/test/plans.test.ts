@@ -31,7 +31,7 @@ function setup(dir = mkdtempSync(join(tmpdir(), "wbs-"))) {
         if (w.readError) throw new Error(w.readError);
         return structuredClone({
           parent: { id, repo: "O/r", number: 100, title: "Plan", body: "", open: w.open },
-          project: { id: "PVT", number: 1, title: "Board", url: "" }, issues: w.issues,
+          project: { id: "PVT", number: 1, title: "Board", url: "" }, issues: w.issues, itemOrder: [],
         });
       },
     },
@@ -126,6 +126,17 @@ describe("scheduling", () => {
     expect((await ready()).w.started).toEqual([]);
   });
 
+  it("reads paused plans too, about once a minute, without running them", async () => {
+    const { w, plans } = setup();
+    const { id } = plans.add(NEW);
+    for (let i = 0; i < 12; i++) { await plans.schedule(); w.now += 5000; }
+    expect(w.reads).toBe(1);
+    await plans.schedule();
+    expect(w.reads).toBe(2);
+    expect(plans.cached(id)!.data!.issues).toHaveLength(2);
+    expect([w.started.length, w.checks]).toEqual([0, 0]);
+  });
+
   it("reads the plan again just before starting, and stops if anything changed", async () => {
     for (const change of [{ body: "Edited" }, { closed: { reason: "COMPLETED", by: ME } }, { estimate: 9000 }, { blockedBy: [{ ref: "O/r#9" }] }]) {
       const { w, plans, id, outcome } = await ready(A);
@@ -205,6 +216,23 @@ describe("crashes", () => {
     w.startError = "timed out";
     await plans.schedule();
     expect(outcome(A)).toBe("running");
+  });
+
+  it("doesn't let a run whose record is gone block the queue", async () => {
+    for (const status of ["running", "blocked"] as const) {
+      const { w, plans, id, outcome, end } = await ready(A, B);
+      await plans.schedule();
+      end(status);
+      await plans.schedule();
+      w.runs = []; // its workbench was destroyed
+      plans.unlink(id);
+      plans.sync();
+      expect(outcome(A), status).toBe(status);
+      w.now += 6 * 60_000;
+      plans.sync();
+      expect(plans.get(id).records[A]!.attempt).toMatchObject({ outcome: "failed", error: "its run record is gone" });
+      expect(plans.get(id)).toMatchObject({ workbench: "", scheduler: "paused", note: expect.stringContaining("no longer linked") });
+    }
   });
 
   it("refuses to start with a broken plans.json, and leaves it alone", () => {

@@ -5,6 +5,7 @@
 // so they are the user's. Agents' tokens have no Projects permission.
 import { CommandError } from "./exec.ts";
 import type { GitHub } from "./github.ts";
+import type { OpenIssueData } from "./plan-ops.ts";
 import type { Closed, Dependency, IssueRef, QueueIssue } from "./schedule.ts";
 
 const MAX_DEPENDENCIES = 50; // GitHub's limit per issue
@@ -36,19 +37,25 @@ export interface PlanData {
   parent: { id: string; repo: string; number: number; title: string; body: string; open: boolean };
   project: ProjectInfo;
   issues: PlanIssueData[];
+  /** Every item in the Project, in order, including ones not in this plan. */
+  itemOrder: string[];
 }
 
 export interface CreatedIssue { id: string; databaseId: number; repo: string; number: number }
 
+/** GraphQL drops "[bot]" from an app's login, so it could pass for a person's. */
+type Login = { login: string; __typename: string } | null;
+const loginOf = (a: Login | undefined): string | undefined => (a ? (a.__typename === "User" ? a.login : `${a.login}[bot]`) : undefined);
+
 interface ClosedNode {
   state: "OPEN" | "CLOSED";
   stateReason: string | null;
-  timelineItems: { nodes: ({ actor: { login: string } | null } | null)[] };
+  timelineItems: { nodes: ({ actor: Login } | null)[] };
 }
 interface IssueNode extends ClosedNode {
   id: string; fullDatabaseId: string; number: number; title: string; body: string;
   createdAt: string; lastEditedAt: string | null;
-  author: { login: string } | null; editor: { login: string } | null;
+  author: Login; editor: Login;
   repository: { nameWithOwner: string };
   blockedBy: { totalCount: number; nodes: (ClosedNode & { number: number; repository: { nameWithOwner: string } } | null)[] };
 }
@@ -60,14 +67,14 @@ interface ItemNode {
   estimate: { number?: number } | null;
 }
 
-const CLOSED = `state stateReason timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) { nodes { ... on ClosedEvent { actor { login } } } }`;
+const CLOSED = `state stateReason timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) { nodes { ... on ClosedEvent { actor { login __typename } } } }`;
 const PAGE = `pageInfo { hasNextPage endCursor }`;
 
 const ISSUES = `query($id: ID!, $after: String) { node(id: $id) { ... on Issue {
   id number title body state repository { nameWithOwner }
   subIssues(first: 50, after: $after) { ${PAGE} nodes {
     id fullDatabaseId number title body createdAt lastEditedAt ${CLOSED}
-    author { login } editor { login } repository { nameWithOwner }
+    author { login __typename } editor { login __typename } repository { nameWithOwner }
     blockedBy(first: ${MAX_DEPENDENCIES}) { totalCount nodes { number repository { nameWithOwner } ${CLOSED} } }
   } } } } }`;
 
@@ -91,7 +98,7 @@ export const refOf = (repo: string, number: number): IssueRef => `${repo}#${numb
 
 function closedOf(n: ClosedNode): Closed | undefined {
   if (n.state === "OPEN") return undefined;
-  return { reason: n.stateReason ?? "", by: n.timelineItems.nodes[0]?.actor?.login };
+  return { reason: n.stateReason ?? "", by: loginOf(n.timelineItems.nodes[0]?.actor) };
 }
 
 export class PlanGitHub {
@@ -135,7 +142,19 @@ export class PlanGitHub {
       parent: { id: p.id, repo: p.repository.nameWithOwner, number: p.number, title: p.title, body: p.body, open: p.state === "OPEN" },
       project: { id: project.first.id, number: project.first.number, title: project.first.title, url: project.first.url },
       issues: issues.nodes.map((n) => toIssue(n, items.get(n.id))),
+      itemOrder: project.nodes.map((n) => n.id),
     };
+  }
+
+  async issue(repo: string, number: number): Promise<{ issue: OpenIssueData; open: boolean }> {
+    const i = await this.gh.call<RestIssue>(`/repos/${repo}/issues/${number}`, await this.gh.planToken());
+    if (i.pull_request) throw new CommandError(`${repo}#${number} is a pull request`);
+    return { issue: fromRest(repo, i), open: i.state === "open" };
+  }
+
+  async openIssues(repo: string): Promise<OpenIssueData[]> {
+    const list = await this.gh.call<RestIssue[]>(`/repos/${repo}/issues?state=open&per_page=100`, await this.gh.planToken());
+    return list.filter((i) => !i.pull_request).map((i) => fromRest(repo, i));
   }
 
   // --- writes (the user's token) ------------------------------------------------
@@ -249,6 +268,19 @@ export class PlanGitHub {
   }
 }
 
+interface RestIssue {
+  id: number; node_id: string; number: number; title: string; body: string | null; state: string; created_at: string;
+  user: { login: string } | null; labels: (string | { name?: string })[]; pull_request?: unknown;
+}
+
+function fromRest(repo: string, i: RestIssue): OpenIssueData {
+  return {
+    id: i.node_id, databaseId: i.id, repo, number: i.number, title: i.title, body: i.body ?? "",
+    labels: i.labels.map((l) => (typeof l === "string" ? l : l.name ?? "")).filter(Boolean),
+    author: i.user?.login ?? "ghost", created: i.created_at,
+  };
+}
+
 function toIssue(n: IssueNode, found: { item: ItemNode; position: number } | undefined): PlanIssueData {
   const deps = n.blockedBy.nodes.filter((d) => d !== null);
   const blockedBy: Dependency[] = deps.map((d) => ({ ref: refOf(d.repository.nameWithOwner, d.number), closed: closedOf(d) }));
@@ -264,7 +296,7 @@ function toIssue(n: IssueNode, found: { item: ItemNode; position: number } | und
     estimate: typeof estimate === "number" && estimate > 0 ? estimate : 0,
     position: found?.position ?? Number.MAX_SAFE_INTEGER,
     itemId: found?.item.id,
-    author: n.author?.login ?? "ghost", created: n.createdAt,
-    editor: n.editor?.login, edited: n.lastEditedAt ?? undefined,
+    author: loginOf(n.author) ?? "ghost", created: n.createdAt,
+    editor: loginOf(n.editor), edited: n.lastEditedAt ?? undefined,
   };
 }
