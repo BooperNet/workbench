@@ -181,6 +181,26 @@ session id and the token usage in `runs/<id>/run.json`, next to the full
 | Run an approved version of an issue | `echo '{"title":"…","body":"…"}' \| bin/wb run demo --issue '#3' --approved-stdin` (the issue isn't read from GitHub) |
 | Stop one run | `bin/wb stop demo --run <id>` |
 
+**Planner role.** `bin/wb create x --role planner --repo OWNER/NAME` (or
+`"role": "planner"` in a spec) makes a workbench for planning, not coding. It
+is headless only (`--mode run`) and read-only: whatever the spec says, every
+repo gets contents, issues, pull requests and checks as `read`; a spec with a
+write scope is refused (also by `wb set`), as is approving write access for
+it. It has no credentials unless you attach them, and the role can't change
+later. Its runs start from a free-text brief instead of an issue:
+
+```bash
+echo 'Plan a cache layer for the API' | bin/wb run x --brief -
+```
+
+The agent (system prompt: [`planner-system-prompt.md`](image/scripts/planner-system-prompt.md))
+reads the repos and docs, looks at the stored credentials, researches with the
+allowed hosts, calls `propose_plan` once and ends with `PROPOSED: <proposal
+id>`, `BLOCKED: …` or `FAILED: …`. `wb` records `kind: "plan"` and `proposal`
+in `run.json`. A planner run that ends without a stored proposal counts as
+failed. Review proposals with `bin/wb proposals x`. Rebuild the image
+(`bin/wb build`, then `recreate`) to get the prompt.
+
 **What survives a resume.** A resume continues the same Claude session in the
 same checkout, `/workspace/runs/<first run id>/<repo>`. Only the newest
 `runs_keep` (3) checkouts are kept, but a running or blocked run's checkout is

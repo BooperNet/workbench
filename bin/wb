@@ -65,6 +65,10 @@ GW_SECRETS_LABEL = "dev.boopernet.workbench.gw-secrets"
 SCOPES = {"contents": "contents", "pullRequests": "pull_requests", "issues": "issues",
           "actions": "actions", "checks": "checks"}
 READ_ONLY_SCOPES = {"actions", "checks"}
+ROLES = ("coder", "planner")
+# What a planner gets on every repo, whatever the spec says: it reads, never writes.
+PLANNER_GRANT = {"contents": "read", "pullRequests": "read", "issues": "read",
+                 "actions": "none", "checks": "read"}
 
 # Podman secret names (created with `wb secret`, never read by this tool).
 SECRET_CLAUDE = "wb_claude_token"
@@ -238,6 +242,7 @@ def normalize_wb(wb: dict, cfg: dict) -> dict:
     wb.setdefault("allow", [])
     wb.setdefault("additions", [])
     wb.setdefault("variables", [])
+    wb.setdefault("role", "coder")
     return wb
 
 
@@ -482,6 +487,8 @@ def make_addition(cfg: dict, wb: dict, req: dict, decision: dict) -> tuple[dict,
         granted = f"{var['name']}={var['value']}"
     else:
         perm = narrowed or req["permission"]
+        if perm == "write" and wb.get("role") == "planner":
+            raise WbError("a planner workbench is read-only; approve read access")
         if perm not in ("read", "write") or RANK[perm] > RANK[req["permission"]]:
             raise WbError(f"permission must be {req['permission']} or narrower")
         add["grant"] = validate_grant({
@@ -879,8 +886,10 @@ MAX_PROMPT = 8000
 # One environment variable can hold 128 KiB on Linux. A longer approved text
 # is refused: cutting it off could drop a restriction.
 MAX_APPROVED_BYTES = 100_000
+PROPOSAL_RE = re.compile(r"^pp-[0-9a-f]{8}$")
+MAX_BRIEF = 20_000
 PLAN_RE = re.compile(r"^pl-[0-9a-f]{8}$")
-FINAL_RE = re.compile(r"^(PR|DONE|BLOCKED|FAILED):\s*(.+)$", re.MULTILINE)
+FINAL_RE = re.compile(r"^(PR|DONE|BLOCKED|FAILED|PROPOSED):\s*(.+)$", re.MULTILINE)
 
 
 def summarize_stream(lines: list[str]) -> dict:
@@ -915,8 +924,12 @@ def summarize_stream(lines: list[str]) -> dict:
         summary["detail"] = result.get("subtype")
     elif finals:
         kind, detail = finals[-1]
-        summary["status"] = {"PR": "pr-opened", "DONE": "done", "BLOCKED": "blocked", "FAILED": "failed"}[kind]
+        summary["status"] = {"PR": "pr-opened", "DONE": "done", "BLOCKED": "blocked", "FAILED": "failed",
+                             "PROPOSED": "done"}[kind]
         summary["detail"] = detail.strip()
+        if kind == "PROPOSED":
+            summary["kind"] = "plan"
+            summary["proposal"] = detail.strip()
         if kind == "PR":
             summary["pr"] = detail.strip()
     else:
@@ -1043,6 +1056,37 @@ def run_dir(name: str, run_id: str) -> Path:
     return wb_dir(name) / "runs" / run_id
 
 
+def stored_proposal(name: str, pid: str, root: str) -> bool:
+    """Did this run's agent really store proposal `pid` (not just say so)?"""
+    path = wb_dir(name) / "logs" / "proposals.jsonl"
+    if not PROPOSAL_RE.match(pid) or not path.exists():
+        return False
+    for line in path.read_text().splitlines():
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(e, dict) and e.get("event") == "proposal" and e.get("id") == pid \
+                and e.get("run") == root:
+            return True
+    return False
+
+
+def check_planner_outcome(name: str, meta: dict) -> None:
+    """A planner run that ends (not blocked) without a stored proposal failed."""
+    p = wb_dir(name) / "workbench.json"
+    if not p.exists() or read_json(p).get("role") != "planner" \
+            or meta["status"] in ("blocked", "failed"):
+        return
+    root = meta.get("workdir_run", meta["id"])
+    if meta.get("proposal") and stored_proposal(name, meta["proposal"], root):
+        return
+    meta["status"] = "failed"
+    meta["detail"] = ("no stored proposal for " + meta["proposal"]) if meta.get("proposal") \
+        else "the run ended without a proposal"
+    meta.pop("proposal", None)
+
+
 def collect_run(name: str, run_id: str) -> dict:
     """Save a finished (or running) run's log and summary to the host."""
     d = run_dir(name, run_id)
@@ -1062,6 +1106,7 @@ def collect_run(name: str, run_id: str) -> dict:
         meta.update(summarize_stream(logs.stdout.splitlines()))
         if meta["status"] == "unknown":
             meta["status"] = "failed"
+        check_planner_outcome(name, meta)
     else:
         meta["status"] = "running"
     save_usage(parse_usage(logs.stdout.splitlines()), meta["started"], "run")
@@ -1111,6 +1156,7 @@ def start_run(cfg: dict, wb: dict, run_id: str, cmd: list[str], meta: dict,
            "-e", f"WB_RUN_ID={root}", "-e", f"WB_KEEP_RUNS={' '.join(keep)}",
            *[a for k, v in (env or {}).items() for a in ("-e", f"{k}={v}")],
            *(["-e", f"WB_MODEL={wb['model']}"] if wb.get("model") else []),
+           *(["-e", "WB_ROLE=planner"] if wb.get("role") == "planner" else []),
            WORKBENCH_IMAGE, *cmd)
     return meta
 
@@ -1250,8 +1296,21 @@ def read_spec(arg: str | None) -> dict:
 
 def apply_spec(cfg: dict, wb: dict, spec: dict) -> dict:
     """Validate a spec and apply it to a workbench dict (not saved)."""
+    role = spec.get("role", wb.get("role", "coder"))
+    if role not in ROLES:
+        raise WbError(f"role must be one of {', '.join(ROLES)}")
+    if role != wb.get("role", "coder"):
+        raise WbError("a workbench's role can't change; create another one")
+    wb["role"] = role
+    if role == "planner" and wb.get("mode", "run") != "run":
+        raise WbError("a planner is headless only (--mode run)")
     if "grants" in spec:
         grants = [validate_grant(g) for g in spec["grants"]]
+        if role == "planner":
+            for g in grants:
+                if "write" in g.values():
+                    raise WbError(f"{g['repo']}: a planner is read-only; no write scopes")
+            grants = [{"repo": g["repo"], **PLANNER_GRANT} for g in grants]
         if not grants:
             raise WbError("a workbench needs at least one repository")
         if len({g["repo"].lower() for g in grants}) != len(grants):
@@ -1293,6 +1352,10 @@ def cmd_create(args: argparse.Namespace) -> None:
     if (wb_dir(name) / "workbench.json").exists():
         raise WbError(f"workbench {name} already exists")
     spec = read_spec(args.spec)
+    role = args.role or spec.get("role") or "coder"
+    if args.role and spec.get("role") not in (None, args.role):
+        raise WbError("--role and the spec's role differ")
+    spec["role"] = role
     if args.repo:
         spec.setdefault("grants", [default_grant(cfg, r) for r in args.repo])
     if args.allow:
@@ -1302,7 +1365,7 @@ def cmd_create(args: argparse.Namespace) -> None:
     if not spec.get("grants"):
         raise WbError("give at least one --repo, or grants in --spec")
     auth = args.github or cfg["github"]["auth"]
-    wb = {"name": name, "mode": args.mode, "github": auth, "model": args.model,
+    wb = {"name": name, "mode": args.mode, "github": auth, "model": args.model, "role": role,
           "created": now_iso(), "allow": [], "credentials": [], "log_only": False}
     apply_spec(cfg, wb, spec)
     save_wb(wb)
@@ -1314,8 +1377,11 @@ def cmd_create(args: argparse.Namespace) -> None:
     if args.json:
         print(json.dumps(wb))
         return
-    print(f"created workbench {name} ({args.mode}, github={auth}, "
+    print(f"created workbench {name} ({role}, {args.mode}, github={auth}, "
           f"{'log-only' if wb['log_only'] else 'enforcing'})")
+    if role == "planner":
+        print(f"  next: wb test {name}; echo 'what to plan' | wb run {name} --brief -")
+        return
     print(f"  next: wb test {name}" + (f"; wb run {name} --issue {wb['repos'][0]}#N"
                                        if args.mode == "run" else
                                        f"; podman exec -it -w /workspace/{wb['repos'][0].split('/', 1)[1]} wb-{name}-rc claude"
@@ -1695,6 +1761,30 @@ def cmd_run(args: argparse.Namespace) -> None:
         raise WbError("--plan needs a plan ID and --approved-stdin")
     if args.estimate is not None and args.estimate <= 0:
         raise WbError("--estimate must be more than 0")
+    planner = wb.get("role") == "planner"
+    if args.brief is not None and not planner:
+        raise WbError("--brief is for planner workbenches (create with --role planner)")
+    if planner:
+        if args.issue or args.prompt or args.prompt_stdin or args.approved_stdin:
+            raise WbError("a planner run takes only --brief")
+        brief = (sys.stdin.read() if args.brief == "-" else args.brief or "").strip()
+        if not brief:
+            raise WbError("give the brief: --brief - (stdin) or --brief TEXT")
+        if len(brief) > MAX_BRIEF:
+            raise WbError(f"the brief is longer than {MAX_BRIEF} characters")
+        run_id = new_run_id()
+        meta = start_run(cfg, wb, run_id, ["run-issue.sh", "plan", wb["repos"][0]],
+                         {"kind": "plan", "repo": wb["repos"][0], "brief": brief,
+                          "issue_title": brief.splitlines()[0][:120],
+                          **{k: v for k, v in (("started_by", args.by),) if v}},
+                         {"WB_BRIEF": brief})
+        if args.json:
+            print(json.dumps(meta))
+            return
+        print(f"started planner run {run_id} in wb-{wb['name']}-run-{run_id}")
+        if not args.detach:
+            sys.exit(follow(wb["name"], meta["id"]))
+        return
     prompt = sys.stdin.read().strip() if args.prompt_stdin else (args.prompt or "").strip()
     if len(prompt) > MAX_PROMPT:
         raise WbError(f"the prompt is longer than {MAX_PROMPT} characters")
@@ -1947,6 +2037,8 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--allow", action="append", default=[], help="extra host or *.domain")
     s.add_argument("--github", choices=["app", "pat", "none"], help="default: config github.auth")
     s.add_argument("--mode", choices=["run", "rc"], default="run")
+    s.add_argument("--role", choices=ROLES, help="planner: read-only repos, runs start from "
+                   "a brief and end with a plan proposal (default: coder)")
     s.add_argument("--log-only", action="store_true", help="allow everything, just log")
     s.add_argument("--model", help="model for runs (default: Claude Code's default)")
     s.set_defaults(func=cmd_create)
@@ -1992,6 +2084,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--issue", help="OWNER/REPO#N or #N (optional with a prompt)")
     s.add_argument("--prompt", help="what to do (with --issue: extra instructions)")
     s.add_argument("--prompt-stdin", action="store_true", help="read the prompt from stdin")
+    s.add_argument("--brief", help="planner workbenches: what to plan; - reads stdin")
     s.add_argument("-d", "--detach", action="store_true")
     s.add_argument("--approved-stdin", action="store_true",
                    help='run this version of the issue instead of reading it from GitHub: '

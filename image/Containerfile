@@ -28,7 +28,7 @@ RUN useradd --create-home --uid 10001 --shell /bin/bash agent \
 
 COPY --chmod=0755 scripts/entrypoint.sh scripts/rc-loop.sh scripts/run-issue.sh \
      scripts/egress-test.sh scripts/git-credential-workbench /usr/local/bin/
-COPY scripts/run-system-prompt.md scripts/mcp.json /usr/local/share/workbench/
+COPY scripts/run-system-prompt.md scripts/planner-system-prompt.md scripts/mcp.json /usr/local/share/workbench/
 
 ENV DISABLE_AUTOUPDATER=1 \
     WORKBENCH_DIR=/workspace/trial \

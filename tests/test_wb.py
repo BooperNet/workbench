@@ -379,7 +379,7 @@ class RunArgs(unittest.TestCase):
 
 def wb_args(*argv):
     import argparse
-    ns = argparse.Namespace(name="t", issue=None, prompt=None, prompt_stdin=False, title=None, by=None,
+    ns = argparse.Namespace(name="t", brief=None, issue=None, prompt=None, prompt_stdin=False, title=None, by=None,
                             json=True, detach=True, approved_stdin=False, plan=None, estimate=None)
     it = iter(argv)
     for a in it:
@@ -430,6 +430,117 @@ class ApprovedRuns(unittest.TestCase):
             with self.assertRaises(wb.WbError, msg=argv):
                 self.run_wb(*argv, stdin=json.dumps(t))
         self.assertEqual(self.calls, [])
+
+
+class PlannerRole(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.patch = mock.patch.object(wb, "WB_HOME", Path(self.tmp.name))
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        self.tmp.cleanup()
+
+    PLANNER = {"name": "p", "mode": "run", "github": "none", "role": "planner",
+               "grants": [{"repo": "BooperNet/hello", "contents": "read", "pullRequests": "read",
+                           "issues": "read", "actions": "none", "checks": "read"}]}
+
+    def planner(self):
+        return wb.normalize_wb(json.loads(json.dumps(self.PLANNER)), CFG)
+
+    def apply(self, spec, w=None):
+        w = w or {"name": "p", "mode": "run", "github": "none", "role": "planner"}
+        return wb.apply_spec(CFG, w, spec)
+
+    def test_write_scopes_are_refused_and_reads_are_forced(self):
+        for scope in ("contents", "pullRequests", "issues"):
+            with self.assertRaises(wb.WbError):
+                self.apply({"grants": [{"repo": "o/a", scope: "write"}]})
+        w = self.apply({"grants": [{"repo": "o/a"}]})
+        self.assertEqual(w["grants"], [{"repo": "o/a", **wb.PLANNER_GRANT}])
+        # wb set on a planner: refused too, and the role can't change.
+        with self.assertRaises(wb.WbError):
+            self.apply({"grants": [{"repo": "o/a", "issues": "write"}]}, self.planner())
+        with self.assertRaises(wb.WbError):
+            self.apply({"role": "coder"}, self.planner())
+        with self.assertRaises(wb.WbError):
+            self.apply({"role": "nope"})
+        with self.assertRaises(wb.WbError):
+            self.apply({}, {"name": "p", "mode": "rc", "github": "none", "role": "planner"})
+        self.assertEqual(self.apply({"grants": [{"repo": "o/a"}]}, {"name": "c", "mode": "run",
+                         "github": "none"})["grants"][0]["contents"], "none")
+
+    def test_no_credentials_by_default_and_no_write_through_requests(self):
+        self.assertEqual(self.planner()["credentials"], [])
+        req = {"id": "rq-00000001", "kind": "repo", "repo": "BooperNet/docs",
+               "permission": "write", "run": "r"}
+        with self.assertRaises(wb.WbError):
+            wb.make_addition(CFG, self.planner(), req, {"expiry": "1h"})
+        add, granted = wb.make_addition(CFG, self.planner(), req, {"expiry": "1h", "narrowed": "read"})
+        self.assertEqual(granted, "read")
+
+    def test_outcome_parse(self):
+        s = wb.summarize_stream(stream("Done.\nPROPOSED: pp-0123abcd"))
+        self.assertEqual((s["status"], s["kind"], s["proposal"]), ("done", "plan", "pp-0123abcd"))
+
+    def test_run_needs_a_stored_proposal(self):
+        wb.save_wb({**self.planner(), "created": "x"})
+        root = "20261130-000000-abcd"
+        log = wb.wb_dir("p") / "logs"
+        log.mkdir(parents=True)
+        (log / "proposals.jsonl").write_text(
+            json.dumps({"event": "proposal", "id": "pp-0123abcd", "run": root}) + "\n")
+        for text, status in (("PROPOSED: pp-0123abcd", "done"),
+                             ("PROPOSED: pp-ffffffff", "failed"),
+                             ("All good.\nDONE: nothing", "failed"),
+                             ("BLOCKED: need a host", "blocked")):
+            meta = {"id": root, **wb.summarize_stream(stream(text))}
+            wb.check_planner_outcome("p", meta)
+            self.assertEqual(meta["status"], status, text)
+        # Another run can't claim it.
+        meta = {"id": "other", **wb.summarize_stream(stream("PROPOSED: pp-0123abcd"))}
+        wb.check_planner_outcome("p", meta)
+        self.assertEqual(meta["status"], "failed")
+        self.assertNotIn("proposal", meta)
+
+    def test_run_with_a_brief_on_stdin(self):
+        calls, saved = [], (wb.start_run, wb.load_wb, wb.load_config)
+        wb.load_config = lambda: CFG
+        wb.load_wb = lambda name: self.planner()
+        wb.start_run = lambda cfg, w, rid, cmd, meta, env=None: (
+            calls.append((cmd, meta, env)) or {"id": rid, **meta})
+        try:
+            for argv, stdin in ((("--brief", "-"), "Plan a cache\nwith detail"),
+                                (("--brief", "-"), "  "), (("--issue", "#3", "--brief", "x"), ""),
+                                (("--prompt", "x"), "")):
+                sys.stdin, sys.stdout = io.StringIO(stdin), io.StringIO()
+                try:
+                    if stdin.strip() and "--issue" not in argv:
+                        wb.cmd_run(wb_args(*argv))
+                    else:
+                        with self.assertRaises(wb.WbError):
+                            wb.cmd_run(wb_args(*argv))
+                finally:
+                    sys.stdin, sys.stdout = sys.__stdin__, sys.__stdout__
+            [(cmd, meta, env)] = calls
+            self.assertEqual(cmd, ["run-issue.sh", "plan", "BooperNet/hello"])
+            self.assertEqual((meta["kind"], meta["issue_title"]), ("plan", "Plan a cache"))
+            self.assertEqual(env, {"WB_BRIEF": "Plan a cache\nwith detail"})
+            # A coder workbench refuses a brief.
+            wb.load_wb = lambda name: dict(WB)
+            with self.assertRaises(wb.WbError):
+                wb.cmd_run(wb_args("--brief", "x"))
+        finally:
+            wb.start_run, wb.load_wb, wb.load_config = saved
+
+    def test_script_and_image(self):
+        self.assertIn("plan)", SCRIPT)
+        self.assertIn("planner-system-prompt.md", SCRIPT)
+        self.assertIn("planner-system-prompt.md", (ROOT / "image" / "Containerfile").read_text())
+        prompt = (ROOT / "image" / "scripts" / "planner-system-prompt.md").read_text()
+        for word in ("propose_plan", "ask_user", "list_credentials", "PROPOSED:"):
+            self.assertIn(word, prompt)
 
 
 class BuildPrune(unittest.TestCase):

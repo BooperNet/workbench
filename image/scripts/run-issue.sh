@@ -3,6 +3,7 @@
 #   run-issue.sh issue OWNER/REPO NUMBER        (WB_PROMPT: optional user instructions;
 #                 WB_APPROVED_ISSUE: run this {"title","body"}, don't read the issue)
 #   run-issue.sh prompt OWNER/REPO               (WB_PROMPT: the task; REPO is the work dir)
+#   run-issue.sh plan OWNER/REPO                 (WB_BRIEF: the brief; planner workbenches)
 #   run-issue.sh resume OWNER/REPO SESSION_ID MESSAGE...
 # Writes Claude's stream-json to stdout; progress lines are JSON too
 # ({"type":"workbench",...}) so the whole log parses as JSONL.
@@ -18,10 +19,13 @@ name=${repo#*/}
 runs=/workspace/runs
 dir=$runs/$WB_RUN_ID/$name
 
+# A planner workbench (WB_ROLE=planner) always uses the planner prompt, resumes included.
+prompt_file=run-system-prompt.md
+[ "${WB_ROLE:-}" = planner ] && prompt_file=planner-system-prompt.md
 claude_args=(-p --output-format stream-json --verbose
              --dangerously-skip-permissions
              --mcp-config /usr/local/share/workbench/mcp.json
-             --append-system-prompt "$(cat /usr/local/share/workbench/run-system-prompt.md)")
+             --append-system-prompt "$(cat "/usr/local/share/workbench/$prompt_file")")
 [ -n "${WB_MODEL:-}" ] && claude_args+=(--model "$WB_MODEL")
 [ -n "${WB_MAX_TURNS:-}" ] && claude_args+=(--max-turns "$WB_MAX_TURNS")
 
@@ -150,6 +154,19 @@ prompt)
   note "starting claude"
   exec claude "${claude_args[@]}" "$prompt"
   ;;
+plan)
+  : "${WB_BRIEF:?WB_BRIEF is empty}"
+  [ "${WB_ROLE:-}" = planner ] || die "plan runs need a planner workbench"
+  checkout
+  note "starting from the brief"
+  prompt=$(jq -rn --arg brief "$WB_BRIEF" '
+    "Plan the following. The brief is from the user.\n\n<brief>\n\($brief)\n</brief>\n\n" +
+    "Repositories (read-only checkouts) are in \(env.PWD | sub("/[^/]+$"; "")); the first is \(env.PWD).\n" +
+    "Research, then call propose_plan exactly once and end with PROPOSED: <proposal id>.\n"
+  ')
+  note "starting claude"
+  exec claude "${claude_args[@]}" "$prompt"
+  ;;
 resume)
   session=$3; shift 3
   restore
@@ -160,5 +177,5 @@ resume)
 }$*"
   ;;
 *)
-  echo "usage: run-issue.sh issue|prompt|resume ..." >&2; exit 2 ;;
+  echo "usage: run-issue.sh issue|prompt|plan|resume ..." >&2; exit 2 ;;
 esac
