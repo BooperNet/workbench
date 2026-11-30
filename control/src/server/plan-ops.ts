@@ -88,11 +88,13 @@ export interface IssueInput {
 export interface OpenIssueData {
   id: string; databaseId: number; repo: string; number: number;
   title: string; body: string; labels: string[]; author: string; created: string;
+  /** The issue it's a sub-issue of. */
+  parent?: IssueRef;
 }
 
 export interface OpsDeps {
   plans: Plans;
-  github: Pick<PlanGitHub, "createIssue" | "updateIssue" | "closeNotPlanned" | "addSubIssue" | "setDependencies"
+  github: Pick<PlanGitHub, "createIssue" | "updateIssue" | "closeNotPlanned" | "addSubIssue" | "dependencies" | "setDependencies"
     | "createProject" | "listProjects" | "ensureFields" | "addItem" | "setFields" | "moveItem" | "issue" | "openIssues">;
   userLogin: string;
   owner(): Promise<string>;
@@ -334,12 +336,12 @@ export class PlanOps {
 
   /** Put an issue in the plan with these details, and approve exactly that. */
   private async place(email: string, id: string, data: PlanData, issue: { id: string; databaseId: number; repo: string; number: number },
-    want: Content & { priority: Priority }, deps: number[]): Promise<void> {
+    want: Content & { priority: Priority }, deps: number[], move = false): Promise<void> {
     const plan = this.d.plans.get(id);
     await this.d.github.setDependencies(email, issue, deps);
     const item = await this.d.github.addItem(email, plan.projectId, issue.id);
     await this.d.github.setFields(email, plan.projectId, item, plan.fields, { priority: want.priority, estimate: want.estimate });
-    await this.d.github.addSubIssue(email, data.parent, issue.databaseId);
+    await this.d.github.addSubIssue(email, data.parent, issue.databaseId, move);
     const { priority: _, ...content } = want;
     this.d.plans.saveApproved(id, `${issue.repo}#${issue.number}`, content);
   }
@@ -416,9 +418,22 @@ export class PlanOps {
     }
     const data = await this.d.plans.read(id);
     checkDependencies(data, want.blockedBy);
-    await this.place(email, id, data, issue, want, await this.ids(want.blockedBy));
+    // Agents split up an issue by adding sub-issues to it. Only issues directly
+    // under the plan's parent are in the plan, so those move up. An issue from
+    // anywhere else isn't taken from its parent. Checked before any change.
+    const from = issue.parent?.toLowerCase();
+    const move = !!from && data.issues.some((i) => key(i) === from);
+    if (from && !move && from !== key(data.parent)) {
+      throw new CommandError(`${ref} is a sub-issue of ${issue.parent}, which isn't in this plan. Remove it from there on GitHub first.`, 409);
+    }
+    // Keep the dependencies it has: the form doesn't show them, and losing one
+    // could start the issue too early. They can be removed by editing it.
+    const chosen = await this.ids(want.blockedBy);
+    const kept = (await this.d.github.dependencies(email, issue)).filter((d) => !chosen.includes(d.databaseId));
+    want.blockedBy.push(...kept.map((d) => d.ref));
+    await this.place(email, id, data, issue, want, [...chosen, ...kept.map((d) => d.databaseId)], move);
     this.unplannedCache = undefined;
-    this.d.audit("added issue to plan", ref, `${this.title(id)}, approved`);
+    this.d.audit("added issue to plan", ref, `${this.title(id)}, approved${move ? `, moved from ${issue.parent}` : ""}`);
     await this.refresh(id);
   }
 

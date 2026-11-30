@@ -16,7 +16,7 @@ const ME = "bjornarfl", EMAIL = "me@x", REPO = "O/r";
 const FIELDS = { priority: { id: "p", options: { P0: "a", P1: "b", P2: "c" } }, estimate: { id: "e" } };
 const SETUP = { grants: [{ repo: REPO, contents: "write", pullRequests: "write", issues: "write", actions: "read", checks: "read" } as const], hosts: ["a.example.com"], credentials: [] };
 
-interface Stored { databaseId: number; number: number; title: string; body: string; open: boolean; deps: number[]; priority?: Priority; estimate?: number }
+interface Stored { databaseId: number; number: number; title: string; body: string; open: boolean; deps: number[]; parent?: string; priority?: Priority; estimate?: number }
 
 /** A small GitHub that remembers what it's told. `fail` names a call to break. */
 function world() {
@@ -34,7 +34,7 @@ function world() {
     gh.onWrite?.(call);
   };
   const byDb = (id: number) => [...issues.values()].find((i) => i.databaseId === id)!;
-  const rest = (i: Stored) => ({ id: `I_${i.number}`, databaseId: i.databaseId, repo: REPO, number: i.number, title: i.title, body: i.body, labels: [], author: "boopernet-workbench[bot]", created: "2026-11-29T10:00:00Z" });
+  const rest = (i: Stored) => ({ id: `I_${i.number}`, databaseId: i.databaseId, repo: REPO, number: i.number, title: i.title, body: i.body, labels: [], author: "boopernet-workbench[bot]", created: "2026-11-29T10:00:00Z", parent: i.parent });
   const readPlan = async (id: string): Promise<PlanData> => {
     const parent = issues.get(Number(id.slice(2)))!;
     return {
@@ -56,7 +56,14 @@ function world() {
     createIssue: async (_e, repo, title, body) => { write("createIssue"); const i = add(title, { body }); return { id: `I_${i.number}`, databaseId: i.databaseId, repo, number: i.number }; },
     updateIssue: async (_e, _r, n, patch) => { write("updateIssue"); Object.assign(issues.get(n)!, patch); },
     closeNotPlanned: async (_e, _r, n) => { write("closeNotPlanned"); issues.get(n)!.open = false; },
-    addSubIssue: async (_e, _p, db) => { write("addSubIssue"); gh.subs.push(byDb(db).number); },
+    addSubIssue: async (_e, p, db, move) => {
+      write("addSubIssue");
+      const i = byDb(db), to = `${p.repo}#${p.number}`;
+      if (i.parent && i.parent !== to && !move) throw new CommandError("Sub issue may only have one parent", 422);
+      i.parent = to;
+      gh.subs.push(i.number);
+    },
+    dependencies: async (_e, i) => issues.get(i.number)!.deps.map((d) => ({ ref: `${REPO}#${byDb(d).number}`, databaseId: d })),
     setDependencies: async (_e, i, want) => { write("setDependencies"); issues.get(i.number)!.deps = want; },
     createProject: async () => { write("createProject"); return { id: "PVT", number: 1, title: "Board", url: "https://project" }; },
     listProjects: async () => [{ id: "PVT", number: 1, title: "Board", url: "https://project" }],
@@ -291,6 +298,44 @@ describe("unplanned", () => {
     await expect(ops.triageDismiss(EMAIL, a, u!.hash)).rejects.toThrow("already in a plan");
     await expect(ops.triageDismiss(EMAIL, `${REPO}#1`, u!.hash)).rejects.toThrow("already in a plan");
     await expect(ops.triageDismiss(EMAIL, "O/other#1", u!.hash)).rejects.toThrow("not a managed");
+  });
+
+  const triage = async (s: Awaited<ReturnType<typeof withPlan>>, i: Stored, blockedBy: string[] = []) => {
+    const { title: _t, body: _b, ...rest } = input({ blockedBy });
+    await s.ops.triageAdd(EMAIL, `${REPO}#${i.number}`, s.id, textHash(i.title, i.body), rest);
+  };
+
+  it("moves up sub-issues of the plan's issues, and keeps their dependencies", async () => {
+    const s = await withPlan();
+    const first = s.add("First", { parent: s.a });
+    const second = s.add("Second", { parent: s.a, deps: [first.databaseId] });
+    // Even if what it depends on isn't in the plan yet.
+    await triage(s, second, [s.b]);
+    const ref = `${REPO}#${second.number}`;
+    expect(second.parent).toBe(`${REPO}#1`);
+    expect(new Set(second.deps)).toEqual(new Set([first.databaseId, s.stored(s.b).databaseId]));
+    expect(s.view(ref)).toMatchObject({ approval: "approved", state: "waiting" });
+    expect(new Set(s.view(ref).blockedBy)).toEqual(new Set([`${REPO}#${first.number}`, s.b]));
+    await triage(s, first);
+    expect(s.view(`${REPO}#${first.number}`)).toMatchObject({ approval: "approved", state: "ready" });
+    expect(s.view(ref)).toMatchObject({ approval: "approved", state: "waiting" });
+  });
+
+  it("doesn't list a dependency twice if the user also picks it", async () => {
+    const s = await withPlan();
+    const i = s.add("C", { deps: [s.stored(s.a).databaseId] });
+    await triage(s, i, [s.a]);
+    expect(i.deps).toEqual([s.stored(s.a).databaseId]);
+    expect(s.view(`${REPO}#${i.number}`)).toMatchObject({ approval: "approved", blockedBy: [s.a] });
+  });
+
+  it("changes nothing if the issue belongs to a parent outside the plan", async () => {
+    const s = await withPlan();
+    const other = s.add("Other work");
+    const i = s.add("C", { parent: `${REPO}#${other.number}`, deps: [s.stored(s.a).databaseId] });
+    await expect(triage(s, i)).rejects.toMatchObject({ status: 409, message: expect.stringContaining(`sub-issue of ${REPO}#${other.number}`) });
+    expect(s.gh.calls).toEqual([]);
+    expect(i.deps).toEqual([s.stored(s.a).databaseId]);
   });
 });
 

@@ -96,6 +96,10 @@ won't start: without it, issues could run again.
   remembered, so its issues don't run again by themselves in another plan.
   Remove a plan before or after deleting its Project: until then, it shows an
   error and the Unplanned list can stay empty.
+- **Adding an Unplanned issue** keeps the dependencies it already has. If it's
+  a sub-issue of another issue in the plan (agents split up work this way), it
+  moves directly under the plan's parent. If its parent is outside the plan,
+  it's refused before anything changes.
 - **Setup:** a linked workbench gets its setup from its plan, and plan issues
   can only be run from the plan. Which agent edited an issue is a best guess
   from the gateway logs; it's shown as just "agent" if it isn't clear.

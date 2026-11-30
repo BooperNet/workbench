@@ -349,8 +349,10 @@ function TriageForm({ u, plans, onDone }: { u: UnplannedIssue; plans: Plan[]; on
               return <button type="button" key={i.ref} className={`chip toggle${on ? " on" : ""}`} aria-pressed={on}
                 onClick={() => setBlockedBy(on ? blockedBy.filter((r) => r !== i.ref) : [...blockedBy, i.ref])}>{on && <Icon name="check" size={13} />} {shortRef(i.ref)}</button>;
             })}
-          </div></div>
+          </div>
+          <p className="fine">Dependencies it already has on GitHub are kept. You can remove them later by editing the issue.</p></div>
       )}
+      <p className="fine">If it's a sub-issue of another issue in this plan, it moves directly under the plan.</p>
       <p className="fine">Adding it approves the text as shown. Later edits on GitHub, by anyone, show up as changes to review.</p>
       <div className="actions">
         <button className="btn" onClick={onDone}>Cancel</button>

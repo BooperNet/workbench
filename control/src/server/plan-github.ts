@@ -180,10 +180,11 @@ export class PlanGitHub {
     await this.rest(email, "PATCH", `/repos/${repo}/issues/${number}`, { state: "closed", state_reason: "not_planned" });
   }
 
-  async addSubIssue(email: string, parent: { repo: string; number: number }, databaseId: number): Promise<void> {
+  /** `move` takes it from its current parent. Without it, GitHub refuses an issue that has another parent. */
+  async addSubIssue(email: string, parent: { repo: string; number: number }, databaseId: number, move = false): Promise<void> {
     const path = `/repos/${parent.repo}/issues/${parent.number}/sub_issues`;
     try {
-      await this.rest(email, "POST", path, { sub_issue_id: databaseId });
+      await this.rest(email, "POST", path, { sub_issue_id: databaseId, ...(move ? { replace_parent: true } : {}) });
     } catch (e) {
       // "sub-issue may only have one parent": fine if the parent is already this one, for example after a retry.
       if (!/only have one parent/i.test((e as Error).message)) throw e;
@@ -194,6 +195,13 @@ export class PlanGitHub {
       }
       throw new CommandError("that issue is already a sub-issue of another parent issue; remove it from there first", 409);
     }
+  }
+
+  /** Read as the user, like setDependencies, so both see the same ones. */
+  async dependencies(email: string, issue: { repo: string; number: number }): Promise<{ ref: IssueRef; databaseId: number }[]> {
+    const list = await this.rest<{ id: number; number: number; repository_url: string }[]>(
+      email, "GET", `/repos/${issue.repo}/issues/${issue.number}/dependencies/blocked_by?per_page=100`);
+    return list.map((d) => ({ ref: refOf(repoOfUrl(d.repository_url), d.number), databaseId: d.id }));
   }
 
   /** Make an issue depend on exactly these. New links first, so a failure can't unblock it. */
@@ -283,13 +291,17 @@ export class PlanGitHub {
 interface RestIssue {
   id: number; node_id: string; number: number; title: string; body: string | null; state: string; created_at: string;
   user: { login: string } | null; labels: (string | { name?: string })[]; pull_request?: unknown;
+  parent_issue_url?: string | null;
 }
+
+const repoOfUrl = (url: string): string => url.split("/repos/")[1]!.split("/").slice(0, 2).join("/");
 
 function fromRest(repo: string, i: RestIssue): OpenIssueData {
   return {
     id: i.node_id, databaseId: i.id, repo, number: i.number, title: i.title, body: i.body ?? "",
     labels: i.labels.map((l) => (typeof l === "string" ? l : l.name ?? "")).filter(Boolean),
     author: i.user?.login ?? "ghost", created: i.created_at,
+    ...(i.parent_issue_url ? { parent: refOf(repoOfUrl(i.parent_issue_url), Number(i.parent_issue_url.split("/").pop())) } : {}),
   };
 }
 

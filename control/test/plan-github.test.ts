@@ -134,6 +134,24 @@ describe("writing", () => {
     await expect(plans.addSubIssue("e", par, 7)).rejects.toThrow(/another parent/);
   });
 
+  it("takes an issue from another parent only when asked to", async () => {
+    const { plans, calls } = setup(() => ({}));
+    await plans.addSubIssue("e", par, 7);
+    await plans.addSubIssue("e", par, 7, true);
+    expect(calls.map((c) => c.body)).toEqual([{ sub_issue_id: 7 }, { sub_issue_id: 7, replace_parent: true }]);
+  });
+
+  it("reads an issue's parent and dependencies, also in other repositories", async () => {
+    const api = "https://api.github.com/repos";
+    const issue = { id: 7, node_id: "I_7", number: 7, title: "T", body: null, state: "open", created_at: "", user: null, labels: [] };
+    const read = (over: object) => setup(() => ({ ...issue, ...over })).plans.issue("O/hello", 7);
+    expect((await read({ parent_issue_url: `${api}/O/docs/issues/12` })).issue.parent).toBe("O/docs#12");
+    expect((await read({})).issue.parent).toBeUndefined();
+    expect((await read({ parent_issue_url: null })).issue.parent).toBeUndefined();
+    const { plans } = setup(() => [{ id: 9, number: 3, repository_url: `${api}/O/docs` }]);
+    expect(await plans.dependencies("e", { repo: "O/hello", number: 7 })).toEqual([{ ref: "O/docs#3", databaseId: 9 }]);
+  });
+
   it("adds dependencies before removing any", async () => {
     const { plans, calls } = setup((c) => (c.method === "GET" ? [{ id: 1 }, { id: 2 }] : {}));
     await plans.setDependencies("me", { repo: "O/hello", number: 7 }, [2, 3]);
