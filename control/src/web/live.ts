@@ -1,10 +1,12 @@
 // Live mode: talk to the control plane. boot() tries /api/state; when it
 // answers, server data replaces the live slices of the store and the actions
-// below replace the mock ones. Phases that aren't built yet (plans,
-// deployments, interactive workbenches) stay empty in live mode.
+// below replace the mock ones. Phases that aren't built yet (deployments,
+// interactive workbenches) stay empty in live mode.
 // `?mock` in the URL keeps the mockup.
-import type { AgentRequest, AuditEntry, Credential, EgressEntry, ManagedRepo, NetworkRule, NotifyInfo, PullRequest, Run, RunEvent, Workbench, WorkbenchSpec } from "../shared/types";
-import { actions, getState, setState, toast, type CreateInput, type State } from "./store";
+import type { AgentRequest, AuditEntry, Credential, EgressEntry, IssueContent, ManagedRepo, NetworkRule, NotifyInfo, Plan, ProjectInfo, PullRequest, UsageReading, Run, RunEvent, Workbench, WorkbenchSpec } from "../shared/types";
+import type { PlanView, UnplannedView, UsageView } from "../server/plan-ops";
+import { quotaNeed, readingProblem, WINDOWS } from "../server/schedule-usage";
+import { actions, queueOrder, getState, setState, toast, type CreateInput, type State } from "./store";
 
 interface Snapshot {
   live: true;
@@ -19,6 +21,9 @@ interface Snapshot {
   pulls: PullRequest[];
   egress: EgressEntry[];
   audit: AuditEntry[];
+  plans: PlanView[];
+  unplanned: UnplannedView[];
+  usage: UsageView;
   errors: string[];
 }
 
@@ -44,11 +49,43 @@ async function api<T>(method: string, path: string, body?: unknown): Promise<T> 
   return data as T;
 }
 
+export function toPlan(p: PlanView): Plan {
+  return {
+    id: p.id, title: p.title, body: p.body, hash: p.hash, parent: p.parent, project: p.project?.title ?? "", projectUrl: p.project?.url,
+    workbench: p.workbench, recommended: p.setup, scheduler: p.scheduler, note: p.note, error: p.error,
+    issues: p.issues.map(({ attempt, approved, ...i }) => ({
+      ...i, approved: approved && { ...approved, by: "you" as const },
+      runId: attempt?.runId, actual: attempt?.actual,
+      why: attempt?.error && i.state === "failed" ? `${i.why ?? ""} (${attempt.error})`.trim() : i.why,
+    })),
+  };
+}
+
+export function toUsage(u: UsageView, plans: Plan[], now = Date.now()): UsageReading {
+  const { reading, settings, factor, holding } = u;
+  const next = queueOrder(plans.filter((p) => p.scheduler === "running").flatMap((p) => p.issues)).find((i) => i.state === "ready");
+  const problem = readingProblem(reading, now);
+  return {
+    source: problem ? "unknown" : "reported", updated: reading?.at ?? "", holding, settings,
+    // An old reading is still shown, but not used to schedule anything.
+    windows: !reading || problem === "missing" ? [] : WINDOWS.map((w) => ({
+      label: w === "five_hour" ? "5-hour window" : "Weekly",
+      usedPct: Math.round(reading.windows[w].used * 100), resetsAt: reading.windows[w].resetsAt,
+      reservePct: settings.reservePct[w],
+      nextEstimatePct: next ? Math.ceil(quotaNeed(next.estimate, factor, settings.tokensPerPct[w])) : 0,
+    })),
+  };
+}
+
 function apply(snap: Snapshot): void {
+  const plans = snap.plans.map(toPlan);
   setState((s) => ({
     ...s,
     live: { me: snap.me, errors: snap.errors, at: Date.now(), busy: s.live?.busy ?? 0 },
-    workbenches: snap.workbenches,
+    workbenches: snap.workbenches.map((w) => ({ ...w, plan: plans.find((p) => p.workbench === w.name)?.id })),
+    plans,
+    unplanned: snap.unplanned.map(({ ref: _, ...x }) => x),
+    usage: toUsage(snap.usage, plans),
     runs: snap.runs,
     requests: snap.requests,
     notify: snap.notify,
@@ -59,7 +96,7 @@ function apply(snap: Snapshot): void {
     egress: snap.egress,
     audit: snap.audit,
     // Not live yet (later phases).
-    deployments: [], unplanned: [], plans: [],
+    deployments: [],
   }));
 }
 
@@ -273,10 +310,83 @@ const liveActions: Partial<typeof actions> = {
     const done = { on: "Notifications on", off: "Notifications off", "new-topic": "New topic: subscribe to it again", test: "Test sent" }[action];
     void act(action === "test" ? "Sending…" : undefined, () => api("POST", "/api/notify", { action }), () => done);
   },
+  async createPlan(input) {
+    const r = await act("Creating the plan…", () => api<{ id: string; warning?: string }>("POST", "/api/plans", {
+      title: input.title, body: input.body, repo: input.repo, setup: input.setup,
+      project: input.projectId ? { id: input.projectId } : { title: input.project },
+      workbench: { name: input.workbench, create: input.newWorkbench },
+    }), (v) => v.warning ?? `Plan created: ${input.title}`);
+    return r?.id;
+  },
+  updatePlan(id, patch, hash) {
+    const plan = getState().plans.find((p) => p.id === id);
+    if (!plan || !hash) { say("The plan hasn't been read from GitHub yet"); return; }
+    void act("Saving…", () => api("PATCH", `/api/plans/${enc(id)}`, { title: patch.title ?? plan.title, body: patch.body ?? plan.body, hash }),
+      () => "Plan saved to GitHub");
+  },
+  async removePlan(id) {
+    return !!(await act("Removing the plan…", () => api("DELETE", `/api/plans/${enc(id)}`), () => "Plan removed; nothing changed on GitHub"));
+  },
+  updatePlanSetup(id, spec) {
+    void act("Saving the setup…", () => api("PUT", `/api/plans/${enc(id)}/setup`, spec), () => "Setup saved and applied");
+  },
+  linkWorkbench(workbench, id) {
+    void act("Linking…", () => api("POST", `/api/plans/${enc(id)}/link`, { workbench }), () => `${workbench} now uses the plan's setup`);
+  },
+  unlinkWorkbench(workbench) {
+    const plan = getState().plans.find((p) => p.workbench === workbench);
+    if (!plan) return;
+    void act("Unlinking…", () => api("POST", `/api/plans/${enc(plan.id)}/unlink`, {}), () => `${workbench} is standalone; the plan is paused`);
+  },
+  setScheduler(id, scheduler) {
+    void act(undefined, () => api("POST", `/api/plans/${enc(id)}/scheduler`, { scheduler }),
+      () => (scheduler === "running" ? "Scheduler running" : "Scheduler paused"));
+  },
+  setUsageSettings(settings) {
+    void act(undefined, () => api("PUT", "/api/scheduler/usage", settings), () => "Usage settings saved");
+  },
+  loadProjects() {
+    void api<ProjectInfo[]>("GET", "/api/projects").then((projects) => setState((s) => ({ ...s, projects })), (e) => say(`Projects: ${(e as Error).message}`));
+  },
+  async createIssue(id, repo, content, priority) {
+    const r = await act("Creating the issue…", () => api<{ ref: string }>("POST", `/api/plans/${enc(id)}/issues`, { repo, ...fields(content), priority }),
+      (v) => `Created ${v.ref}`);
+    return r?.ref;
+  },
+  async editIssue(id, ref, content, priority, hash) {
+    const r = await act("Saving…", () => api("POST", `/api/plans/${enc(id)}/issues/edit`, { ref, hash, ...fields(content), priority }),
+      () => "Saved to GitHub and approved");
+    return !!r;
+  },
+  approveIssue(id, ref, hash) {
+    void act("Approving…", () => api("POST", `/api/plans/${enc(id)}/issues/approve`, { ref, hash }), () => `${ref} approved`);
+  },
+  revertIssue(id, ref, hash) {
+    void act("Reverting…", () => api("POST", `/api/plans/${enc(id)}/issues/revert`, { ref, hash }), () => `${ref} reverted on GitHub`);
+  },
+  move(id, ref, dir) {
+    void act("Moving…", () => api("POST", `/api/plans/${enc(id)}/issues/move`, { ref, dir: dir < 0 ? "up" : "down" }));
+  },
+  async runIssue(id, ref) {
+    const r = await act(`Starting ${ref}…`, () => api<{ id: string }>("POST", `/api/plans/${enc(id)}/issues/run`, { ref }), () => `Started ${ref}`);
+    return r?.id;
+  },
+  triageAdd(repo, number, plan, priority, blockedBy, estimate, hash) {
+    void act("Adding…", () => api("POST", "/api/unplanned/add", { ref: `${repo}#${number}`, hash, plan, priority, blockedBy, estimate }),
+      () => "Approved and added to the plan");
+  },
+  triageDismiss(repo, number, hash) {
+    void act("Closing…", () => api("POST", "/api/unplanned/dismiss", { ref: `${repo}#${number}`, hash }), () => "Closed as not planned");
+  },
   decideDeployment: notLive("Deployments (Phase 6)"),
   completeLogin: notLive("Interactive workbenches (Phase 6)"),
   tick: () => {},
 };
+
+/** Only what the API takes: forms can pass a whole issue. */
+function fields(c: IssueContent): IssueContent {
+  return { title: c.title, body: c.body, blockedBy: c.blockedBy, estimate: Math.round(c.estimate) };
+}
 
 const loadedIssues = new Set<string>();
 

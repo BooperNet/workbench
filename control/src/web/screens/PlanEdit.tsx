@@ -1,29 +1,40 @@
-import { useState } from "react";
-import type { Plan, WorkbenchSpec } from "../../shared/types";
+import { useEffect, useState } from "react";
+import type { Plan, Workbench, WorkbenchSpec } from "../../shared/types";
 import { MarkdownEditor } from "../components/Markdown";
 import { SetupEditor } from "../components/SetupEditor";
 import { Card, Empty, Icon, Section, Segmented } from "../components/ui";
 import { shortRepo } from "../format";
 import { sameSpec, summary, tokenGroups } from "../grants";
 import { go, href } from "../router";
-import { actions, useStore } from "../store";
+import { actions, isLive, useStore } from "../store";
 
 const EMPTY: WorkbenchSpec = { grants: [], hosts: [], credentials: [], logOnly: false };
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 20).replace(/-+$/, "");
 
-/** The setup a workbench currently has, as a spec. */
-function specOf(w?: { grants: WorkbenchSpec["grants"]; allow: { host: string }[]; credentials: { name: string; envVar: string }[]; logOnly: boolean }): WorkbenchSpec {
+/**
+ * A workbench's own setup. Without access approved through requests: in a
+ * plan's setup it would never expire.
+ */
+export function specOf(w?: Pick<Workbench, "grants" | "allow" | "credentials" | "variables" | "logOnly">): WorkbenchSpec {
   if (!w) return EMPTY;
-  return { grants: w.grants, hosts: w.allow.map((a) => a.host), credentials: w.credentials.map(({ name, envVar }) => ({ name, envVar })), logOnly: w.logOnly };
+  return {
+    grants: w.grants, hosts: w.allow.filter((a) => a.addedBy !== "request").map((a) => a.host),
+    credentials: w.credentials.filter((c) => c.addedBy !== "request").map(({ name, envVar }) => ({ name, envVar })),
+    variables: w.variables ?? [], logOnly: w.logOnly,
+  };
 }
 
 export function NewPlan() {
-  const workbenches = useStore((s) => s.workbenches.filter((w) => w.mode === "headless"));
-  const projects = useStore((s) => [...new Set(s.plans.map((p) => p.project))]);
+  const workbenches = useStore((s) => s.workbenches.filter((w) => w.mode === "headless" && !w.plan));
+  const live = isLive();
+  useEffect(() => { if (live) actions.loadProjects(); }, [live]);
+  // Titles can repeat, so live Projects are picked by ID.
+  const projects = useStore((s) => (s.live ? (s.projects ?? []).map((p) => ({ id: p.id, title: p.title }))
+    : [...new Set(s.plans.map((p) => p.project))].map((title) => ({ id: title, title }))));
   const repos = useStore((s) => s.repos.filter((m) => !m.excluded).map((m) => m.repo));
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
-  const [repo, setRepo] = useState(repos[0]!);
+  const [repo, setRepo] = useState(repos[0] ?? "");
   const [projectMode, setProjectMode] = useState<"new" | "existing">("new");
   const [project, setProject] = useState("");
   const [wbMode, setWbMode] = useState<"new" | "existing">("new");
@@ -33,12 +44,15 @@ export function NewPlan() {
   const setSpec = (f: (s: WorkbenchSpec) => WorkbenchSpec) => setSpecState(f);
   const names = useStore((s) => s.workbenches.map((w) => w.name));
 
-  const projectName = projectMode === "new" ? (project || title) : (project || projects[0] || "");
+  const picked = projects.find((p) => p.id === project) ?? projects[0];
+  const projectName = projectMode === "new" ? (project || title) : (picked?.title ?? "");
+  const [saving, setSaving] = useState(false);
   const workbench = wbMode === "new" ? (wbName || slug(title)) : wbExisting;
   const wbError = wbMode === "new" && workbench && (!/^[a-z][a-z0-9-]{0,19}$/.test(workbench) ? "Lower-case letters, digits and dashes; max 20"
     : names.includes(workbench) ? "A workbench with this name exists" : "");
   const problems = [
     !title.trim() && "Give the plan a title",
+    !repo && "Install the GitHub App on a repository first",
     !projectName && "Pick or name a Project",
     !workbench && "Name the workbench",
     wbError,
@@ -67,8 +81,8 @@ export function NewPlan() {
             options={[{ value: "new", label: "New project" }, { value: "existing", label: "Existing" }]} />
           {projectMode === "new"
             ? <input value={project} onChange={(e) => setProject(e.target.value)} placeholder={title || "Project name"} aria-label="Project name" />
-            : <select value={project || projects[0]} onChange={(e) => setProject(e.target.value)} aria-label="Existing project">
-                {projects.map((p) => <option key={p}>{p}</option>)}</select>}
+            : <select value={picked?.id ?? ""} onChange={(e) => setProject(e.target.value)} aria-label="Existing project">
+                {projects.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}</select>}
           <small className="muted">Holds Priority, Estimate and Status fields, and the queue order.</small>
         </div>
 
@@ -101,11 +115,14 @@ export function NewPlan() {
         {problems.length > 0 && <p className="small muted">{problems[0]}.</p>}
         <div className="actions">
           <a className="btn" href={href({ name: "plans" })}>Cancel</a>
-          <button className="btn primary" disabled={problems.length > 0} onClick={() => {
-            const id = actions.createPlan({ title: title.trim(), body: body.trim(), repo, project: projectName, workbench,
-              newWorkbench: wbMode === "new", setup: spec });
-            go({ name: "plan", id });
-          }}>Create plan</button>
+          <button className="btn primary" disabled={problems.length > 0 || saving} onClick={async () => {
+            setSaving(true);
+            const id = await actions.createPlan({ title: title.trim(), body: body.trim(), repo, project: projectName,
+              projectId: live && projectMode === "existing" ? picked?.id : undefined,
+              workbench, newWorkbench: wbMode === "new", setup: spec });
+            setSaving(false);
+            if (id) go({ name: "plan", id });
+          }}>{saving ? "Creating…" : "Create plan"}</button>
         </div>
       </div>
     </div>
@@ -123,10 +140,15 @@ function PlanSettingsForm({ plan }: { plan: Plan }) {
   const [title, setTitle] = useState(plan.title);
   const [body, setBody] = useState(plan.body);
   const [project, setProject] = useState(plan.project);
+  // The version this form started from; the page keeps refreshing behind it.
+  const [base, setBase] = useState({ title: plan.title, body: plan.body, hash: plan.hash });
+  const stale = plan.hash !== base.hash;
+  const live = isLive();
+  const [confirm, setConfirm] = useState(false);
   const saved = plan.recommended ?? EMPTY;
   const [spec, setSpecState] = useState<WorkbenchSpec>({ logOnly: false, ...saved });
   const setSpec = (f: (s: WorkbenchSpec) => WorkbenchSpec) => setSpecState(f);
-  const detailsDirty = title !== plan.title || body !== plan.body || project !== plan.project;
+  const detailsDirty = title !== base.title || body !== base.body || project !== plan.project;
   const setupDirty = !sameSpec(spec, { logOnly: false, ...saved });
 
   return (
@@ -142,16 +164,25 @@ function PlanSettingsForm({ plan }: { plan: Plan }) {
           <label className="field"><span>Title</span><input value={title} onChange={(e) => setTitle(e.target.value)} /></label>
           <div className="field"><span>Description (the parent issue's body)</span>
             <MarkdownEditor value={body} onChange={setBody} label="Plan description" /></div>
-          <label className="field"><span>GitHub Project</span><input value={project} onChange={(e) => setProject(e.target.value)} /></label>
+          {live ? <p className="small muted">GitHub Project: {plan.projectUrl ? <a href={plan.projectUrl} target="_blank" rel="noreferrer">{plan.project}</a> : "not read yet"}</p>
+            : <label className="field"><span>GitHub Project</span><input value={project} onChange={(e) => setProject(e.target.value)} /></label>}
+          {stale && (
+            <div className="row between gap-s wrap">
+              <small className="warn-text">The plan has changed on GitHub since you opened this, so it can't be saved.</small>
+              <button type="button" className="btn" onClick={() => {
+                setBase({ title: plan.title, body: plan.body, hash: plan.hash }); setTitle(plan.title); setBody(plan.body);
+              }}>Load the new version</button>
+            </div>
+          )}
           <div className="actions">
-            <button className="btn primary" disabled={!detailsDirty || !title.trim()}
-              onClick={() => actions.updatePlan(plan.id, { title: title.trim(), body, project })}>Save to GitHub</button>
+            <button className="btn primary" disabled={!detailsDirty || !title.trim() || stale}
+              onClick={() => actions.updatePlan(plan.id, { title: title.trim(), body, project }, base.hash)}>Save to GitHub</button>
           </div>
         </div>
       </Section>
 
       <Section title="Linked workbenches" count={linked.length}>
-        {linked.length === 0 ? <p className="small muted">None. <a href={href({ name: "new-workbench" })}>Create one</a> and pick this plan, or link a standalone one from its settings.</p> : (
+        {linked.length === 0 ? <p className="small muted">None. <a href={href({ name: "new-workbench" })}>Create one</a>{live ? ", then link it" : " and pick this plan, or link a standalone one"} from its settings.</p> : (
           <ul className="list">
             {linked.map((w) => (
               <li key={w.name}><a className="list-row" href={href({ name: "workbench", wb: w.name, tab: "settings" })}>
@@ -188,6 +219,21 @@ function PlanSettingsForm({ plan }: { plan: Plan }) {
           {plan.scheduler === "running"
             ? <button className="btn" onClick={() => actions.setScheduler(plan.id, "paused")}><Icon name="pause" size={15} /> Pause</button>
             : <button className="btn primary" onClick={() => actions.setScheduler(plan.id, "running")}><Icon name="play" size={15} /> Resume</button>}
+        </div>
+      </Section>
+
+      <Section title="Remove">
+        <p className="muted small">Removes the plan from the control panel. Its issues and Project on GitHub stay as they are, linked workbenches keep their setup, and issues that have already run won't run again by themselves.</p>
+        <div className="actions">
+          {confirm ? (
+            <>
+              <button type="button" className="btn" onClick={() => setConfirm(false)}>Cancel</button>
+              <button type="button" className="btn danger" onClick={async () => {
+                if (await actions.removePlan(plan.id)) go({ name: "plans" });
+                else setConfirm(false);
+              }}>Yes, remove this plan</button>
+            </>
+          ) : <button type="button" className="btn danger" onClick={() => setConfirm(true)}>Remove plan…</button>}
         </div>
       </Section>
     </div>

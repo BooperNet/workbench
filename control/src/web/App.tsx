@@ -40,7 +40,7 @@ function Screen({ route }: { route: Route }) {
     case "run": return <RunDetail key={route.id} id={route.id} />;
     case "plans": return <PlanList />;
     case "plan": return <PlanDetail key={route.id} id={route.id} />;
-    case "issue": return <IssueDetail key={`${route.plan}#${route.number}`} planId={route.plan} number={route.number} />;
+    case "issue": return <IssueDetail key={`${route.plan} ${route.ref}`} planId={route.plan} issueRef={route.ref} />;
     case "unplanned": return <Unplanned />;
     case "new-plan": return <NewPlan />;
     case "plan-settings": return <PlanSettings key={route.id} id={route.id} />;

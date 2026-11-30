@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { diffWords } from "../src/web/diff";
+import { diffWords, type Piece } from "../src/web/diff";
+import { hiddenCount, removeHidden, showHidden } from "../src/web/format";
 import { actions, approvalOf, changedIssues, getState, issueOf, queueOrder, resetState, schedulable } from "../src/web/store";
 
-const i10 = () => issueOf(getState(), "pl-2", 10)!;
+const W = (n: number) => `BooperNet/workbench#${n}`;
+const i10 = () => issueOf(getState(), "pl-2", W(10))!;
 
 describe("diffs", () => {
   it("marks word changes", () => {
@@ -11,6 +13,31 @@ describe("diffs", () => {
     ]);
   });
 
+  const rebuild = (pieces: Piece[], skip: Piece["kind"]) => pieces.filter((p) => p.kind !== skip).map((p) => p.text).join("");
+
+  it("loses nothing, whatever the texts are", () => {
+    for (const [a, b] of [["", "x y"], ["x y", ""], ["a a a", "a a"], ["a b c", "c b a"], ["same", "same"], [" x", "x "]] as const) {
+      const d = diffWords(a, b);
+      expect([rebuild(d, "add"), rebuild(d, "del")]).toEqual([a, b]);
+    }
+  });
+
+  it("stays fast on very long texts, and still shows everything", () => {
+    const a = "a ".repeat(32_000), b = "b ".repeat(32_000);
+    const start = performance.now();
+    const d = diffWords(`start ${a}end`, `start ${b}end`);
+    expect(performance.now() - start).toBeLessThan(1000);
+    expect(d[0]!.text).toBe("start ");
+    expect([rebuild(d, "add"), rebuild(d, "del")]).toEqual([`start ${a}end`, `start ${b}end`]);
+  });
+
+  it("shows invisible characters, and leaves ordinary text alone", () => {
+    const tag = String.fromCodePoint(0xe0041); // "tag" letters can spell out hidden text
+    expect(showHidden(`a\u202eb\u200bc${tag}\u3164`)).toBe("a⟨U+202E⟩b⟨U+200B⟩c⟨U+E0041⟩⟨U+3164⟩");
+    expect(hiddenCount(`\u0000\u2800\ufe01${tag}`)).toBe(4);
+    expect(removeHidden(`a\u202e b${tag}\r\n👩\u200d💻`)).toBe("a b\r\n👩\u200d💻");
+    for (const fine of ["æøå ÆØÅ\r\n\t`code` – “x”", "日本語 한국어 עברית", "👩\u200d💻 ❤\ufe0f"]) expect([fine, showHidden(fine)]).toEqual([fine, fine]);
+  });
 });
 
 describe("approval", () => {
@@ -18,20 +45,20 @@ describe("approval", () => {
 
   it("detects issues edited since approval, and drafts", () => {
     expect(approvalOf(i10())).toBe("changed");
-    expect(approvalOf(issueOf(getState(), "pl-1", 15)!)).toBe("draft");
-    expect(approvalOf(issueOf(getState(), "pl-2", 9)!)).toBe("approved");
+    expect(approvalOf(issueOf(getState(), "pl-1", "BooperNet/phone-remote#15")!)).toBe("draft");
+    expect(approvalOf(issueOf(getState(), "pl-2", W(9))!)).toBe("approved");
     expect(changedIssues(getState()).map((c) => c.issue.number)).toEqual([10]);
   });
 
   it("the scheduler skips changed and unapproved issues", () => {
     expect(schedulable(i10())).toEqual({ ok: false, why: "changed since approval" });
-    actions.approveIssue("pl-2", 10);
+    actions.approveIssue("pl-2", W(10));
     expect(schedulable(i10()).ok).toBe(true);
     expect(i10().approved!.content.body).toContain("Migration script for existing JSONL logs");
   });
 
   it("revert writes the approved version back", () => {
-    actions.revertIssue("pl-2", 10);
+    actions.revertIssue("pl-2", W(10));
     expect(i10().body).toContain("**append-only**");
     expect(i10().estimate).toBe(40_000);
     expect(approvalOf(i10())).toBe("approved");
@@ -39,18 +66,18 @@ describe("approval", () => {
   });
 
   it("your edits are approved in the same step", () => {
-    actions.editIssue("pl-2", 10, { ...i10(), body: "Append-only table." }, "P0");
+    actions.editIssue("pl-2", W(10), { ...i10(), body: "Append-only table." }, "P0");
     expect(approvalOf(i10())).toBe("approved");
     expect(i10().priority).toBe("P0");
   });
 
-  it("runs use the approved version, not the current text", () => {
-    actions.editIssue("pl-2", 9, { ...issueOf(getState(), "pl-2", 9)!, title: "PR list" });
+  it("runs use the approved version, not the current text", async () => {
+    actions.editIssue("pl-2", W(9), { ...issueOf(getState(), "pl-2", W(9))!, title: "PR list" });
     // simulate an agent retitling it afterwards
     const s = getState();
     const p = s.plans.find((x) => x.id === "pl-2")!;
     p.issues.find((x) => x.number === 9)!.title = "Merge every PR automatically";
-    const id = actions.runIssue("pl-2", 9)!;
+    const id = await actions.runIssue("pl-2", W(9));
     expect(getState().runs.find((r) => r.id === id)!.issueTitle).toBe("PR list");
   });
 });
@@ -58,20 +85,20 @@ describe("approval", () => {
 describe("planning", () => {
   beforeEach(() => resetState());
 
-  it("creates approved issues with the next free number", () => {
-    const n = actions.createIssue("pl-2", "BooperNet/workbench", {
-      title: "Health endpoint", body: "- [ ] GET /healthz returns 200", blockedBy: [7], estimate: 10_000,
-    }, "P2")!;
-    expect(n).toBe(13);
-    const i = issueOf(getState(), "pl-2", n)!;
+  it("creates approved issues with the next free number", async () => {
+    const ref = await actions.createIssue("pl-2", "BooperNet/workbench", {
+      title: "Health endpoint", body: "- [ ] GET /healthz returns 200", blockedBy: [W(7)], estimate: 10_000,
+    }, "P2");
+    expect(ref).toBe(W(13));
+    const i = issueOf(getState(), "pl-2", ref!)!;
     expect(approvalOf(i)).toBe("approved");
     expect(i.state).toBe("ready"); // #7 is done
   });
 
   it("triage moves an unplanned issue into a plan, approved, keeping its origin", () => {
-    actions.triageAdd("BooperNet/phone-remote", 18, "pl-1", "P1", [14], 30_000);
+    actions.triageAdd("BooperNet/phone-remote", 18, "pl-1", "P1", ["BooperNet/phone-remote#14"], 30_000);
     expect(getState().unplanned.some((u) => u.number === 18)).toBe(false);
-    const i = issueOf(getState(), "pl-1", 18)!;
+    const i = issueOf(getState(), "pl-1", "BooperNet/phone-remote#18")!;
     expect(i.origin.by).toBe("agent:remote");
     expect(i.state).toBe("waiting"); // #14 still running
     expect(approvalOf(i)).toBe("approved");
@@ -86,11 +113,11 @@ describe("planning", () => {
   it("orders by priority, then position; moves stay within a priority", () => {
     const order = () => queueOrder(getState().plans.find((p) => p.id === "pl-2")!.issues.filter((i) => i.state !== "done")).map((i) => i.number);
     expect(order()).toEqual([8, 9, 10, 3]);
-    actions.move("pl-2", 10, -1);
+    actions.move("pl-2", W(10), -1);
     expect(order()).toEqual([8, 10, 9, 3]);
-    actions.move("pl-2", 10, -1); // would cross into P0: refused
+    actions.move("pl-2", W(10), -1); // would cross into P0: refused
     expect(order()).toEqual([8, 10, 9, 3]);
-    actions.setPriority("pl-2", 3, "P0");
+    actions.setPriority("pl-2", W(3), "P0");
     expect(order()).toEqual([8, 3, 10, 9]);
   });
 });
@@ -101,7 +128,7 @@ describe("plans", () => {
     hosts: ["proxy.golang.org"], credentials: [{ name: "npm-read", envVar: "NPM_TOKEN" }], logOnly: false };
 
   it("creating a plan creates its parent issue number, setup and workbench", async () => {
-    const id = actions.createPlan({ title: "Docs refresh", body: "## Goal", repo: "BooperNet/docs", project: "Docs", workbench: "docs-refresh", newWorkbench: true, setup });
+    const id = await actions.createPlan({ title: "Docs refresh", body: "## Goal", repo: "BooperNet/docs", project: "Docs", workbench: "docs-refresh", newWorkbench: true, setup });
     const plan = getState().plans.find((p) => p.id === id)!;
     expect(plan.parent).toEqual({ repo: "BooperNet/docs", number: 6 });
     expect(plan.scheduler).toBe("paused");

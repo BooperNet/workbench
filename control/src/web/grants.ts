@@ -102,6 +102,7 @@ export function sameSpec(a: WorkbenchSpec, b: WorkbenchSpec): boolean {
     g: [...s.grants].sort((x, y) => x.repo.localeCompare(y.repo)),
     h: [...s.hosts].sort(),
     c: [...s.credentials].sort((x, y) => x.name.localeCompare(y.name)),
+    v: [...(s.variables ?? [])].sort((x, y) => x.name.localeCompare(y.name)),
     l: !!s.logOnly,
   });
   return norm(a) === norm(b);

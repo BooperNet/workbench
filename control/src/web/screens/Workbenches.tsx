@@ -216,7 +216,7 @@ function Settings({ w }: { w: Workbench }) {
   const setup = plan?.recommended;
   return (
     <>
-      {!isLive() && <Section title="Plan">
+      {(plans.length > 0 || !isLive()) && <Section title="Plan">
         {plan ? (
           <Card className="rec">
             <div className="row between gap-s">
@@ -258,7 +258,7 @@ function Settings({ w }: { w: Workbench }) {
                 <option value="">Link to a plan…</option>
                 {plans.map((p) => {
                   const taken = w.mode === "headless" && !!p.workbench;
-                  return <option key={p.id} value={p.id} disabled={taken}>{p.title}{taken ? ` (runs in ${p.workbench})` : ""}</option>;
+                  return <option key={p.id} value={p.id} disabled={taken || (isLive() && w.mode !== "headless")}>{p.title}{taken ? ` (runs in ${p.workbench})` : ""}</option>;
                 })}
               </select>
               <button className="btn" disabled={!linkTo} onClick={() => { actions.linkWorkbench(w.name, linkTo); setLinkTo(""); }}>Link</button>
@@ -343,7 +343,10 @@ function Settings({ w }: { w: Workbench }) {
 function RunIssueForm({ w, onDone }: { w: Workbench; onDone: () => void }) {
   const open = useStore((s) => s.openIssues);
   useEffect(() => { w.repos.forEach((r) => actions.loadIssues(r)); }, [w.repos]);
-  const issues = useMemo(() => w.repos.flatMap((r) => (open[r] ?? []).map((i) => ({ ...i, repo: r }))), [w.repos, open]);
+  // Plan issues run from their plan, with the approved text.
+  const planned = useStore((s) => (s.live ? s.plans.flatMap((p) => p.issues.map((i) => i.ref)) : []));
+  const issues = useMemo(() => w.repos.flatMap((r) => (open[r] ?? []).map((i) => ({ ...i, repo: r })))
+    .filter((i) => !planned.includes(`${i.repo}#${i.number}`)), [w.repos, open, planned]);
   const [prompt, setPrompt] = useState("");
   const [pick, setPick] = useState(-1); // -1: no issue
   const [starting, setStarting] = useState(false);

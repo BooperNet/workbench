@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -379,12 +380,56 @@ class RunArgs(unittest.TestCase):
 def wb_args(*argv):
     import argparse
     ns = argparse.Namespace(name="t", issue=None, prompt=None, prompt_stdin=False, title=None, by=None,
-                            json=True, detach=True)
+                            json=True, detach=True, approved_stdin=False, plan=None, estimate=None)
     it = iter(argv)
     for a in it:
         key = a.lstrip("-").replace("-", "_")
-        ns.__dict__[key] = True if key == "prompt_stdin" else next(it)
+        if key in ("prompt_stdin", "approved_stdin"):
+            ns.__dict__[key] = True
+        else:
+            ns.__dict__[key] = int(next(it)) if key == "estimate" else next(it)
     return ns
+
+
+class ApprovedRuns(unittest.TestCase):
+    """Plan runs: the approved text, never what's on GitHub."""
+
+    setUp, tearDown, run_wb = RunArgs.setUp, RunArgs.tearDown, RunArgs.run_wb
+    ISSUE = {"title": "Add /healthz", "body": "Do it.\n\n`$(id)` \"quoted\" æøå"}
+
+    def approved(self, data=None, *argv):
+        data = self.ISSUE if data is None else data
+        stdin = data if isinstance(data, str) else json.dumps(data)
+        return self.run_wb("--issue", "#4", "--approved-stdin", *argv, stdin=stdin)
+
+    def test_text_plan_and_estimate_are_passed_on(self):
+        cmd, meta, env = self.approved(None, "--plan", "pl-0123abcd", "--estimate", "5000",
+                                       "--title", "Title on GitHub now", "--by", "scheduler")
+        self.assertEqual(cmd, ["run-issue.sh", "issue", "BooperNet/hello", "4"])
+        self.assertEqual(json.loads(env["WB_APPROVED_ISSUE"]), self.ISSUE)
+        self.assertEqual((meta["plan"], meta["estimate"], meta["issue_title"], meta["started_by"]),
+                         ("pl-0123abcd", 5000, "Add /healthz", "scheduler"))
+
+    def test_ordinary_runs_are_unchanged(self):
+        _, meta, env = self.run_wb("--issue", "#4")
+        self.assertNotIn("WB_APPROVED_ISSUE", env)
+        self.assertNotIn("plan", meta)
+
+    def test_bad_input_starts_nothing(self):
+        t = {"title": "T", "body": "B"}
+        for bad in ("", "not json", "[]", {"title": "T"}, {**t, "body": None}, {**t, "title": " "},
+                    {**t, "comments": []}, {**t, "body": "a\0b"}, {**t, "body": "x" * 100_000},
+                    {**t, "body": "æ" * 50_000}):
+            with self.assertRaises(wb.WbError, msg=str(bad)[:40]):
+                self.approved(bad)
+        for argv in (("--plan", "--help"), ("--plan", "x"), ("--estimate", "0")):
+            with self.assertRaises(wb.WbError, msg=argv):
+                self.approved(None, *argv)
+        for argv in (("--approved-stdin",), ("--issue", "#4", "--plan", "pl-0123abcd"),
+                     ("--issue", "#4", "--approved-stdin", "--prompt-stdin")):
+            with self.assertRaises(wb.WbError, msg=argv):
+                self.run_wb(*argv, stdin=json.dumps(t))
+        self.assertEqual(self.calls, [])
 
 
 class BuildPrune(unittest.TestCase):
@@ -784,6 +829,101 @@ class AgentRequests(unittest.TestCase):
         self.assertEqual(s, {"status": "unknown", "detail": "cannot resume: gone"})
 
 
+def limits(five=0.83, seven=0.23, **info):
+    reset = 1795909200
+    return json.dumps({"type": "rate_limit_event", "rate_limit_info": {
+        "status": "allowed", "unifiedWindows": {
+            "five_hour": {"utilization": five, "resetsAt": reset, "status": "allowed"},
+            "seven_day": {"utilization": seven, "resetsAt": reset, "status": "allowed"}},
+        **info}})
+
+
+class Usage(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.patch = mock.patch.object(wb, "WB_HOME", Path(self.tmp.name))
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        self.tmp.cleanup()
+
+    def test_last_reading_wins_and_broken_lines_are_skipped(self):
+        r = wb.parse_usage([limits(0.1), '{"type":"assistant"' + limits(0.5), "[]",
+                            limits(1, 0)])
+        self.assertEqual((r["windows"]["five_hour"]["used"], r["windows"]["seven_day"]["used"]),
+                         (1, 0))
+        self.assertEqual(r["windows"]["five_hour"]["resetsAt"], wb.iso(1795909200))
+        self.assertIsNone(wb.parse_usage([]))
+
+    def test_anything_odd_is_unknown_not_zero(self):
+        for bad in (None, "0.5", True, -0.1, 11, float("nan"), float("inf")):
+            self.assertIsNone(wb.parse_usage([limits(bad)]), bad)
+            self.assertIsNone(wb.parse_usage([limits(0.5, bad)]), bad)
+        windows = {"five_hour": {"utilization": 0.1, "resetsAt": 1795909200}}
+        for raw in (None, [], {}, "x", windows, {**windows, "seven_day": {"utilization": 0.1}},
+                    {**windows, "seven_day": {"utilization": 0.1, "resetsAt": "soon"}},
+                    {**windows, "seven_day": {"utilization": 0.1, "resetsAt": 10**12}}):
+            # Not even if an older event was fine.
+            self.assertIsNone(wb.parse_usage([limits(), limits(unifiedWindows=raw)]), raw)
+
+    def test_only_a_newer_reading_replaces_the_saved_one(self):
+        at = lambda: wb.read_json(wb.usage_path())["at"]
+        new, old = wb.parse_usage([limits(0.5)]), wb.parse_usage([limits(0.1)])
+        wb.save_usage(new, "2026-11-29T12:00:00Z", "check")
+        wb.save_usage(old, "2026-11-29T11:00:00Z", "run")
+        wb.save_usage(None, "2026-11-29T13:00:00Z", "run")
+        self.assertEqual(at(), "2026-11-29T12:00:00Z")
+        self.assertEqual(wb.usage_path().stat().st_mode & 0o777, 0o600)
+        wb.usage_path().write_text("{broken")
+        wb.save_usage(old, "2026-11-29T11:00:00Z", "run")
+        self.assertEqual(at(), "2026-11-29T11:00:00Z")
+
+    def probe(self, stdout):
+        calls = []
+
+        def podman(*args, **kw):
+            calls.append(args)
+            return SimpleNamespace(returncode=0, stdout=stdout if args[0] == "run" else "",
+                                   stderr="")
+        with mock.patch.object(wb, "podman", podman), \
+                mock.patch.object(wb, "need_secret"), \
+                mock.patch.object(wb, "ensure_networks"), \
+                mock.patch.object(wb, "start_gateway"):
+            try:
+                return wb.probe_usage(CFG), calls
+            except wb.WbError as e:
+                return e, calls
+
+    def test_probe_is_locked_down(self):
+        reading, calls = self.probe(limits(0.4))
+        self.assertEqual((reading["source"], reading["windows"]["five_hour"]["used"]),
+                         ("check", 0.4))
+        [run] = [c for c in calls if c[0] == "run"]
+        for flag in ("--read-only", "--cap-drop", "--timeout", "--strict-mcp-config",
+                     "--no-session-persistence"):
+            self.assertIn(flag, run)
+        self.assertEqual(run[run.index("--tools") + 1], "")
+        self.assertEqual(run[run.index("--network") + 1], "wb-_usage")
+        self.assertEqual([run[i + 1].split(",")[0] for i, a in enumerate(run) if a == "--secret"],
+                         [wb.SECRET_CLAUDE])
+        mounts = [run[i + 1] for i, a in enumerate(run) if a == "-v"]
+        self.assertEqual(len(mounts), 1)
+        self.assertTrue(mounts[0].endswith("gateway-ca.pem:ro"))
+        self.assertFalse(any(a.startswith("GH_TOKEN=") for a in run))
+        policy = wb.read_json(wb.wb_dir("_usage") / "gateway" / "policy.json")
+        self.assertEqual((policy["allow"], policy["secrets"], policy["mode"]),
+                         (["api.anthropic.com"], [], "enforce"))
+        self.assertIsNone(wb.NAME_RE.match("_usage"))
+
+    def test_failed_probe_cleans_up_and_keeps_no_reading(self):
+        err, calls = self.probe("no events")
+        self.assertIsInstance(err, wb.WbError)
+        self.assertFalse(wb.usage_path().exists())
+        self.assertEqual(calls[-1], ("network", "rm", "-f", "wb-_usage-egress"))
+        self.assertIn(("rm", "-f", "--ignore", "wb-_usage-gw"), calls[-4:])
+
+
 SCRIPT = (ROOT / "image" / "scripts" / "run-issue.sh").read_text()
 
 
@@ -845,6 +985,58 @@ class Checkouts(unittest.TestCase):
         self.assertNotIn("lost", r.stdout)
         self.assertIn("O/b was cloned", r.stdout)
         self.assertTrue((self.runs / "cur" / "a" / "wip").exists())
+
+    def issue_prompt(self, **env):
+        """The whole `issue` command, with stand-ins for gh and claude."""
+        shutil.rmtree(self.runs / "cur", ignore_errors=True)
+        stubs = self.root / "bin"
+        stubs.mkdir(exist_ok=True)
+        gh = {"number": 7, "title": "GH TITLE", "body": "GH BODY", "url": "u",
+              "comments": [{"author": {"login": "x"}, "body": "GH COMMENT"}]}
+        (self.root / "gh.json").write_text(json.dumps(gh))
+        (stubs / "gh").write_text(f"#!/bin/sh\ntouch {self.root}/gh-called\ncat {self.root}/gh.json\n")
+        (stubs / "claude").write_text(
+            f'#!/bin/sh\nfor a; do :; done\nprintf %s "$a" > {self.root}/prompt\n')
+        for f in stubs.iterdir():
+            f.chmod(0o755)
+        script = SCRIPT.replace("runs=/workspace/runs", f"runs={self.runs}").replace(
+            '"$(cat /usr/local/share/workbench/run-system-prompt.md)"', '""')
+        r = subprocess.run(
+            ["bash", "-c", script, "run-issue.sh", "issue", "O/a", "7"],
+            text=True, capture_output=True,
+            env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}", "WB_RUN_ID": "cur",
+                 "WB_RUNS_KEEP": "2", "WB_REPOS": "O/a", "GIT_CONFIG_COUNT": "1",
+                 "GIT_CONFIG_KEY_0": f"url.{self.root}/remote/.insteadOf",
+                 "GIT_CONFIG_VALUE_0": "https://github.com/", **env})
+        prompt = self.root / "prompt"
+        return r, prompt.read_text() if prompt.exists() else None
+
+    def test_approved_text_is_used_and_github_is_not_read(self):
+        body = 'Line 1\n$(touch pwned) `id` "q" \\n æøå'
+        r, prompt = self.issue_prompt(
+            WB_APPROVED_ISSUE=json.dumps({"title": "OK TITLE", "body": body}))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Resolve GitHub issue O/a#7: OK TITLE", prompt)
+        self.assertIn(f"<issue>\n{body}\n</issue>", prompt)
+        self.assertIn("version the user approved", prompt)
+        self.assertNotIn("GH ", prompt)
+        self.assertNotIn("<comments>", prompt)
+        self.assertFalse((self.root / "gh-called").exists())
+        self.assertFalse(list(self.root.rglob("pwned")))
+
+    def test_bad_approved_text_never_falls_back_to_github(self):
+        for bad in ("not json", "{}", '{"title":"T","body":null}', "[]"):
+            r, prompt = self.issue_prompt(WB_APPROVED_ISSUE=bad)
+            self.assertEqual((r.returncode, prompt), (1, None), bad)
+            self.assertIn("could not load issue", r.stdout)
+            self.assertFalse((self.root / "gh-called").exists(), bad)
+
+    def test_ordinary_runs_still_read_the_issue(self):
+        r, prompt = self.issue_prompt()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("GH TITLE", prompt)
+        self.assertIn("x: GH COMMENT", prompt)
+        self.assertNotIn("version the user approved", prompt)
 
     def test_clear_failures(self):
         r = self.sh(f'repo=O/gone; dir={self.runs}/cur/gone; restore')

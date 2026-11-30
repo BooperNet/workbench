@@ -105,6 +105,8 @@ interface RawRun {
   pr?: string;
   detail?: string;
   message?: string;
+  plan?: string;
+  estimate?: number;
 }
 
 const RUN_STATUSES: RunStatus[] = ["queued", "running", "pr-opened", "blocked", "failed", "done", "stopped"];
@@ -135,6 +137,8 @@ export function toRun(r: RawRun): Run {
     },
     pr: r.pr,
     detail: status === "pr-opened" ? undefined : r.detail,
+    planId: r.plan,
+    estimate: r.estimate,
   };
 }
 
@@ -362,6 +366,20 @@ export class StateReader {
       } catch { /* skip */ }
     }
     return out.reverse().slice(0, limit);
+  }
+
+  /** When agents may have written to a repo's issues, from the gateway's log. */
+  issueWrites(name: string): { at: number; repo?: string; number?: number }[] {
+    return tailLines(join(this.wbDir(name), "logs", "egress.jsonl")).flatMap((l) => {
+      let e: Record<string, unknown>;
+      try { e = JSON.parse(l); } catch { return []; }
+      if (e.event !== "request" || e.action !== "inject" || e.secret !== "github") return [];
+      const path = String(e.path ?? "");
+      const rest = /^\/repos\/([^/]+\/[^/]+)\/issues(?:\/(\d+))?$/.exec(path);
+      if (!(path === "/graphql" || (rest && (e.method === "POST" || e.method === "PATCH")))) return [];
+      const repo = rest?.[1] ?? (typeof e.repo === "string" ? e.repo : undefined);
+      return [{ at: Date.parse(String(e.ts)), repo: repo?.toLowerCase(), number: rest?.[2] ? Number(rest[2]) : undefined }];
+    });
   }
 
   rules(defaultBase: string[]): NetworkRule[] {

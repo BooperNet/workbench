@@ -48,7 +48,7 @@ export interface OpenIssue { number: number; title: string; labels: string[] }
 export type PrOrigin = (url: string) => { workbench: string; runId: string } | undefined;
 
 export class GitHub {
-  private appToken?: { token: string; expires: number };
+  private appTokens = new Map<string, { token: string; expires: number }>();
   private owner?: string;
   private states = new Map<string, number>(); // OAuth state -> expiry
   private cache = new Map<string, { at: number; value: unknown }>();
@@ -66,7 +66,7 @@ export class GitHub {
   get canRead(): boolean { return !!(this.cfg.devToken || (this.cfg.appId && this.cfg.installationId && this.cfg.appKeyFile)); }
   get canConnect(): boolean { return !!(this.cfg.devToken || (this.cfg.clientId && this.cfg.clientSecret && this.cfg.allowedLogin)); }
 
-  private async call<T>(path: string, token: string, init: RequestInit = {}): Promise<T> {
+  async call<T>(path: string, token: string, init: RequestInit = {}): Promise<T> {
     const res = await this.fetchImpl(path.startsWith("http") ? path : `${API}${path}`, {
       ...init,
       headers: {
@@ -105,19 +105,46 @@ export class GitHub {
   }
 
   /** Read-only installation token (no write permissions at all). */
-  async readToken(): Promise<string> {
+  readToken(): Promise<string> {
+    return this.installationToken("read", { metadata: "read", contents: "read", pull_requests: "read", issues: "read", checks: "read" });
+  }
+
+  /**
+   * Read-only token for plans. Separate, because GitHub refuses the whole
+   * token if the App lacks one permission: without Projects, only plans fail.
+   */
+  planToken(): Promise<string> {
+    return this.installationToken("plans", { metadata: "read", issues: "read", pull_requests: "read", organization_projects: "read" });
+  }
+
+  private async installationToken(kind: string, permissions: Record<string, "read">): Promise<string> {
     if (this.cfg.devToken) return this.cfg.devToken;
     const { appId, installationId, appKeyFile } = this.cfg;
     if (!appId || !installationId || !appKeyFile) throw new CommandError("GitHub App is not configured", 503);
-    if (this.appToken && Date.now() < this.appToken.expires - 300_000) return this.appToken.token;
+    const cached = this.appTokens.get(kind);
+    if (cached && Date.now() < cached.expires - 300_000) return cached.token;
     const jwt = appJwt(appId, readFileSync(appKeyFile, "utf8"));
     const data = await this.call<{ token: string; expires_at: string }>(
-      `/app/installations/${installationId}/access_tokens`, jwt, {
-        method: "POST",
-        body: JSON.stringify({ permissions: { metadata: "read", contents: "read", pull_requests: "read", issues: "read", checks: "read" } }),
-      });
-    this.appToken = { token: data.token, expires: Date.parse(data.expires_at) };
+      `/app/installations/${installationId}/access_tokens`, jwt, { method: "POST", body: JSON.stringify({ permissions }) });
+    this.appTokens.set(kind, { token: data.token, expires: Date.parse(data.expires_at) });
     return data.token;
+  }
+
+  /**
+   * A GraphQL call. GitHub answers 200 with partial data when part of a query
+   * fails, so any error fails the whole call.
+   */
+  async graphql<T>(token: string, query: string, variables: Record<string, unknown> = {}): Promise<T> {
+    const r = await this.call<{ data?: T | null; errors?: { type?: string; message?: string }[] }>("/graphql", token, {
+      method: "POST", body: JSON.stringify({ query, variables }),
+    });
+    if (r.errors?.length || !r.data) {
+      const msg = (r.errors ?? []).map((e) => e.message).filter(Boolean).join("; ").slice(0, 300) || "no data";
+      const type = r.errors?.[0]?.type;
+      console.error(JSON.stringify({ level: 40, msg: "github graphql error", type, error: msg }));
+      throw new CommandError(`GitHub: ${msg}`, type === "NOT_FOUND" ? 404 : type === "FORBIDDEN" ? 403 : 424);
+    }
+    return r.data;
   }
 
   async installationOwner(): Promise<string> {
@@ -268,7 +295,7 @@ export class GitHub {
     rmSync(this.sessionPath, { force: true });
   }
 
-  private async userToken(email: string): Promise<string> {
+  async userToken(email: string): Promise<string> {
     if (this.cfg.devToken) return this.cfg.devToken;
     const s = this.loadSession();
     if (!s || s.email !== email) throw new CommandError("Connect GitHub first (Activity → GitHub)", 401);

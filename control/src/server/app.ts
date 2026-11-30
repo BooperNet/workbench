@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { z } from "zod";
 import type { BrowserAuthenticator } from "./auth.ts";
 import type { Config } from "./config.ts";
+import { PRIORITIES } from "./plan-github.ts";
 import { Control, CRED_RE, NAME_RE, REPO_RE } from "./control.ts";
 import { CommandError } from "./exec.ts";
 
@@ -37,6 +38,31 @@ const credential = z.object({
   header: z.string().regex(/^[A-Za-z0-9-]{1,64}$/).optional(),
   scope: z.string().max(500).default(""),
 });
+
+const ref = z.string().max(160).regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+#[1-9][0-9]{0,8}$/);
+const hash = z.string().regex(/^[0-9a-f]{64}$/);
+const title = z.string().min(1).max(256);
+const text = z.string().max(65_536); // GitHub's limit
+const queue = { blockedBy: z.array(ref).max(50), estimate: z.number().int().min(1).max(10_000_000), priority: z.enum(PRIORITIES) };
+const windows = z.object({ five_hour: z.number(), seven_day: z.number() }).strict();
+
+const PlanBodies = {
+  create: z.object({
+    title, body: text, repo: z.string().regex(REPO_RE), setup: spec,
+    project: z.union([z.object({ id: z.string().min(1).max(100) }).strict(), z.object({ title: z.string().max(256) }).strict()]),
+    workbench: z.object({ name: z.string().regex(NAME_RE), create: z.boolean() }).strict().optional(),
+  }).strict(),
+  edit: z.object({ title, body: text, hash }).strict(),
+  link: z.object({ workbench: z.string().regex(NAME_RE) }).strict(),
+  scheduler: z.object({ scheduler: z.enum(["running", "paused"]) }).strict(),
+  quota: z.object({ reservePct: windows, tokensPerPct: windows }).strict(),
+  newIssue: z.object({ repo: z.string().regex(REPO_RE), title, body: text, ...queue }).strict(),
+  editIssue: z.object({ ref, hash, title, body: text, ...queue }).strict(),
+  version: z.object({ ref, hash }).strict(),
+  move: z.object({ ref, dir: z.enum(["up", "down"]) }).strict(),
+  run: z.object({ ref }).strict(),
+  add: z.object({ ref, hash, plan: z.string().max(20), ...queue }).strict(),
+};
 
 const Bodies = {
   create: z.object({
@@ -206,6 +232,78 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
   });
   app.delete("/api/credentials/:name", async (req) => {
     await control.deleteCredential(params(req).name!);
+    return { ok: true };
+  });
+
+  // --- plans ----------------------------------------------------------------------
+  // Issue refs go in the body: they contain "/" and "#". Issue text can be
+  // longer than the usual body limit, more so once it is JSON.
+  const big = { bodyLimit: 512 * 1024 };
+  const { ops } = control;
+  app.get("/api/projects", async () => ops.projects());
+  app.post("/api/plans", big, async (req) => ops.createPlan(req.userEmail, p(PlanBodies.create, req.body)));
+  app.patch("/api/plans/:id", big, async (req) => {
+    await ops.editPlan(req.userEmail, params(req).id!, p(PlanBodies.edit, req.body));
+    return { ok: true };
+  });
+  app.delete("/api/plans/:id", async (req) => {
+    ops.removePlan(params(req).id!);
+    return { ok: true };
+  });
+  app.put("/api/plans/:id/setup", async (req) => {
+    await ops.setSetup(params(req).id!, p(spec, req.body));
+    return { ok: true };
+  });
+  app.post("/api/plans/:id/link", async (req) => {
+    await ops.link(params(req).id!, p(PlanBodies.link, req.body).workbench);
+    return { ok: true };
+  });
+  app.post("/api/plans/:id/unlink", async (req) => {
+    ops.unlink(params(req).id!);
+    return { ok: true };
+  });
+  app.post("/api/plans/:id/scheduler", async (req) => {
+    ops.setScheduler(params(req).id!, p(PlanBodies.scheduler, req.body).scheduler);
+    void control.schedule();
+    return { ok: true };
+  });
+  app.put("/api/scheduler/usage", async (req) => {
+    ops.setQuota(p(PlanBodies.quota, req.body));
+    return { ok: true };
+  });
+  app.post("/api/plans/:id/issues", big, async (req) => {
+    const { repo, ...input } = p(PlanBodies.newIssue, req.body);
+    return { ref: await ops.createIssue(req.userEmail, params(req).id!, repo, input) };
+  });
+  app.post("/api/plans/:id/issues/edit", big, async (req) => {
+    const b = p(PlanBodies.editIssue, req.body);
+    await ops.editIssue(req.userEmail, params(req).id!, b.ref, b.hash, b);
+    return { ok: true };
+  });
+  app.post("/api/plans/:id/issues/approve", async (req) => {
+    const b = p(PlanBodies.version, req.body);
+    await ops.approve(params(req).id!, b.ref, b.hash);
+    return { ok: true };
+  });
+  app.post("/api/plans/:id/issues/revert", async (req) => {
+    const b = p(PlanBodies.version, req.body);
+    await ops.revert(req.userEmail, params(req).id!, b.ref, b.hash);
+    return { ok: true };
+  });
+  app.post("/api/plans/:id/issues/move", async (req) => {
+    const b = p(PlanBodies.move, req.body);
+    await ops.move(req.userEmail, params(req).id!, b.ref, b.dir);
+    return { ok: true };
+  });
+  app.post("/api/plans/:id/issues/run", async (req) => ops.runNow(params(req).id!, p(PlanBodies.run, req.body).ref));
+  app.post("/api/unplanned/add", async (req) => {
+    const b = p(PlanBodies.add, req.body);
+    await ops.triageAdd(req.userEmail, b.ref, b.plan, b.hash, b);
+    return { ok: true };
+  });
+  app.post("/api/unplanned/dismiss", async (req) => {
+    const b = p(PlanBodies.version, req.body);
+    await ops.triageDismiss(req.userEmail, b.ref, b.hash);
     return { ok: true };
   });
 

@@ -31,6 +31,7 @@ export function ChecksPill({ state, summary }: { state: CheckState; summary?: st
 
 const ISSUE: Record<PlanIssueState, [Tone, string]> = {
   done: ["ok", "Done"], running: ["info", "Running"], ready: ["accent", "Ready"], waiting: ["neutral", "Waiting"],
+  closed: ["warn", "Closed, not done"], unapproved: ["neutral", "Not ready"], review: ["warn", "Your review"],
   deferred: ["neutral", "Deferred"], blocked: ["warn", "Blocked"], failed: ["danger", "Failed"],
 };
 export function IssuePill({ state }: { state: PlanIssueState }) {

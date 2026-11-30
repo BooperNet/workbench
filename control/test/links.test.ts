@@ -24,12 +24,12 @@ describe("workbench ↔ plan links", () => {
     expect(wb("pair")!.repos).toEqual(["BooperNet/hello"]); // standalone untouched
   });
 
-  it("unlinking keeps the setup and frees the plan's scheduler slot", () => {
+  it("unlinking keeps the setup and frees the plan's scheduler slot", async () => {
     actions.unlinkWorkbench("cp");
     expect(wb("cp")!.plan).toBeUndefined();
     expect(wb("cp")!.repos).toEqual(["BooperNet/workbench", "BooperNet/docs"]);
     expect(plan("pl-2").workbench).toBe("");
-    expect(actions.runIssue("pl-2", 9)).toBeUndefined(); // nowhere to run
+    expect(await actions.runIssue("pl-2", "BooperNet/workbench#9")).toBeUndefined(); // nowhere to run
   });
 
   it("linking a standalone headless workbench replaces its setup and makes it the scheduler target", () => {

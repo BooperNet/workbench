@@ -8,7 +8,8 @@ per-workbench **egress gateway** with a default-deny allowlist and credential
 injection (Phases 1-2), driven by the `wb` CLI and by the phone-first
 **control plane** in [`control/`](control/README.md) (Phase 3), which runs
 `wb` behind Cloudflare Access at `workbench.boopernet.dev`. Agents ask for
-missing access, and their runs resume after your decision (Phase 4).
+missing access, and their runs resume after your decision (Phase 4). Plans
+run approved issues in order, within your Claude usage limits (Phase 5).
 
 ```text
               wb-<name>  (internal network: no route out, no external DNS)
@@ -165,6 +166,8 @@ session id and the token usage in `runs/<id>/run.json`, next to the full
 | Answer a question | `echo '{"approve":true,"option":0}' \| bin/wb decide demo rq-…` (or `"answer":"…"`; `{"approve":false}` dismisses it) |
 | Take approved access back | `bin/wb revoke demo rq-…` |
 | Clean up expired access | `bin/wb sweep` (the control plane does this every 5 s) |
+| Claude usage (newest reading) | `bin/wb usage`; `--check` gets a new one with a tiny Claude run |
+| Run an approved version of an issue | `echo '{"title":"…","body":"…"}' \| bin/wb run demo --issue '#3' --approved-stdin` (the issue isn't read from GitHub) |
 | Stop one run | `bin/wb stop demo --run <id>` |
 
 **What survives a resume.** A resume continues the same Claude session in the
@@ -176,6 +179,12 @@ told. Pushed work survives; uncommitted and unpushed work doesn't. If cloning
 fails, the resume fails and says why. Repositories approved since the last
 round are cloned next to the checkout. Every resume also tells the agent about
 decisions it hasn't seen.
+
+**Usage readings** come from Claude Code's `rate_limit_event`, which isn't
+documented and may change. A missing or odd reading counts as unknown, never as
+zero. `wb usage --check` runs Claude for one turn with no tools, volumes or
+repositories, behind its own temporary gateway (`_usage`) that only allows
+`api.anthropic.com`.
 
 **Interactive workbench** (Remote Control behind the gateway):
 
