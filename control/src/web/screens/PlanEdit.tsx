@@ -65,6 +65,10 @@ export function NewPlan() {
         <a className="back" href={href({ name: "plans" })}><Icon name="back" size={16} /> Plans</a>
         <h1>New plan</h1>
         <p className="muted small">A plan is a parent issue on GitHub with sub-issues, a GitHub Project for priority and order, and the setup its runs use.</p>
+        <Card href={href({ name: "ask-planner" })} className="callout">
+          <strong>Ask the planner</strong>
+          <span className="small muted">Describe what you want; an agent reads your repositories and proposes the issues and setup. You review and change it before anything is created.</span>
+        </Card>
       </header>
       <div className="form">
         <label className="field"><span>Title</span>

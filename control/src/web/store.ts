@@ -8,7 +8,9 @@ import type {
   PlanIssue, UnplannedIssue, WorkbenchSpec, Deployment, EgressEntry, Plan, PullRequest,
   RepoGrant, Run, RunEvent, UsageReading, Workbench, WorkbenchMode, GithubAuth,
 } from "../shared/types";
+import type { AcceptInput, ProposalView } from "../server/planner";
 import { sameContent } from "./diff";
+import { remember, type ProposalHistory } from "./proposal";
 import { shortRef } from "./format";
 import { summary } from "./grants";
 import * as mock from "./mock";
@@ -30,6 +32,12 @@ export interface State {
   repos: ManagedRepo[];
   /** Open issues per repo (loaded on demand when live). */
   openIssues: Record<string, { number: number; title: string }[]>;
+  /** Plan proposals from the planner, newest revision of each run. */
+  proposals: ProposalView[];
+  /** Revisions this page has seen, by run (the server keeps only the newest). */
+  proposalHistory: ProposalHistory;
+  /** The planner workbench's name and the repos it can read. */
+  planner: { workbench: string; exists: boolean; repos: string[] };
   /** Open GitHub Projects, loaded on demand (live only). */
   projects?: ProjectInfo[];
   /** Push notifications (live only). */
@@ -67,6 +75,9 @@ export function initialState(): State {
     unplanned: clone(mock.UNPLANNED),
     repos: clone(mock.MANAGED_REPOS),
     openIssues: clone(mock.OPEN_ISSUES),
+    proposals: clone(mock.proposals),
+    proposalHistory: remember({}, clone(mock.proposals)),
+    planner: { workbench: "planner", exists: true, repos: ["BooperNet/phone-remote", "BooperNet/docs"] },
   };
 }
 
@@ -255,6 +266,77 @@ export const actions = {
       next = startResume(next, pr.runId, comment || "Address the review comments on the PR.");
     }
     set(toast(next, `${label[0]!.toUpperCase()}${label.slice(1)} ${repo.split("/")[1]}#${number}`));
+  },
+
+  /** Start the planner on a brief. Resolves to the run's ID. */
+  startPlanner(brief: string, repos: string[]): Promise<string | undefined> {
+    const id = `r-${100 + state.runs.length + 1}`;
+    const first = brief.trim().split("\n")[0]!.slice(0, 120);
+    const run: Run = {
+      id, workbench: state.planner.workbench, repo: repos[0] ?? "", issueTitle: `Plan: ${first}`, prompt: brief, kind: "plan",
+      status: "running", startedBy: "user", started: nowIso(), model: "claude-sonnet-5-5", turns: 0,
+    };
+    const events: RunEvent[] = [
+      { t: nowIso(), type: "workbench", msg: `cloning ${repos.join(", ")} (read-only)` },
+      { t: nowIso(), type: "text", text: "Reading the repositories and the brief." },
+    ];
+    let next: State = {
+      ...state, runs: [run, ...state.runs], runEvents: { ...state.runEvents, [id]: events },
+      planner: { ...state.planner, exists: true, repos },
+    };
+    next = withAudit(next, "you", "started planner run", state.planner.workbench, `${repos.join(", ")} · brief: ${first}`);
+    set(toast(next, "Planner started"));
+    return Promise.resolve(id);
+  },
+
+  /** Ask the planner for changes. The agent stores a new revision. */
+  refineProposal(id: string, feedback: string): Promise<boolean> {
+    const p = state.proposals.find((x) => x.id === id);
+    if (!p || p.status !== "draft") return Promise.resolve(false);
+    const revised: ProposalView = {
+      ...clone(p), id: `pp-${(parseInt(p.id.slice(3), 16) + 1).toString(16).padStart(8, "0").slice(-8)}`, revision: p.revision + 1,
+      ts: nowIso(), hash: `${p.revision + 1}`.repeat(64).slice(0, 64),
+    };
+    revised.content.summary = `${p.content.summary}\n\nRevised after your feedback: ${feedback.trim().slice(0, 200)}`;
+    revised.content.issues = revised.content.issues.map((i, n) => (n === 0 ? { ...i, body: `${i.body}\n- Covers: ${feedback.trim().slice(0, 100)}` } : i));
+    let next: State = {
+      ...state, proposals: state.proposals.map((x) => (x.id === id ? revised : x)),
+      proposalHistory: remember(state.proposalHistory, [revised]),
+    };
+    next = withAudit(next, "you", "refined plan proposal", p.content.title, `${id}: ${feedback.trim().slice(0, 200)}`);
+    set(toast(next, "The planner is revising the proposal"));
+    return Promise.resolve(true);
+  },
+
+  /** Create everything accepted. Resolves to the new plan's ID. */
+  acceptProposal(id: string, input: AcceptInput): Promise<string | undefined> {
+    const p = state.proposals.find((x) => x.id === id);
+    if (!p || p.status !== "draft") return Promise.resolve(undefined);
+    const planId = actions.createPlan({
+      title: input.title, body: input.body, repo: input.repo,
+      project: "title" in input.project ? input.project.title : "Existing project",
+      workbench: input.workbench.name, newWorkbench: input.workbench.create, setup: input.setup,
+    }) as string;
+    let next: State = { ...state, proposals: state.proposals.map((x) => (x.id === id ? { ...x, status: "accepted", plan: planId } : x)) };
+    for (const h of input.hosts) next = ensureRule(next, h, "plan");
+    const made = input.credentials.filter((c) => c.value);
+    next = {
+      ...next, credentials: [...next.credentials, ...made.map((c): Credential => ({
+        name: c.name, description: c.description, envVar: c.envVar, delivery: c.delivery, hosts: c.hosts, scope: c.scope, created: nowIso(), usedBy: [],
+      }))],
+    };
+    next = withAudit(next, "you", "accepted plan proposal", input.title, `${id} revision ${input.revision}; ${input.issues.length} issues`);
+    set(next);
+    return Promise.resolve(planId);
+  },
+
+  rejectProposal(id: string): Promise<boolean> {
+    const p = state.proposals.find((x) => x.id === id);
+    if (!p || p.status !== "draft") return Promise.resolve(false);
+    let next: State = { ...state, proposals: state.proposals.map((x) => (x.id === id ? { ...x, status: "rejected" } : x)) };
+    next = withAudit(next, "you", "rejected plan proposal", p.content.title, id);
+    set(toast(next, "Proposal rejected"));
+    return Promise.resolve(true);
   },
 
   decideDeployment(id: number, approve: boolean) {
@@ -478,6 +560,8 @@ export const actions = {
 
   /** Append the next scripted event to the running run (live streaming demo). */
   tick() {
+    const planning = state.runs.find((r) => r.kind === "plan" && r.status === "running");
+    if (planning) { finishMockPlanner(planning); return; }
     const run = state.runs.find((r) => r.id === "r-104" && r.status === "running");
     if (!run) return;
     const events = state.runEvents[run.id] ?? [];
@@ -730,6 +814,30 @@ export const actions = {
 /** Mock actions answer at once, and live ones after the server does. */
 export type Maybe<T> = T | Promise<T>;
 
+/** The mock planner ends its run with a proposal, a few ticks after it starts. */
+function finishMockPlanner(run: Run): void {
+  const events = state.runEvents[run.id] ?? [];
+  if (events.length < 4) {
+    set({ ...state, runEvents: { ...state.runEvents, [run.id]: [...events, { t: nowIso(), type: "tool", name: "Read", arg: "README.md" }, { t: nowIso(), type: "tool_result", ok: true, summary: "120 lines" }] } });
+    return;
+  }
+  const pid = `pp-${(0x2b3c4d5e + state.proposals.length).toString(16).padStart(8, "0")}`;
+  const proposal: ProposalView = {
+    ...clone(mock.proposals[0]!), id: pid, run: run.id, revision: 1, ts: nowIso(), hash: pid.slice(3).repeat(8),
+  };
+  proposal.content.title = (run.prompt ?? "New plan").trim().split("\n")[0]!.slice(0, 80);
+  let next: State = {
+    ...state,
+    proposals: [proposal, ...state.proposals], proposalHistory: remember(state.proposalHistory, [proposal]),
+    runs: state.runs.map((r) => (r.id === run.id ? { ...r, status: "done", finished: nowIso(), turns: 12, detail: `PROPOSED: ${pid}` } : r)),
+    runEvents: { ...state.runEvents, [run.id]: [...events,
+      { t: nowIso(), type: "tool", name: "mcp__workbench__propose_plan", arg: proposal.content.title },
+      { t: nowIso(), type: "result", status: "done", text: `PROPOSED: ${pid}` }] },
+  };
+  next = withAudit(next, `agent:${run.workbench}`, "proposed plan", proposal.content.title, pid);
+  set(toast(next, "The planner has a proposal ready"));
+}
+
 export interface CreateInput {
   name: string; mode: WorkbenchMode; grants: RepoGrant[]; github: GithubAuth; allow: string[]; logOnly: boolean;
   credentials: { name: string; envVar: string }[];
@@ -890,9 +998,13 @@ export function schedulable(i: PlanIssue): { ok: boolean; why?: string } {
   return { ok: true };
 }
 
+/** Proposals waiting for you: not accepted or rejected yet. */
+export const openProposals = (s: State): ProposalView[] => s.proposals.filter((p) => p.status === "draft");
+
 export function inboxCount(s: State): number {
   return s.requests.filter((r) => r.state === "pending").length
     + changedIssues(s).length + s.unplanned.length
+    + openProposals(s).length
     + s.pulls.filter((p) => p.reviewState === "review-needed").length
     + s.deployments.filter((d) => d.state === "waiting").length
     + s.runs.filter((r) => r.status === "blocked").length;

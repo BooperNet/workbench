@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { RunEvent } from "../../shared/types";
+import type { Run, RunEvent } from "../../shared/types";
 import { RunPill } from "../components/status";
 import { Card, Empty, Icon, KeyVal, Meter, Section, Untrusted } from "../components/ui";
 import { clock, duration, relTime, runName, shortRepo, tokens } from "../format";
@@ -34,19 +34,32 @@ function EventRow({ e }: { e: RunEvent }) {
   }
 }
 
+/** The run's event log, kept fresh while the run is going. */
+export function RunLog({ id, status }: { id: string; status: Run["status"] }) {
+  const events = useStore((s) => s.runEvents[id] ?? []);
+  const [follow, setFollow] = useState(true);
+  const endRef = useRef<HTMLLIElement>(null);
+  useEffect(() => actions.watchRun(id), [id]);
+  useEffect(() => {
+    if (follow && status === "running") endRef.current?.scrollIntoView({ block: "end", behavior: "smooth" });
+  }, [events.length, follow, status]);
+  return (
+    <Section title="Log" action={status === "running" && (
+      <label className="row gap-s small"><input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} /> Follow</label>
+    )}>
+      <ol className="log">
+        {events.map((e, i) => <EventRow key={i} e={e} />)}
+        {status === "running" && <li className="ev ev-live" ref={endRef}><span className="ev-t" /><span><span className="live-dot" />streaming…</span></li>}
+      </ol>
+      <p className="fine">Agent output, tool calls and gateway decisions from stream-json. Text in the log was written by the agent.</p>
+    </Section>
+  );
+}
+
 export function RunDetail({ id }: { id: string }) {
   const run = useStore((s) => s.runs.find((r) => r.id === id));
   const events = useStore((s) => s.runEvents[id] ?? []);
-  const [follow, setFollow] = useState(true);
   const [answer, setAnswer] = useState("");
-  const endRef = useRef<HTMLLIElement>(null);
-  const known = !!run;
-  useEffect(() => (known ? actions.watchRun(id) : undefined), [id, known]);
-
-  useEffect(() => {
-    if (follow && run?.status === "running") endRef.current?.scrollIntoView({ block: "end", behavior: "smooth" });
-  }, [events.length, follow, run?.status]);
-
   if (!run) return <div className="screen"><Empty>Run {id} not found.</Empty></div>;
   const out = run.usage?.outputTokens ?? 0;
   const est = run.estimate;
@@ -116,15 +129,7 @@ export function RunDetail({ id }: { id: string }) {
         ]} />
       </Section>
 
-      <Section title="Log" action={run.status === "running" && (
-        <label className="row gap-s small"><input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} /> Follow</label>
-      )}>
-        <ol className="log">
-          {events.map((e, i) => <EventRow key={i} e={e} />)}
-          {run.status === "running" && <li className="ev ev-live" ref={endRef}><span className="ev-t" /><span><span className="live-dot" />streaming…</span></li>}
-        </ol>
-        <p className="fine">Agent output, tool calls and gateway decisions from stream-json. Text in the log was written by the agent.</p>
-      </Section>
+      <RunLog id={run.id} status={run.status} />
     </div>
   );
 }

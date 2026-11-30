@@ -160,6 +160,8 @@ Access email list), `wb_github_app_key`, `wb_github_client_secret`.
 | `#/workbenches/new` | Create form: mode, then a plan or standalone. Linked: the plan's setup (headless becomes the scheduler's workbench; a plan has at most one). Standalone: own setup (repos with per-repo permissions, credentials, hosts); a standalone headless one can start on an issue |
 | `#/workbenches/<name>[/runs\|/settings]` | Overview, runs; settings: linked workbenches show the plan's setup plus additions from approved requests and can unlink; standalone ones edit their host and credential checklists and can link to a plan. Gateway mode, stop/start/destroy |
 | `#/runs/<id>` | Live run log (agent text, tool calls, gateway decisions), outcome, usage against the estimate, resume |
+| `#/plans/ask[/<run>]` | Ask the planner: brief (Markdown), repos it may read, then the live run log; its questions arrive in the Inbox |
+| `#/plans/proposals/<id>` | Review a planner proposal (phone-first): summary, risks and questions as untrusted text; issues by phase (edit, drop, merge, add); the workbench setup with "Changed from plan" and reset per field; what it needs (write-only credential values or "I'll add it later", hosts you can narrow, checklists to tick); diff against the previous revision this page saw; Create plan, Ask for changes, Reject. A new proposal also shows in the Inbox and the Plans list |
 | `#/plans`, `#/plans/new` | Plans, the Unplanned list, usage; new plan: parent issue (Markdown), GitHub Project, workbench (new or existing) and its setup |
 | `#/plans/<id>`, `#/plans/<id>/settings` | Queue (priority, then position, ↑↓), new issue, description; settings: title, description, Project, setup (applied to the plan's workbench), scheduler |
 | `#/plans/<id>/issues/<owner%2Frepo%23n>` | Issue: Markdown description, approval state, diff since your last approval (title, description source, dependencies, estimate) with who changed it; approve / revert / edit; run now |
@@ -229,6 +231,8 @@ Below 900 px there's a bottom tab bar; above it, a sidebar.
 - `src/web/mock.ts`: mock data, timestamps relative to page load.
 - `src/web/screens/`, `src/web/components/`: React 19, no router or UI
   library; hash routing in `router.ts`.
+
+The pure parts of proposal review (draft, changed-from-plan, drop/merge, revision diff, checks before Create) are in `src/web/proposal.ts`, tested in `test/proposal.test.ts`.
 
 ## Planner API
 

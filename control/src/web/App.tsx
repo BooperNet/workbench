@@ -7,6 +7,7 @@ import { Inbox } from "./screens/Inbox";
 import { LoginConsole } from "./screens/LoginConsole";
 import { IssueDetail } from "./screens/Issue";
 import { NewPlan, PlanSettings } from "./screens/PlanEdit";
+import { AskPlanner, ProposalReview } from "./screens/Proposals";
 import { PlanDetail, PlanList, Unplanned } from "./screens/Plans";
 import { RunDetail } from "./screens/RunDetail";
 import { NewWorkbench, WorkbenchDetail, WorkbenchList } from "./screens/Workbenches";
@@ -24,7 +25,7 @@ const NAV = [
 function section(r: Route): (typeof NAV)[number]["key"] {
   switch (r.name) {
     case "inbox": return "inbox";
-    case "plans": case "plan": case "issue": case "unplanned": case "new-plan": case "plan-settings": return "plans";
+    case "plans": case "plan": case "issue": case "unplanned": case "new-plan": case "plan-settings": case "ask-planner": case "proposal": return "plans";
     case "activity": return "activity";
     case "access": case "credential": return "access";
     default: return "workbenches";
@@ -43,6 +44,8 @@ function Screen({ route }: { route: Route }) {
     case "issue": return <IssueDetail key={`${route.plan} ${route.ref}`} planId={route.plan} issueRef={route.ref} />;
     case "unplanned": return <Unplanned />;
     case "new-plan": return <NewPlan />;
+    case "ask-planner": return <AskPlanner key={route.run ?? "new"} run={route.run} />;
+    case "proposal": return <ProposalReview key={route.id} id={route.id} />;
     case "plan-settings": return <PlanSettings key={route.id} id={route.id} />;
     case "activity": return <Activity tab={route.tab} />;
     case "console": return <LoginConsole key={route.wb} wb={route.wb} />;

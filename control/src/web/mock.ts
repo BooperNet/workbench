@@ -1,5 +1,6 @@
 // Mock data for the UI mockup. Timestamps are relative to page load so the
 // screens always look current.
+import type { ProposalView } from "../server/planner";
 import type {
   AgentRequest, AuditEntry, Credential, Deployment, EgressEntry, IssueContent, ManagedRepo, NetworkRule, Plan, PlanIssue, PullRequest,
   RepoGrant, Run, RunEvent, UnplannedIssue, UsageReading, Workbench,
@@ -96,6 +97,11 @@ export const OPEN_ISSUES: Record<string, { number: number; title: string }[]> = 
 
 export const workbenches: Workbench[] = [
   {
+    name: "planner", mode: "headless", role: "planner", state: "idle", repos: ["BooperNet/phone-remote", "BooperNet/docs"], github: "app",
+    grants: [g("BooperNet/phone-remote", R), g("BooperNet/docs", R)], credentials: [],
+    gateway: "running", memoryMb: 1024, created: ago(60 * 2), logOnly: false, allow: [],
+  },
+  {
     name: "remote", mode: "headless", plan: "pl-1", state: "running", repos: ["BooperNet/phone-remote"],
     grants: [g("BooperNet/phone-remote", W)],
     credentials: [{ name: "sentry", envVar: "SENTRY_AUTH_TOKEN", addedBy: "user" }],
@@ -126,6 +132,11 @@ export const workbenches: Workbench[] = [
 ];
 
 export const runs: Run[] = [
+  {
+    id: "r-105", workbench: "planner", repo: "BooperNet/phone-remote", issueTitle: "Plan: add a settings page with a dark-mode switch and a stored theme",
+    kind: "plan", status: "done", startedBy: "user", started: ago(9), finished: ago(4), model: "claude-sonnet-5-5", turns: 19,
+    detail: "PROPOSED: pp-1a2b3c4d",
+  },
   {
     id: "r-104", workbench: "remote", repo: "BooperNet/phone-remote", issue: 14,
     issueTitle: "Show connection latency in the header", kind: "issue", status: "running",
@@ -167,6 +178,15 @@ export const runs: Run[] = [
 
 const t = (min: number) => ago(min);
 export const runEvents: Record<string, RunEvent[]> = {
+  "r-105": [
+    { t: t(9), type: "workbench", msg: "cloning BooperNet/phone-remote (read-only)" },
+    { t: t(9), type: "workbench", msg: "starting claude" },
+    { t: t(8.5), type: "text", text: "Reading the web client's layout and how settings are stored today." },
+    { t: t(8), type: "tool", name: "Grep", arg: "localStorage|theme" },
+    { t: t(7), type: "tool_result", ok: true, summary: "2 matches in src/web/main.ts" },
+    { t: t(5), type: "tool", name: "mcp__workbench__propose_plan", arg: "Settings page with dark mode" },
+    { t: t(4), type: "result", status: "done", text: "PROPOSED: pp-1a2b3c4d" },
+  ],
   "r-104": [
     { t: t(6), type: "workbench", msg: "cloning BooperNet/phone-remote" },
     { t: t(6), type: "workbench", msg: "reading issue BooperNet/phone-remote#14" },
@@ -431,3 +451,38 @@ export const audit: AuditEntry[] = [
   { ts: ago(60 * 4 - 2), actor: "you", action: "approved egress", target: "cdn.jsdelivr.net for remote", detail: "expires in 24h" },
   { ts: ago(60 * 26), actor: "you", action: "created workbench", target: "remote" },
 ];
+
+export const PROPOSAL_ID = "pp-1a2b3c4d";
+
+/** The planner's draft for the mock run r-105: every kind of "needs" is in it. */
+export const proposals: ProposalView[] = [{
+  id: PROPOSAL_ID, revision: 1, run: "r-105", status: "draft", hash: "a".repeat(64), ts: ago(4),
+  content: {
+    title: "Settings page with dark mode",
+    summary: "Add a settings page to the phone remote with a dark-mode switch. The theme is stored on the device and applied before first paint. Sentry gets the theme as a tag so crashes can be grouped.",
+    issues: [
+      { key: "a", phase: "Foundation", title: "Store the theme on the device", repo: "BooperNet/phone-remote", priority: "P0", estimateTokens: 30_000, dependsOn: [],
+        body: "Keep the chosen theme (`light`, `dark`, `system`) in localStorage and expose `getTheme()` / `setTheme()` in `src/web/theme.ts`.\n\n- Default is `system`\n- Tests for both functions" },
+      { key: "b", phase: "Foundation", title: "Apply the theme before first paint", repo: "BooperNet/phone-remote", priority: "P1", estimateTokens: 20_000, dependsOn: ["a"],
+        body: "Set `data-theme` on `<html>` from an inline script so there is no flash. CSS variables for both themes." },
+      { key: "c", phase: "Page", title: "Settings page with a theme switch", repo: "BooperNet/phone-remote", priority: "P1", estimateTokens: 45_000, dependsOn: ["a", "b"],
+        body: "A `#/settings` route with a three-way switch (Light, Dark, System). Works at 375 px." },
+      { key: "d", phase: "Page", title: "Tag Sentry events with the theme", repo: "BooperNet/phone-remote", priority: "P2", estimateTokens: 15_000, dependsOn: ["a"],
+        body: "Call `Sentry.setTag(\"theme\", getTheme())` on start and whenever it changes." },
+    ],
+    workbench: {
+      grants: [g("BooperNet/phone-remote", W)], hosts: ["o123.ingest.sentry.io"],
+      credentials: [{ name: "sentry-write", envVar: "SENTRY_AUTH_TOKEN" }, { name: "sentry", envVar: "SENTRY_DSN" }],
+      variables: [{ name: "SENTRY_ENV", value: "development" }], logOnly: false,
+    },
+    needs: {
+      credentials: [{ name: "sentry-write", description: "Upload source maps", hosts: ["sentry.io"], scope: "project:releases",
+        delivery: "injected", reason: "Source maps must be uploaded for readable stack traces." }],
+      hosts: [{ host: "*.ingest.sentry.io", reason: "Send test events to the Sentry ingest endpoint." }],
+      manual: [{ text: "Create the Sentry project “phone-remote”", reason: "The agent can't create projects." }],
+      outside: [{ text: "Enable Pages for the docs repo", reason: "The settings page is documented there." }],
+    },
+    risks: ["The inline script runs before the CSP is applied; check the policy if one is added later."],
+    questions: ["Should the choice sync between devices, or stay on this one?"],
+  },
+}];

@@ -5,6 +5,8 @@
 // `?mock` in the URL keeps the mockup.
 import type { AgentRequest, AuditEntry, Credential, EgressEntry, IssueContent, ManagedRepo, NetworkRule, NotifyInfo, Plan, ProjectInfo, PullRequest, UsageReading, Run, RunEvent, Workbench, WorkbenchSpec } from "../shared/types";
 import type { PlanView, UnplannedView, UsageView } from "../server/plan-ops";
+import type { AcceptInput, ProposalView } from "../server/planner";
+import { remember } from "./proposal";
 import { quotaNeed, readingProblem, WINDOWS } from "../server/schedule-usage";
 import { actions, queueOrder, getState, setState, toast, type CreateInput, type State } from "./store";
 
@@ -24,6 +26,8 @@ interface Snapshot {
   plans: PlanView[];
   unplanned: UnplannedView[];
   usage: UsageView;
+  proposals: ProposalView[];
+  planner: { workbench: string; exists: boolean; repos: string[] };
   errors: string[];
 }
 
@@ -95,6 +99,9 @@ function apply(snap: Snapshot): void {
     pulls: snap.pulls,
     egress: snap.egress,
     audit: snap.audit,
+    proposals: snap.proposals,
+    proposalHistory: remember(s.proposalHistory, snap.proposals),
+    planner: snap.planner,
     // Not live yet (later phases).
     deployments: [],
   }));
@@ -377,6 +384,22 @@ const liveActions: Partial<typeof actions> = {
   },
   triageDismiss(repo, number, hash) {
     void act("Closing…", () => api("POST", "/api/unplanned/dismiss", { ref: `${repo}#${number}`, hash }), () => "Closed as not planned");
+  },
+  async startPlanner(brief, repos) {
+    const r = await act("Starting the planner…", () => api<Run>("POST", "/api/planner/runs", { brief, repos }), () => "Planner started");
+    return r?.id;
+  },
+  async refineProposal(id, feedback) {
+    return !!(await act("Asking for changes…", () => api("POST", `/api/planner/proposals/${enc(id)}/refine`, { feedback }),
+      () => "The planner is revising the proposal"));
+  },
+  async acceptProposal(id, input: AcceptInput) {
+    const r = await act("Creating the plan…", () => api<{ plan: string }>("POST", `/api/planner/proposals/${enc(id)}/accept`, input),
+      () => `Plan created: ${input.title}`);
+    return r?.plan;
+  },
+  async rejectProposal(id) {
+    return !!(await act("Rejecting…", () => api("POST", `/api/planner/proposals/${enc(id)}/reject`, {}), () => "Proposal rejected"));
   },
   decideDeployment: notLive("Deployments (Phase 6)"),
   completeLogin: notLive("Interactive workbenches (Phase 6)"),

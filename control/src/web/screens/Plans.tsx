@@ -4,7 +4,8 @@ import { IssuePill } from "../components/status";
 import { Card, Empty, Icon, Meter, Pill, Section, Segmented, Sheet, Untrusted } from "../components/ui";
 import { hiddenCount, relTime, shortRef, shortRepo, showHidden, tokens } from "../format";
 import { go, href } from "../router";
-import { actions, approvalOf, isClosed, queueOrder, quotaCheck, schedulable, useStore } from "../store";
+import { actions, approvalOf, isClosed, openProposals, queueOrder, quotaCheck, schedulable, useStore } from "../store";
+import { ProposalCard } from "./Proposals";
 import { Markdown } from "../components/Markdown";
 import { actorLabel, ApprovalPill, IssueForm } from "./Issue";
 
@@ -93,6 +94,7 @@ export function PlanList() {
   const plans = useStore((s) => s.plans);
   const usage = useStore((s) => s.usage);
   const unplanned = useStore((s) => s.unplanned.length);
+  const proposals = useStore(openProposals);
   return (
     <div className="screen">
       <header className="screen-head row between">
@@ -102,6 +104,7 @@ export function PlanList() {
         </div>
         <a className="btn primary" href={href({ name: "new-plan" })}><Icon name="plus" size={16} /> New</a>
       </header>
+      {proposals.map((p) => <ProposalCard key={p.id} p={p} />)}
       {unplanned > 0 && (
         <Card href={href({ name: "unplanned" })} className="callout">
           <div className="row between gap-s"><strong>Unplanned issues</strong><span className="count">{unplanned}</span></div>

@@ -5,7 +5,8 @@ import { Card, Empty, Icon, Pill, Section, Segmented, Sheet, Untrusted } from ".
 import { envValue, variableError } from "../credentials";
 import { relTime, runRef, shortRef, shortRepo, showHidden, validHost, withinPattern } from "../format";
 import { href } from "../router";
-import { actions, changedIssues, EXPIRY_LABEL, useStore } from "../store";
+import { actions, changedIssues, EXPIRY_LABEL, openProposals, useStore } from "../store";
+import { ProposalCard } from "./Proposals";
 import { actorLabel } from "./Issue";
 
 /** Requests that touch something the plan keeps out of scope get a warning. */
@@ -361,9 +362,10 @@ export function Inbox() {
   const deployments = useStore((s) => s.deployments.filter((d) => d.state === "waiting"));
   const changed = useStore(changedIssues);
   const unplanned = useStore((s) => s.unplanned);
+  const proposals = useStore(openProposals);
   const pending = requests.filter((r) => r.state === "pending");
   const decided = requests.filter((r) => r.state !== "pending");
-  const total = pending.length + blocked.length + pulls.length + deployments.length + changed.length + unplanned.length;
+  const total = pending.length + blocked.length + pulls.length + deployments.length + changed.length + unplanned.length + proposals.length;
   const [showHistory, setShowHistory] = useState(false);
   const live = useStore((s) => s.live);
 
@@ -384,6 +386,11 @@ export function Inbox() {
       {pending.length > 0 && (
         <Section title="Agent requests" count={pending.length}>
           {pending.map((r) => (r.kind === "question" ? <QuestionCard key={r.id} r={r} /> : <RequestCard key={r.id} r={r} />))}
+        </Section>
+      )}
+      {proposals.length > 0 && (
+        <Section title="Plan proposals" count={proposals.length}>
+          {proposals.map((p) => <ProposalCard key={p.id} p={p} />)}
         </Section>
       )}
       {blocked.length > 0 && (

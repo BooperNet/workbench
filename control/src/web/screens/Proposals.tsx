@@ -1,0 +1,474 @@
+import { useEffect, useMemo, useState } from "react";
+import type { Run, WorkbenchSpec } from "../../shared/types";
+import type { ProposalView } from "../../server/planner";
+import { TextDiff } from "../components/Diff";
+import { Markdown, MarkdownEditor } from "../components/Markdown";
+import { SetupEditor } from "../components/SetupEditor";
+import { RunPill } from "../components/status";
+import { Card, Empty, Icon, Pill, Section, Segmented, Sheet, Untrusted } from "../components/ui";
+import { narrowings, relTime, shortRepo, showHidden, tokens } from "../format";
+import {
+  addIssue, buildAccept, changedFields, checklist, diffRevisions, draftFromProposal, dropIssue, FIELD_LABEL, groupByPhase, mergeIssue,
+  PRIORITIES, previousRevision, problems, resetField, setNeededHost, proposedSetup, type Draft, type DraftIssue, type Priority,
+} from "../proposal";
+import { go, href } from "../router";
+import { actions, isLive, useStore } from "../store";
+import { RunLog } from "./RunDetail";
+import { specOf } from "./PlanEdit";
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** A proposal's list entry: used in the Plans list and the Inbox. */
+export function ProposalCard({ p }: { p: ProposalView }) {
+  return (
+    <Card href={href({ name: "proposal", id: p.id })} className="callout">
+      <div className="row between gap-s">
+        <strong>{showHidden(p.content.title)}</strong>
+        <Pill tone="accent">revision {p.revision}</Pill>
+      </div>
+      <span className="small muted">
+        Plan proposal from the planner · {plural(p.content.issues.length, "issue")} · {relTime(p.ts)}. Review it, change what you like, then create the plan.
+      </span>
+    </Card>
+  );
+}
+
+// --- Ask the planner ------------------------------------------------------------
+
+export function AskPlanner({ run: runId }: { run?: string }) {
+  const run = useStore((s) => s.runs.find((r) => r.id === runId));
+  if (runId) return run ? <PlannerRun run={run} /> : <div className="screen"><Empty>Run {runId} not found.</Empty></div>;
+  return <BriefForm />;
+}
+
+function BriefForm() {
+  const repos = useStore((s) => s.repos.filter((m) => !m.excluded));
+  const planner = useStore((s) => s.planner);
+  const [brief, setBrief] = useState("");
+  const [picked, setPicked] = useState<string[]>(() => planner.repos.filter((r) => repos.some((m) => m.repo === r)));
+  const [busy, setBusy] = useState(false);
+  const ok = brief.trim().length > 0 && picked.length > 0;
+  return (
+    <div className="screen">
+      <header className="screen-head">
+        <a className="back" href={href({ name: "new-plan" })}><Icon name="back" size={16} /> New plan</a>
+        <h1>Ask the planner</h1>
+        <p className="muted small">Describe what you want. The planner reads the repositories you pick (read-only) and proposes a plan. Nothing is created until you accept it.</p>
+      </header>
+      <div className="form">
+        <div className="field"><span>Brief</span>
+          <MarkdownEditor value={brief} onChange={setBrief} label="Brief" rows={8} />
+          <small className="muted">What you want, what matters, what to leave alone. Don't include secrets.</small></div>
+        <fieldset className="field">
+          <span>Repositories to read</span>
+          <ul className="repos">
+            {repos.map((m) => (
+              <li key={m.repo} className={`repo-row${picked.includes(m.repo) ? " on" : ""}`}>
+                <label className="repo-head">
+                  <input type="checkbox" checked={picked.includes(m.repo)}
+                    onChange={(e) => setPicked((p) => (e.target.checked ? [...p, m.repo] : p.filter((x) => x !== m.repo)))} />
+                  <div className="grow">
+                    <span className="mono repo-name">{shortRepo(m.repo)}</span>
+                    <div className="tiny muted">{m.description}</div>
+                  </div>
+                </label>
+              </li>
+            ))}
+            {repos.length === 0 && <li className="muted small">No repositories: the GitHub App isn't installed on any yet.</li>}
+          </ul>
+        </fieldset>
+        <p className="fine">The planner workbench can only read these. Questions it asks show up in your Inbox.</p>
+        <div className="actions">
+          <a className="btn" href={href({ name: "new-plan" })}>Cancel</a>
+          <button className="btn primary" disabled={!ok || busy} onClick={async () => {
+            setBusy(true);
+            const id = await actions.startPlanner(brief.trim(), picked);
+            setBusy(false);
+            if (id) go({ name: "ask-planner", run: id });
+          }}>{busy ? "Starting…" : "Start the planner"}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PlannerRun({ run }: { run: Run }) {
+  const proposal = useStore((s) => s.proposals.find((p) => p.run === run.id));
+  const questions = useStore((s) => s.requests.filter((r) => r.state === "pending" && r.runId === run.id && r.kind === "question").length);
+  return (
+    <div className="screen">
+      <header className="screen-head">
+        <a className="back" href={href({ name: "plans" })}><Icon name="back" size={16} /> Plans</a>
+        <div className="row between gap-s wrap">
+          <h1 className="run-title">The planner</h1>
+          <RunPill status={run.status} />
+        </div>
+        <p className="muted small">Run {run.id} · started {relTime(run.started)} · <a href={href({ name: "run", id: run.id })}>run details</a></p>
+      </header>
+      {run.prompt && <Section title="Brief"><Markdown source={run.prompt} /></Section>}
+      {questions > 0 && (
+        <Card className="callout" href={href({ name: "inbox" })}>
+          <strong>The planner asked {plural(questions, "question")}</strong>
+          <span className="small muted">Answer in your Inbox; the run goes on afterwards.</span>
+        </Card>
+      )}
+      {proposal && <ProposalCard p={proposal} />}
+      {!proposal && run.status === "done" && <p className="small muted">The run ended without a proposal.</p>}
+      {run.status === "failed" && run.detail && <p className="small error">{run.detail}</p>}
+      <RunLog id={run.id} status={run.status} />
+    </div>
+  );
+}
+
+// --- Review ---------------------------------------------------------------------
+
+export function ProposalReview({ id }: { id: string }) {
+  const p = useStore((s) => s.proposals.find((x) => x.id === id));
+  const newer = useStore((s) => {
+    if (s.proposals.some((x) => x.id === id)) return undefined;
+    const run = Object.values(s.proposalHistory).find((h) => h.some((x) => x.id === id))?.[0]?.run;
+    return s.proposals.find((x) => x.run === run);
+  });
+  if (!p) {
+    return (
+      <div className="screen">
+        <header className="screen-head"><a className="back" href={href({ name: "plans" })}><Icon name="back" size={16} /> Plans</a></header>
+        {newer
+          ? <Card className="callout" href={href({ name: "proposal", id: newer.id })}><strong>The planner revised this proposal</strong><span className="small muted">Open revision {newer.revision}.</span></Card>
+          : <Empty>Proposal not found.</Empty>}
+      </div>
+    );
+  }
+  return <Review p={p} />;
+}
+
+function Review({ p }: { p: ProposalView }) {
+  const managed = useStore((s) => s.repos);
+  const stored = useStore((s) => s.credentials.map((c) => c.name));
+  const wbs = useStore((s) => s.workbenches);
+  const history = useStore((s) => s.proposalHistory);
+  const projects = useStore((s) => (s.live ? (s.projects ?? []).map((x) => ({ id: x.id, title: x.title })) : []));
+  const live = isLive();
+  useEffect(() => { if (live) actions.loadProjects(); }, [live]);
+
+  const repos = useMemo(() => managed.filter((m) => !m.excluded).map((m) => m.repo), [managed]);
+  const [d, setD] = useState<Draft>(() => draftFromProposal(p, { repos, stored }));
+  const set = (patch: Partial<Draft>) => setD((x) => ({ ...x, ...patch }));
+  const proposedSpec = useMemo(() => proposedSetup(p.content), [p]);
+  const free = wbs.filter((w) => w.mode === "headless" && !w.plan && w.role !== "planner").map((w) => w.name);
+  const ctx = { repos, stored, workbenches: wbs.map((w) => w.name), free };
+  const issues = problems(p, d, ctx);
+  const [saving, setSaving] = useState(false);
+  const [asking, setAsking] = useState(false);
+  const [rejecting, setRejecting] = useState(false);
+  const open = p.status === "draft" && !p.accepting;
+  const prev = previousRevision(history, p);
+  const content = p.content;
+
+  return (
+    <div className="screen proposal">
+      <header className="screen-head">
+        <a className="back" href={href({ name: "plans" })}><Icon name="back" size={16} /> Plans</a>
+        <div className="row between gap-s wrap">
+          <h1>{showHidden(content.title)}</h1>
+          <Pill tone={p.status === "accepted" ? "ok" : p.status === "rejected" ? "neutral" : "accent"}>
+            {p.status === "draft" ? `revision ${p.revision}` : p.status}
+          </Pill>
+        </div>
+        <p className="muted small">Plan proposal from the planner · {relTime(p.ts)} · <a href={href({ name: "run", id: p.run })}>run {p.run}</a></p>
+      </header>
+
+      {p.status === "accepted" && p.plan && <Card className="outcome ok"><a href={href({ name: "plan", id: p.plan })}>Open the plan</a></Card>}
+      {p.status === "rejected" && <p className="small muted">You rejected this proposal.</p>}
+      {p.accepting && (
+        <p className="warn-line"><Icon name="alert" size={14} /> Creating this plan started but didn't finish. Open it again with the same choices and press Create plan to continue; values for credentials have to be typed again.</p>
+      )}
+
+      <Section title="What the planner says">
+        <Untrusted label="Summary">{content.summary}</Untrusted>
+        {content.risks.length > 0 && <Untrusted label="Risks">{content.risks.map((r) => `• ${r}`).join("\n")}</Untrusted>}
+        {content.questions.length > 0 && <Untrusted label="Open questions">{content.questions.map((r) => `• ${r}`).join("\n")}</Untrusted>}
+        <p className="fine">Written by the agent from what it read in your repositories. It can't give access to anything: only what you tick, type and create below does.</p>
+      </Section>
+
+      {prev && <Revisions prev={prev} p={p} />}
+
+      <fieldset className="review-body" disabled={!open}>
+        <Section title="Plan">
+          <div className="form">
+            <label className="field"><span>Title</span>
+              <input value={d.title} onChange={(e) => set({ title: e.target.value })} /></label>
+            <label className="field"><span>Parent issue in</span>
+              <select value={d.repo} onChange={(e) => set({ repo: e.target.value })}>{repos.map((r) => <option key={r}>{r}</option>)}</select></label>
+            <div className="field"><span>Description (the parent issue's body)</span>
+              <MarkdownEditor value={d.body} onChange={(body) => set({ body })} label="Plan description" rows={6} />
+              <small className="muted">Starts as the planner's summary; this text is yours once you edit it.</small></div>
+            <div className="field">
+              <span>GitHub Project</span>
+              <Segmented label="Project" value={d.project.mode} onChange={(mode) => set({ project: { ...d.project, mode } })}
+                options={[{ value: "new", label: "New project" }, { value: "existing", label: "Existing" }]} />
+              {d.project.mode === "new"
+                ? <input value={d.project.title} onChange={(e) => set({ project: { ...d.project, title: e.target.value } })} placeholder={d.title || "Project name"} aria-label="Project name" />
+                : <select value={d.project.id} onChange={(e) => set({ project: { ...d.project, id: e.target.value } })} aria-label="Existing project">
+                    <option value="">Pick a Project…</option>
+                    {projects.map((x) => <option key={x.id} value={x.id}>{x.title}</option>)}</select>}
+            </div>
+          </div>
+        </Section>
+
+        <Section title="Issues" count={d.issues.length} action={<button type="button" className="btn" onClick={() => set({ issues: addIssue(d.issues, d.repo) })}><Icon name="plus" size={14} /> Add</button>}>
+          {groupByPhase(d.issues).map((g) => (
+            <div key={g.phase || "none"} className="phase">
+              <h3 className="phase-h">{g.phase ? <>{g.phase}</> : "No phase"}</h3>
+              {g.issues.map((i) => (
+                <IssueEditor key={i.key} issue={i} all={d.issues} repos={repos}
+                  onChange={(next) => set({ issues: d.issues.map((x) => (x.key === i.key ? next : x)) })}
+                  onDrop={() => set({ issues: dropIssue(d.issues, i.key) })}
+                  onMerge={(into) => set({ issues: mergeIssue(d.issues, i.key, into) })} />
+              ))}
+              <button type="button" className="btn" onClick={() => set({ issues: addIssue(d.issues, d.repo, g.phase) })}><Icon name="plus" size={14} /> Add to {g.phase || "no phase"}</button>
+            </div>
+          ))}
+          {d.issues.length === 0 && <Empty>No issues left. Add one, or reject the proposal.</Empty>}
+          <p className="fine">Dropping an issue removes the dependencies on it. Merging adds its text and estimate to the other issue and moves what depended on it there.</p>
+        </Section>
+
+        <Section title="Workbench">
+          <div className="form">
+            <div className="field">
+              <Segmented label="Workbench" value={d.workbench.create ? "new" : "existing"} onChange={(v) => {
+                if (v === "new") set({ workbench: { name: slugOf(d.title), create: true } });
+                else set({ workbench: { name: free[0] ?? "", create: false } });
+              }} options={[{ value: "new", label: "New workbench" }, { value: "existing", label: "Existing" }]} />
+              {d.workbench.create
+                ? <input className="mono" value={d.workbench.name} onChange={(e) => set({ workbench: { name: e.target.value.toLowerCase(), create: true } })} aria-label="Workbench name" autoCapitalize="off" />
+                : <select value={d.workbench.name} onChange={(e) => set({ workbench: { name: e.target.value, create: false } })} aria-label="Existing workbench">
+                    {free.map((n) => <option key={n}>{n}</option>)}</select>}
+              <small className="muted">Every issue runs here, each run in a fresh container.{!d.workbench.create && " Its setup is replaced by the one below."}</small>
+              {!d.workbench.create && free.length > 0 && (
+                <button type="button" className="link tiny" onClick={() => set({ spec: specOf(wbs.find((w) => w.name === d.workbench.name)) })}>Start from this workbench's current setup</button>
+              )}
+            </div>
+          </div>
+          <ChangedFromPlan proposed={proposedSpec} spec={d.spec} onReset={(f) => set({ spec: resetField(proposedSpec, d.spec, f) })} />
+          <SetupEditor spec={d.spec} setSpec={(f) => setD((x) => ({ ...x, spec: f(x.spec) }))} recommended={proposedSpec} />
+        </Section>
+
+        <Needs p={p} d={d} setD={setD} />
+      </fieldset>
+
+      {open && (
+        <div className="review-actions">
+          {issues.length > 0 && (
+            <details className="problems" open={issues.length === 1}>
+              <summary className="small warn-text">{plural(issues.length, "thing")} to fix before you can create the plan</summary>
+              <ul className="plain tiny">{issues.map((x) => <li key={x}>{x}</li>)}</ul>
+            </details>
+          )}
+          <div className="actions">
+            <button className="btn danger" onClick={() => setRejecting(true)}>Reject</button>
+            <button className="btn" onClick={() => setAsking(true)}>Ask for changes</button>
+            <button className="btn primary" disabled={issues.length > 0 || saving} onClick={async () => {
+              setSaving(true);
+              const plan = await actions.acceptProposal(p.id, buildAccept(p, d));
+              setSaving(false);
+              if (plan) go({ name: "plan", id: plan });
+            }}>{saving ? "Creating…" : "Create plan"}</button>
+          </div>
+          <p className="fine">Creates the Project, the parent issue and sub-issues as you, the plan with every issue approved, the hosts and credentials you chose, and the workbench.</p>
+        </div>
+      )}
+
+      <FeedbackSheet open={asking} onClose={() => setAsking(false)} onSend={async (text) => {
+        if (await actions.refineProposal(p.id, text)) go({ name: "ask-planner", run: p.run });
+      }} />
+      <Sheet open={rejecting} title="Reject this proposal?" onClose={() => setRejecting(false)}>
+        <p className="small">Nothing was created, so nothing is undone. The proposal stays in the list as rejected.</p>
+        <div className="actions">
+          <button className="btn" onClick={() => setRejecting(false)}>Keep it</button>
+          <button className="btn danger" onClick={async () => { if (await actions.rejectProposal(p.id)) go({ name: "plans" }); }}>Reject</button>
+        </div>
+      </Sheet>
+    </div>
+  );
+}
+
+const slugOf = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 20).replace(/-+$/, "");
+
+function ChangedFromPlan({ proposed, spec, onReset }: { proposed: WorkbenchSpec; spec: WorkbenchSpec; onReset: (f: ReturnType<typeof changedFields>[number]) => void }) {
+  const fields = changedFields(proposed, spec);
+  if (fields.length === 0) return <p className="small muted">The setup is as the planner proposed.</p>;
+  return (
+    <Card className="changed-from">
+      <strong className="small">Changed from plan</strong>
+      <ul className="plain">
+        {fields.map((f) => (
+          <li key={f} className="row between gap-s">
+            <span className="small">{FIELD_LABEL[f]}</span>
+            <button type="button" className="link tiny" onClick={() => onReset(f)}>Reset to the plan's</button>
+          </li>
+        ))}
+      </ul>
+    </Card>
+  );
+}
+
+function IssueEditor({ issue: i, all, repos, onChange, onDrop, onMerge }: {
+  issue: DraftIssue; all: DraftIssue[]; repos: string[];
+  onChange: (i: DraftIssue) => void; onDrop: () => void; onMerge: (into: string) => void;
+}) {
+  const others = all.filter((x) => x.key !== i.key);
+  const [mergeInto, setMergeInto] = useState("");
+  return (
+    <Card className="draft-issue">
+      <div className="form">
+        <label className="field"><span>Title</span>
+          <input value={i.title} onChange={(e) => onChange({ ...i, title: e.target.value })} /></label>
+        <details>
+          <summary className="small">Description{i.body ? "" : " (empty)"}</summary>
+          <MarkdownEditor value={i.body} onChange={(body) => onChange({ ...i, body })} label={`Description of ${i.title || i.key}`} rows={8} />
+        </details>
+        <div className="field"><span>Priority</span>
+          <Segmented<Priority> label="Priority" value={i.priority} onChange={(priority) => onChange({ ...i, priority })}
+            options={PRIORITIES.map((x) => ({ value: x, label: x }))} /></div>
+        <div className="row gap-s wrap">
+          <label className="field grow"><span>Estimate (output tokens)</span>
+            <input inputMode="numeric" value={i.estimate || ""} onChange={(e) => onChange({ ...i, estimate: Number(e.target.value.replace(/[^0-9]/g, "")) })} />
+            <small className="muted">{tokens(i.estimate)}</small></label>
+          <label className="field grow"><span>Repository</span>
+            <select value={i.repo} onChange={(e) => onChange({ ...i, repo: e.target.value })}>
+              {!repos.includes(i.repo) && <option>{i.repo}</option>}
+              {repos.map((r) => <option key={r}>{r}</option>)}</select></label>
+        </div>
+        <details>
+          <summary className="small">Depends on ({i.dependsOn.length})</summary>
+          <ul className="plain deps">
+            {others.length === 0 && <li className="muted small">No other issues.</li>}
+            {others.map((o) => (
+              <li key={o.key}><label className="row gap-s">
+                <input type="checkbox" checked={i.dependsOn.includes(o.key)}
+                  onChange={(e) => onChange({ ...i, dependsOn: e.target.checked ? [...i.dependsOn, o.key] : i.dependsOn.filter((k) => k !== o.key) })} />
+                <span className="small">{o.title || o.key}</span></label></li>
+            ))}
+          </ul>
+        </details>
+        <div className="row gap-s wrap">
+          <button type="button" className="btn danger" onClick={onDrop}>Drop</button>
+          {others.length > 0 && (
+            <>
+              <select value={mergeInto} onChange={(e) => setMergeInto(e.target.value)} aria-label={`Merge ${i.title || i.key} into`}>
+                <option value="">Merge into…</option>
+                {others.map((o) => <option key={o.key} value={o.key}>{o.title || o.key}</option>)}
+              </select>
+              <button type="button" className="btn" disabled={!mergeInto} onClick={() => onMerge(mergeInto)}>Merge</button>
+            </>
+          )}
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function Needs({ p, d, setD }: { p: ProposalView; d: Draft; setD: (f: (d: Draft) => Draft) => void }) {
+  const c = p.content.needs;
+  const items = checklist(p.content);
+  if (!c.credentials.length && !c.hosts.length && !items.length) return null;
+  const tick = (id: string, on: boolean) => setD((x) => ({ ...x, ticked: on ? [...x.ticked, id] : x.ticked.filter((t) => t !== id) }));
+  return (
+    <Section title="What the plan needs">
+      {c.credentials.map((n) => {
+        const choice = d.credentials[n.name];
+        return (
+          <Card key={n.name} className="need">
+            <div className="row between gap-s wrap"><strong className="mono">{n.name}</strong><Pill tone={n.delivery === "exposed" ? "warn" : "neutral"}>{n.delivery}</Pill></div>
+            <Untrusted label="Scope it asked for">{n.scope}</Untrusted>
+            <Untrusted label="Why">{n.reason}</Untrusted>
+            <p className="tiny muted">Used on {n.hosts.join(", ") || "no hosts"}. {n.delivery === "injected" ? "The workbench only sees a placeholder." : "The agent can read the real value."}</p>
+            {!choice ? <p className="small ok-text"><Icon name="check" size={13} /> Already stored; it's attached to the workbench.</p> : (
+              <>
+                <label className="field"><span>Value (write-only, never shown again)</span>
+                  <input type="password" autoComplete="off" spellCheck={false} disabled={choice.later} value={choice.value}
+                    onChange={(e) => setD((x) => ({ ...x, credentials: { ...x.credentials, [n.name]: { ...choice, value: e.target.value } } }))} /></label>
+                <label className="row gap-s small"><input type="checkbox" checked={choice.later}
+                  onChange={(e) => setD((x) => ({ ...x, credentials: { ...x.credentials, [n.name]: { value: "", later: e.target.checked } } }))} /> I'll add it later</label>
+                {choice.later && <p className="tiny muted">It stays out of the workbench's setup until you store it under Access → Credentials and attach it.</p>}
+              </>
+            )}
+          </Card>
+        );
+      })}
+
+      {c.hosts.length > 0 && d.hosts.map((h, n) => (
+        <Card key={n} className="need">
+          <label className="row gap-s"><input type="checkbox" checked={h.on} onChange={(e) => setD((x) => setNeededHost(x, n, { on: e.target.checked }))} />
+            <span className="small"><strong>Allow this host</strong></span></label>
+          <input className="mono" value={h.host} disabled={!h.on} aria-label={`Host (asked for ${h.proposed})`}
+            onChange={(e) => setD((x) => setNeededHost(x, n, { host: e.target.value.trim().toLowerCase() }))} />
+          {h.on && h.host !== h.proposed && <p className="tiny muted">Narrowed from {h.proposed}. <button type="button" className="link tiny" onClick={() => setD((x) => setNeededHost(x, n, { host: h.proposed }))}>Undo</button></p>}
+          {h.on && narrowings(h.proposed).filter((x) => x !== h.proposed).length > 0 && (
+            <div className="row gap-s wrap">{narrowings(h.proposed).filter((x) => x !== h.host).map((x) => (
+              <button key={x} type="button" className="chip" onClick={() => setD((s) => setNeededHost(s, n, { host: x }))}>{x}</button>))}</div>
+          )}
+          <Untrusted label="Why">{h.reason}</Untrusted>
+          <p className="tiny muted">Added to the network library as a rule from this plan, and to the workbench.</p>
+        </Card>
+      ))}
+
+      {items.length > 0 && (
+        <Card className="need">
+          <strong className="small">Do these outside the workbench</strong>
+          <ul className="plain checklist">
+            {items.map((it) => (
+              <li key={it.id}>
+                <label className="row gap-s"><input type="checkbox" checked={d.ticked.includes(it.id)} onChange={(e) => tick(it.id, e.target.checked)} />
+                  <span className="small">{showHidden(it.text)}</span></label>
+                <div className="tiny muted need-reason">{showHidden(it.reason)}</div>
+              </li>
+            ))}
+          </ul>
+          <p className="fine">Written by the agent. Tick each one when it's done; the plan can't be created before.</p>
+        </Card>
+      )}
+    </Section>
+  );
+}
+
+function Revisions({ prev, p }: { prev: ProposalView; p: ProposalView }) {
+  const changes = useMemo(() => diffRevisions(prev.content, p.content), [prev, p]);
+  return (
+    <Section title={`Changes since revision ${prev.revision}`} count={changes.length}>
+      {changes.length === 0 && <p className="small muted">Nothing changed.</p>}
+      <ul className="plain revisions">
+        {changes.map((c, n) => (
+          <li key={n}>
+            <div className="small"><Pill tone={c.kind === "added" ? "ok" : c.kind === "removed" ? "danger" : "info"}>{c.kind}</Pill> {showHidden(c.label)}</div>
+            {c.kind === "changed" ? <TextDiff before={c.before ?? ""} after={c.after ?? ""} />
+              : <p className="diff-text">{c.kind === "added" ? <ins>{c.after}</ins> : <del>{c.before}</del>}</p>}
+          </li>
+        ))}
+      </ul>
+      <p className="fine">Compared with the revision this page saw before. Only the newest revision of a run is kept on the server.</p>
+    </Section>
+  );
+}
+
+function FeedbackSheet({ open, onClose, onSend }: { open: boolean; onClose: () => void; onSend: (text: string) => Promise<void> }) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  return (
+    <Sheet open={open} title="Ask for changes" onClose={onClose}>
+      <label className="field"><span>What should change?</span>
+        <textarea rows={5} maxLength={4000} value={text} onChange={(e) => setText(e.target.value)} placeholder="e.g. Split the settings page into two issues, and skip Sentry." /></label>
+      <p className="fine">The planner revises this proposal and stores a new revision; the changes you made on this page aren't sent. Don't include secrets.</p>
+      <div className="actions">
+        <button className="btn" onClick={onClose}>Cancel</button>
+        <button className="btn primary" disabled={!text.trim() || busy} onClick={async () => {
+          setBusy(true);
+          await onSend(text.trim());
+          setBusy(false);
+          onClose();
+        }}>{busy ? "Sending…" : "Send to the planner"}</button>
+      </div>
+    </Sheet>
+  );
+}

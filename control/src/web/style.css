@@ -493,3 +493,20 @@ del { background: var(--danger-bg); color: var(--danger); border-radius: 3px; pa
 .source-text { margin: 0; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); }
 .source-text figcaption { font-size: 12px; font-weight: 600; color: var(--muted); padding: 8px 10px 0; }
 .source-text pre { margin: 0; padding: 6px 10px 10px; font-family: var(--mono); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Plan proposal review */
+.proposal fieldset.review-body { border: 0; padding: 0; margin: 0; min-width: 0; display: flex; flex-direction: column; gap: 18px; }
+.proposal fieldset.review-body:disabled { opacity: .7; }
+.proposal .phase { display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px; }
+.proposal .phase-h { margin: 8px 0 0; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.proposal .draft-issue select, .proposal .draft-issue input { max-width: 100%; }
+.proposal .deps li, .proposal .checklist li { padding: 4px 0; }
+.proposal .need { display: flex; flex-direction: column; gap: 8px; }
+.proposal .need-reason { margin-left: 26px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.proposal .changed-from ul { margin: 6px 0 0; }
+.proposal .revisions li { padding: 8px 0; border-top: 1px solid var(--border); }
+.proposal .revisions li:first-child { border-top: 0; }
+.proposal .review-actions { position: sticky; bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom)); background: var(--bg); padding: 10px 0 6px; z-index: 5;
+  border-top: 1px solid var(--border); }
+.proposal .ok-text { color: var(--ok); }
+@media (min-width: 900px) { .proposal .review-actions { bottom: 0; } }
