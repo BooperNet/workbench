@@ -181,7 +181,19 @@ export class PlanGitHub {
   }
 
   async addSubIssue(email: string, parent: { repo: string; number: number }, databaseId: number): Promise<void> {
-    await this.rest(email, "POST", `/repos/${parent.repo}/issues/${parent.number}/sub_issues`, { sub_issue_id: databaseId });
+    const path = `/repos/${parent.repo}/issues/${parent.number}/sub_issues`;
+    try {
+      await this.rest(email, "POST", path, { sub_issue_id: databaseId });
+    } catch (e) {
+      // "sub-issue may only have one parent": fine if the parent is already this one, for example after a retry.
+      if (!/only have one parent/i.test((e as Error).message)) throw e;
+      for (let page = 1; page <= 10; page++) {
+        const subs = await this.rest<{ id: number }[]>(email, "GET", `${path}?per_page=100&page=${page}`);
+        if (subs.some((i) => i.id === databaseId)) return;
+        if (subs.length < 100) break;
+      }
+      throw new CommandError("that issue is already a sub-issue of another parent issue; remove it from there first", 409);
+    }
   }
 
   /** Make an issue depend on exactly these. New links first, so a failure can't unblock it. */
