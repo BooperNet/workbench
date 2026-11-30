@@ -33,6 +33,7 @@ function setup() {
       return { code: 0, stderr: "", stdout: JSON.stringify([{ Names: ["wb-demo-gw"], Labels: { "dev.boopernet.workbench": "demo" }, State: "running" }]) };
     }
     if (cmd.includes("create")) return { code: 0, stderr: "", stdout: '{"name":"x"}\n' };
+    if (cmd.includes("resume")) return { code: 0, stderr: "", stdout: `{"id":"${cmd.includes("planner") ? "20261130-100000-aaaa" : "20261128-201917-2709"}"}\n` };
     if (cmd.includes("set")) return { code: 0, stderr: "", stdout: '{"applied":"live"}\n' };
     if (cmd.includes("destroy")) return { code: 1, stderr: "wb: no workbench named 'gone'\n", stdout: "" };
     return { code: 0, stderr: "", stdout: "{}\n" };
@@ -100,6 +101,33 @@ describe("API", () => {
     const c = ctx.calls.find((x) => x.cmd.includes("create"))!;
     expect(c.cmd).toEqual(["python3", "wb", "create", "x", "--mode", "run", "--spec", "-", "--json"]);
     expect(JSON.parse(c.input!)).toMatchObject({ grants: [grant], hosts: ["example.org"], logOnly: false });
+  });
+
+  it("shows the planner's proposals, and refines or rejects them", async () => {
+    const dir = join(ctx.home, "workbenches", "planner");
+    const run = "20261130-100000-aaaa";
+    mkdirSync(join(dir, "runs", run), { recursive: true });
+    mkdirSync(join(dir, "logs"), { recursive: true });
+    writeFileSync(join(dir, "workbench.json"), JSON.stringify({ name: "planner", mode: "run", role: "planner", github: "app", allow: [], grants: [], credentials: [] }));
+    writeFileSync(join(dir, "runs", run, "run.json"), JSON.stringify({ id: run, workbench: "planner", container: `wb-planner-run-${run}`, started: "2026-11-30T10:00:00Z", status: "done", kind: "plan", repo: "O/hello", session_id: "s" }));
+    const proposal = { title: "T", summary: "S", issues: [], workbench: {}, needs: { credentials: [], hosts: [], manual: [], outside: [] }, risks: [], questions: [] };
+    const line = (id: string, revision: number) => JSON.stringify({ event: "proposal", id, run, revision, ts: "2026-11-30T10:00:00Z", proposal }) + "\n";
+    writeFileSync(join(dir, "logs", "proposals.jsonl"), line("pp-00000001", 1) + line("pp-00000002", 2));
+    const state = (await app.inject("/api/state")).json();
+    expect(state.proposals).toMatchObject([{ id: "pp-00000002", revision: 2, status: "draft", run }]);
+    expect(state.workbenches.find((w: { name: string }) => w.name === "planner").role).toBe("planner");
+    expect((await post("/api/planner/proposals/pp-00000001/reject", {})).statusCode).toBe(404); // replaced
+    expect((await post("/api/planner/proposals/pp-00000002/refine", { feedback: " " })).statusCode).toBe(400);
+    expect((await post("/api/planner/proposals/pp-00000002/refine", { feedback: "Split issue 2" })).statusCode).toBe(200);
+    const c = ctx.calls.find((x) => x.cmd.includes("resume"))!;
+    expect(c.cmd.slice(2, 4)).toEqual(["resume", "planner"]);
+    expect(c.input).toContain("Split issue 2");
+    expect((await post("/api/planner/proposals/pp-00000002/reject", {})).statusCode).toBe(200);
+    expect((await app.inject("/api/state")).json().proposals[0].status).toBe("rejected");
+    expect((await post("/api/planner/proposals/pp-00000002/refine", { feedback: "again" })).statusCode).toBe(409);
+    expect((await post("/api/planner/runs", { brief: "x", repos: [] })).statusCode).toBe(400);
+    const audit = (await app.inject("/api/state")).json().audit.map((a: { action: string }) => a.action);
+    expect(audit).toEqual(expect.arrayContaining(["refined plan proposal", "rejected plan proposal"]));
   });
 
   it("sends a resume answer on stdin, never as arguments", async () => {

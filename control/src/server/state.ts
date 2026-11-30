@@ -4,7 +4,7 @@
 import { existsSync, openSync, readFileSync, readSync, readdirSync, statSync, closeSync } from "node:fs";
 import { join } from "node:path";
 import type {
-  Addition, AgentRequest, AuditEntry, Decision, EnvVariable, RequestState, Credential, EgressEntry, NetworkRule, RepoGrant, Run, RunEvent, RunStatus, Workbench,
+  Addition, AgentRequest, AuditEntry, Decision, EnvVariable, RequestState, Credential, EgressEntry, NetworkRule, RepoGrant, Run, RunEvent, RunStatus, Workbench, WorkbenchSpec,
 } from "../shared/types.ts";
 
 export const LABEL = "dev.boopernet.workbench";
@@ -46,9 +46,34 @@ export function tailLines(path: string, bytes = 512 * 1024): string[] {
   }
 }
 
+/** One revision of a plan, as `propose_plan` stored it. */
+export interface RawProposal {
+  id: string;
+  run: string;
+  revision: number;
+  ts: string;
+  proposal: ProposalContent;
+}
+
+export interface ProposalContent {
+  title: string;
+  summary: string;
+  issues: { key: string; title: string; body: string; repo: string; priority: "P0" | "P1" | "P2"; estimateTokens: number; dependsOn: string[]; phase?: string }[];
+  workbench: Partial<WorkbenchSpec>;
+  needs: {
+    credentials: { name: string; description: string; hosts: string[]; scope: string; delivery: "injected" | "exposed"; reason: string }[];
+    hosts: { host: string; reason: string }[];
+    manual: { text: string; reason: string }[];
+    outside: { text: string; reason: string }[];
+  };
+  risks: string[];
+  questions: string[];
+}
+
 interface RawWorkbench {
   name: string;
   mode: "run" | "rc";
+  role?: "coder" | "planner";
   repos?: string[];
   grants?: RepoGrant[];
   credentials?: { name: string; envVar: string }[];
@@ -90,7 +115,7 @@ interface RawRun {
   container: string;
   started: string;
   status: string;
-  kind?: "issue" | "prompt" | "resume";
+  kind?: "issue" | "prompt" | "resume" | "plan";
   prompt?: string;
   repo?: string;
   issue?: number;
@@ -227,6 +252,23 @@ export class StateReader {
     return readJson<RawRun | undefined>(join(this.wbDir(name), "runs", id, "run.json"), undefined);
   }
 
+  /** Plan proposals an agent stored, newest first. Of a run's revisions only the last. */
+  proposals(name: string): RawProposal[] {
+    const path = join(this.wbDir(name), "logs", "proposals.jsonl");
+    if (!existsSync(path)) return [];
+    const latest = new Map<string, RawProposal>();
+    for (const line of readFileSync(path, "utf8").split("\n")) {
+      let e: Partial<RawProposal> & { event?: string };
+      try { e = JSON.parse(line); } catch { continue; }
+      if (e?.event !== "proposal" || typeof e.id !== "string" || !/^pp-[0-9a-f]{8}$/.test(e.id)
+        || !e.proposal || typeof e.proposal !== "object" || !Array.isArray(e.proposal.issues)) continue;
+      latest.set(String(e.run), {
+        id: e.id, run: String(e.run), revision: Number(e.revision) || 1, ts: String(e.ts ?? ""), proposal: e.proposal,
+      });
+    }
+    return [...latest.values()].sort((a, b) => b.ts.localeCompare(a.ts));
+  }
+
   streamPath(name: string, id: string) { return join(this.wbDir(name), "runs", id, "stream.jsonl"); }
 
   workbench(name: string, containers: Container[], runMemoryMb: number): Workbench | undefined {
@@ -267,6 +309,7 @@ export class StateReader {
     return {
       name: w.name,
       mode: w.mode === "rc" ? "interactive" : "headless",
+      role: w.role === "planner" ? "planner" : "coder",
       state,
       repos: grants.map((g) => g.repo),
       grants,

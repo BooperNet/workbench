@@ -229,3 +229,30 @@ Below 900 px there's a bottom tab bar; above it, a sidebar.
 - `src/web/mock.ts`: mock data, timestamps relative to page load.
 - `src/web/screens/`, `src/web/components/`: React 19, no router or UI
   library; hash routing in `router.ts`.
+
+## Planner API
+
+The server runs and reviews the planner workbench (`PLANNER_WORKBENCH`, default
+`planner`). It is created or reused when you start a run, with the repos you
+pick (read-only), and is never a plan's workbench.
+
+| Endpoint | What it does |
+|---|---|
+| `POST /api/planner/runs` `{brief, repos}` | `wb run --brief -` on the planner workbench |
+| `POST /api/planner/proposals/<id>/refine` `{feedback}` | resumes the run; the agent stores a new revision (new ID) |
+| `POST /api/planner/proposals/<id>/accept` | creates what you edited, in steps (below) |
+| `POST /api/planner/proposals/<id>/reject` | marks it rejected |
+
+`/api/state` has `proposals` (`id`, `revision`, `run`, `status`
+`draft|accepted|rejected`, `hash`, `content`) and `planner`. Accept sends the
+`revision` and `hash` you saw; a replaced or changed proposal is refused (409).
+Steps, each saved in `plans.json` when done: Project, parent issue and
+sub-issues in dependency order (with "blocked by", Project fields and queue
+order, using your token); the plan, with each issue approved; new hosts as
+`source: "plan"` library rules; credentials you typed a value for; the
+workbench setup (new or existing headless one); then accepted. The workbench
+comes last because its setup uses the credentials. After a failure, send the
+same request again: finished steps are skipped, and an issue that was created
+just before a crash is found by a marker comment in its body, so none is made
+twice. A retry with other content is refused. Credential values aren't stored,
+so type them again on a retry. Start, refine, accept and reject are audited.

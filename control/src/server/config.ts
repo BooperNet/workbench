@@ -37,6 +37,8 @@ export interface Config {
   github: GithubConfig;
   /** ntfy server for push notifications (used only once they are turned on). */
   ntfyServer: string;
+  /** The planner workbench's name (default "planner"). */
+  plannerWorkbench?: string;
 }
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
@@ -104,6 +106,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     wbCommand: ["python3", resolve(env.WB_BIN ?? join(here, "../../../bin/wb"))],
     podman: env.PODMAN ?? "podman",
     ntfyServer,
+    plannerWorkbench: env.PLANNER_WORKBENCH?.trim() || undefined,
     github: {
       appId: gh.app_id ? String(gh.app_id) : undefined,
       installationId: gh.installation_id ? String(gh.installation_id) : undefined,
