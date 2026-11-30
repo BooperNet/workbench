@@ -120,6 +120,20 @@ describe("tokens", () => {
 });
 
 describe("writing", () => {
+  const par = { repo: "O/hello", number: 1 };
+  const refuse = (c: Call) => c.method === "POST"
+    ? new Response(JSON.stringify({ message: "Validation Failed", errors: ["Sub issue may only have one parent"] }), { status: 422 }) : undefined;
+
+  it("accepts an issue that is already a sub-issue of the plan's parent", async () => {
+    const { plans } = setup((c) => refuse(c) ?? [{ id: 7 }]);
+    await expect(plans.addSubIssue("e", par, 7)).resolves.toBeUndefined();
+  });
+
+  it("says so if the issue belongs to another parent", async () => {
+    const { plans } = setup((c) => refuse(c) ?? [{ id: 8 }]);
+    await expect(plans.addSubIssue("e", par, 7)).rejects.toThrow(/another parent/);
+  });
+
   it("adds dependencies before removing any", async () => {
     const { plans, calls } = setup((c) => (c.method === "GET" ? [{ id: 1 }, { id: 2 }] : {}));
     await plans.setDependencies("me", { repo: "O/hello", number: 7 }, [2, 3]);
