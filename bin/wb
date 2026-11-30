@@ -1444,6 +1444,40 @@ def cmd_requests(args: argparse.Namespace) -> None:
         print("no requests")
 
 
+def load_proposals(name: str) -> list[dict]:
+    """Plan proposals, newest first; a run's older revisions are left out."""
+    path = wb_dir(name) / "logs" / "proposals.jsonl"
+    if not path.exists():
+        return []
+    latest: dict[str, dict] = {}
+    for line in path.read_text().splitlines():
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(e, dict) and e.get("event") == "proposal" \
+                and isinstance(e.get("proposal"), dict):
+            latest[str(e.get("run"))] = e  # later lines are later revisions
+    return sorted(latest.values(), key=lambda e: str(e.get("ts")), reverse=True)
+
+
+def cmd_proposals(args: argparse.Namespace) -> None:
+    load_wb(args.name)
+    rows = load_proposals(args.name)
+    if args.json:
+        print(json.dumps(rows))
+        return
+    for e in rows:
+        p = e["proposal"]
+        needs = p.get("needs") or {}
+        n = sum(len(needs.get(k) or []) for k in ("credentials", "hosts", "manual", "outside"))
+        print(f"{e.get('id')}  rev {e.get('revision')}  {len(p.get('issues') or [])} issues, "
+              f"{n} needs  (run {e.get('run') or '-'}, {e.get('ts')})")
+        print(f"    agent says: {' '.join(str(p.get('title', '')).split())[:200]}")
+    if not rows:
+        print("no proposals")
+
+
 def pick_answer(req: dict, decision: dict) -> str:
     """The chosen option (by number) or the user's own words; exactly one."""
     option, answer = decision.get("option"), decision.get("answer")
@@ -1990,6 +2024,11 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("name")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_requests)
+
+    s = sub.add_parser("proposals", help="list agents' plan proposals (newest revision per run)")
+    s.add_argument("name")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_proposals)
 
     s = sub.add_parser("decide", help="approve or deny a request (decision JSON on stdin)",
                        description='Reads {"approve": bool, "expiry": "run|1h|24h|7d|never", '

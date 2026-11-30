@@ -1,0 +1,146 @@
+"""Tests for propose_plan. They need no mitmproxy:
+
+    python3 -m unittest -v test_agent_api     (from gateway/)
+"""
+
+import copy
+import json
+import os
+import tempfile
+import unittest
+
+from agent_api import AgentApi, ToolError
+
+AGENT = {"run": "r1", "credentials": [{"name": "npm", "description": "d"}],
+         "reserved_env": {"names": ["PATH"], "prefixes": ["LD_"], "suffixes": []}}
+
+
+def issue(key, deps=(), **kw):
+    return {"key": key, "title": f"Issue {key}", "body": "Do it.", "repo": "o/r",
+            "priority": "P1", "estimateTokens": 50000, "dependsOn": list(deps),
+            "phase": "one", **kw}
+
+
+def proposal(**kw):
+    return {"title": "Plan", "summary": "## Why\nBecause.",
+            "issues": [issue("a"), issue("b", ["a"])],
+            "workbench": {"grants": [{"repo": "o/r", "contents": "write"}],
+                          "hosts": ["registry.npmjs.org"],
+                          "credentials": [{"name": "npm", "envVar": "NPM_TOKEN"}],
+                          "variables": [{"name": "REGION", "value": "eu-west-1"}]},
+            "needs": {"credentials": [{"name": "deploy-key", "description": "deploys",
+                                       "hosts": ["deploy.example.com"], "scope": "write",
+                                       "delivery": "injected", "reason": "to deploy"}],
+                      "hosts": [{"host": "example.com", "reason": "docs"}],
+                      "manual": [{"text": "enable Pages", "reason": "hosting"}],
+                      "outside": []},
+            "risks": ["slow"], "questions": ["which region?"], **kw}
+
+
+class ProposePlan(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.api = AgentApi(self.dir.name)
+
+    def propose(self, agent=AGENT, **kw):
+        return self.api.call("propose_plan", proposal(**kw), agent, lambda h: False)
+
+    def rejected(self, text=None, **kw):
+        with self.assertRaises(ToolError) as cm:
+            self.propose(**kw)
+        if text:
+            self.assertIn(text, str(cm.exception))
+        self.assertFalse(self.stored())
+
+    def stored(self):
+        path = os.path.join(self.dir.name, "proposals.jsonl")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [json.loads(x) for x in f]
+
+    def test_valid_is_stored(self):
+        self.assertIn("revision 1", self.propose())
+        [e] = self.stored()
+        self.assertEqual((e["event"], e["run"], e["revision"]), ("proposal", "r1", 1))
+        self.assertRegex(e["id"], r"^pp-[0-9a-f]{8}$")
+        self.assertEqual(e["proposal"]["issues"][1]["dependsOn"], ["a"])
+        self.assertEqual(e["proposal"]["workbench"]["grants"][0]["issues"], "none")
+
+    def test_minimal(self):
+        self.api.call("propose_plan", {"title": "t", "summary": "s", "issues": []},
+                      AGENT, lambda h: False)
+        self.assertEqual(len(self.stored()), 1)
+
+    def test_cycle_rejected(self):
+        self.rejected("cycle", issues=[issue("a", ["c"]), issue("b", ["a"]), issue("c", ["b"])])
+        self.rejected("itself", issues=[issue("a", ["a"])])
+        self.rejected("isn't in", issues=[issue("a", ["zz"])])
+
+    def test_unknown_credential_rejected(self):
+        wb = proposal()["workbench"]
+        wb["credentials"] = [{"name": "nope", "envVar": "NOPE_TOKEN"}]
+        self.rejected("no stored credential", workbench=wb)
+
+    def test_oversize_rejected(self):
+        big = [issue(f"k{i}", body="x" * 19000) for i in range(10)]
+        self.rejected("larger than", issues=big)
+        self.rejected("more than", issues=[issue(f"k{i}") for i in range(41)])
+        self.rejected("longer than", summary="x" * 20001)
+
+    def test_replace_bumps_revision(self):
+        self.propose()
+        self.assertIn("revision 2", self.propose(title="Better plan"))
+        other = dict(AGENT, run="r2")
+        self.assertIn("revision 1", self.propose(agent=other))
+        self.assertEqual([(e["run"], e["revision"]) for e in self.stored()],
+                         [("r1", 1), ("r1", 2), ("r2", 1)])
+        self.assertEqual(self.stored()[1]["proposal"]["title"], "Better plan")
+
+    def test_unknown_keys_rejected(self):
+        with self.assertRaises(ToolError):
+            self.api.call("propose_plan", {**proposal(), "extra": 1}, AGENT, lambda h: False)
+        bad = proposal()
+        bad["issues"][0]["assignee"] = "me"
+        self.rejected("unknown key", **bad)
+        bad = proposal()
+        bad["workbench"]["grants"][0]["admin"] = "write"
+        self.rejected("unknown key", **bad)
+
+    def test_secret_looking_values_rejected(self):
+        for text in ("ghp_" + "a1B2c3D4" * 4, "sk-" + "x" * 30,
+                     "-----BEGIN RSA PRIVATE KEY-----", "Bearer " + "A" * 30,
+                     "Zk3" + "aB9xQ" * 9):
+            self.rejected("credential value", summary=text)
+        wb = proposal()["workbench"]
+        wb["variables"] = [{"name": "TOKEN_X", "value": "ghp_" + "a1B2c3D4" * 4}]
+        self.rejected("credential value", workbench=wb)
+        self.propose(summary="Commit " + "a" * 40 + " and ordinary words")  # plain hex is fine
+
+    def test_field_checks(self):
+        for bad in (issue("a", priority="P3"), issue("a", estimateTokens=0),
+                    issue("a", estimateTokens=True), issue("a", repo="nope"),
+                    issue("a b")):
+            self.rejected(issues=[bad])
+        self.rejected(issues=[issue("a"), issue("a")])
+        wb = copy.deepcopy(proposal()["workbench"])
+        wb["variables"] = [{"name": "PATH", "value": "x"}]
+        self.rejected("reserved", workbench=wb)
+        wb = copy.deepcopy(proposal()["workbench"])
+        wb["hosts"] = ["localhost.internal"]
+        self.rejected(workbench=wb)
+        needs = proposal()["needs"]
+        needs["credentials"][0]["delivery"] = "pasted"
+        self.rejected("delivery", needs=needs)
+
+    def test_daily_limit(self):
+        for _ in range(20):
+            self.propose()
+        with self.assertRaises(ToolError):
+            self.propose()
+        self.assertEqual(len(self.stored()), 20)
+
+
+if __name__ == "__main__":
+    unittest.main()

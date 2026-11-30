@@ -47,11 +47,22 @@ run approved issues in order, within your Claude usage limits (Phase 5).
   workbench, and a library workbenches opt into.
 - **Agent requests.** An agent that is missing access asks for it with MCP
   tools (`request_egress`, `request_secret`, `request_repo`,
-  `request_variable`, `ask_user`, plus `list_credentials`, `check_requests` and `report_status`). The gateway itself answers them at
+  `request_variable`, `ask_user`, plus `list_credentials`, `check_requests`, `report_status` and `propose_plan`).
+  The gateway itself answers them at
   `http://workbench.internal/mcp` ([`agent_api.py`](gateway/agent_api.py)) and
   records them in `logs/requests.jsonl`. Nothing is forwarded, so a workbench
   has no path to the control plane and needs no token: its gateway identifies
   it. Requests are validated and capped (10 pending, 50 a day).
+- **Plan proposals.** A planner agent hands back a structured proposal with
+  `propose_plan`: issues (key, priority, estimate, acyclic `dependsOn`), the
+  workbench setup (grants, hosts, existing credentials, plain variables) and
+  `needs` that don't exist yet (new credentials, hosts, manual steps). It is
+  validated (unknown keys, cycles, unknown credential names and anything that
+  looks like a token are rejected; 40 issues, 100 KB, 20 a day) and stored in
+  `logs/proposals.jsonl`; calling it again for the same run replaces the
+  proposal and raises its revision. It is only data: nothing is granted until
+  you accept it, and setup is never read from issue text. `wb proposals <name>`
+  lists them.
 - **Agents know which credentials exist.** `list_credentials` shows every
   stored credential's name, description, scope, hosts and delivery, and whether
   it is attached and under which variable, so agents can ask for the right one

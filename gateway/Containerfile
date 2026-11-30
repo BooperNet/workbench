@@ -3,7 +3,7 @@ FROM docker.io/mitmproxy/mitmproxy:12.3.1
 LABEL dev.boopernet.workbench.image=gateway
 
 COPY gateway.py agent_api.py /app/
-COPY test_gateway.py /app/test_gateway.py
+COPY test_gateway.py test_agent_api.py /app/
 
 # The image's entrypoint drops privileges with gosu, which needs capabilities
 # we drop. Run mitmdump directly as the image's unprivileged user instead.
