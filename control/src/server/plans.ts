@@ -45,8 +45,37 @@ export interface StoredPlan {
   records: Record<IssueRef, StoredRecord>;
 }
 
+/** A created issue, as GitHub returned it. */
+export interface MadeIssue { id: string; databaseId: number; repo: string; number: number }
+
+/** What accepting one proposal has done so far, so a crash can be resumed. */
+export interface AcceptState {
+  status: "accepting" | "accepted" | "rejected";
+  /** The proposal as the user saw it. */
+  revision: number;
+  hash: string;
+  at: string;
+  /** Hash of what the user asked to create (no secret values). A retry must match. */
+  input?: string;
+  /** Issue keys in creation order. */
+  order?: string[];
+  project?: { id: string; fields: ProjectFields };
+  parent?: MadeIssue;
+  parentCreating?: boolean;
+  issues: Record<string, {
+    issue?: MadeIssue; creating?: boolean; deps?: boolean; itemId?: string; fields?: boolean; sub?: boolean; approved?: boolean;
+  }>;
+  planId?: string;
+  rules: string[];
+  credentials: string[];
+  workbenchMade?: boolean;
+  workbenchLinked?: boolean;
+}
+
 interface Saved {
   version: 1;
+  /** Accepted, rejected and half-accepted plan proposals, by proposal ID. */
+  proposals?: Record<string, AcceptState>;
   quota: QuotaSettings;
   plans: StoredPlan[];
   /** Ended runs, oldest first, to judge how good estimates are. */
@@ -145,6 +174,10 @@ export class Plans {
   list(): readonly StoredPlan[] { return this.saved.plans; }
   get(id: string): StoredPlan { return need(this.saved.plans.find((p) => p.id === id), "no such plan"); }
   quota(): QuotaSettings { return this.saved.quota; }
+  proposalState(id: string): AcceptState | undefined { return this.saved.proposals?.[id]; }
+  saveProposalState(id: string, state: AcceptState): void {
+    this.update((s) => { s.proposals = { ...s.proposals, [id]: structuredClone(state) }; });
+  }
   factor(): number { return overrunFactor(this.saved.history); }
 
   /** The last data read from GitHub, with the error if reading it again failed. */
@@ -498,7 +531,8 @@ function parseSaved(text: string): Saved {
   try { s = JSON.parse(text) as Saved; } catch { /* below */ }
   if (s?.version !== 1 || !Array.isArray(s.plans) || !Array.isArray(s.history) || !s.quota
     || s.plans.some((p) => !p.id || !p.parent?.id || typeof p.records !== "object" || p.records === null)
-    || (s.past !== undefined && (typeof s.past !== "object" || s.past === null))) {
+    || (s.past !== undefined && (typeof s.past !== "object" || s.past === null))
+    || (s.proposals !== undefined && (typeof s.proposals !== "object" || s.proposals === null))) {
     throw new Error("plans.json can't be read. Fix or restore it: starting without it could run issues again.");
   }
   return s;

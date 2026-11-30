@@ -93,7 +93,7 @@ function setup() {
     plans, github: w.github, userLogin: ME, owner: async () => "O", repos: async () => [REPO],
     createWorkbench: async (name) => { log.made.push(name); },
     applySetup: async (name) => { if (log.setupError) throw new Error(log.setupError); log.setups.push(name); },
-    isHeadless: (name) => name !== "pair",
+    isHeadless: (name) => name !== "pair", isPlanner: (name) => name === "planner",
     actor: (login, at) => ({ by: login === ME ? "you" : login, at }), prOf: () => undefined, reading: () => undefined,
     audit: (action, target) => { log.audit.push(`${action}: ${target}`); },
   });

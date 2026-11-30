@@ -103,6 +103,8 @@ export interface OpsDeps {
   /** Make a workbench's setup exactly this. */
   applySetup(name: string, setup: WorkbenchSpec): Promise<void>;
   isHeadless(name: string): boolean;
+  /** The planner workbench: it only reads, and is never a plan's workbench. */
+  isPlanner(name: string): boolean;
   actor(login: string, at: string, repo: string, number: number): Actor;
   prOf(workbench: string, runId: string): string | undefined;
   reading(): Reading | undefined;
@@ -205,6 +207,7 @@ export class PlanOps {
     // Check what we can before anything is created on GitHub.
     const wb = input.workbench;
     if (wb) {
+      this.notPlanner(wb.name);
       this.d.plans.checkLinks({ workbench: wb.name });
       if (!wb.create && !this.d.isHeadless(wb.name)) throw new CommandError(`${wb.name} isn't a headless workbench`);
     }
@@ -270,6 +273,7 @@ export class PlanOps {
   /** The plan's setup replaces the workbench's own. */
   async link(id: string, workbench: string): Promise<void> {
     const plan = this.d.plans.get(id);
+    this.notPlanner(workbench);
     if (plan.workbench) throw new CommandError(`the plan already uses ${plan.workbench}; unlink it first`);
     if (!this.d.isHeadless(workbench)) throw new CommandError(`${workbench} isn't a headless workbench`);
     this.d.plans.checkLinks({ workbench }, id);
@@ -468,6 +472,10 @@ export class PlanOps {
     if (!open) throw new CommandError("the issue is closed", 409);
     if (textHash(issue.title, issue.body) !== hash) throw new CommandError(CHANGED, 409);
     return issue;
+  }
+
+  notPlanner(name: string): void {
+    if (this.d.isPlanner(name)) throw new CommandError(`${name} is the planner workbench; a plan can't use it`, 409);
   }
 
   private async managed(repo: string): Promise<void> {

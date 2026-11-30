@@ -13,6 +13,7 @@ import type { GitHub, OpenIssue } from "./github.ts";
 import { Notifier } from "./notify.ts";
 import { PlanGitHub } from "./plan-github.ts";
 import { PlanOps, type Actor, type PlanView, type UnplannedView, type UsageView } from "./plan-ops.ts";
+import { Planner, PROPOSAL_RE, type AcceptInput, type ProposalView } from "./planner.ts";
 import { Plans, type RunInfo, type StartInput } from "./plans.ts";
 import type { Reading } from "./schedule.ts";
 import { LABEL, REQUEST_RE, StateReader, gatewayEvents, parseContainers, parseStream, readAudit, readJson, threadRun, toRun, type Container } from "./state.ts";
@@ -37,6 +38,8 @@ export interface Snapshot {
   egress: EgressEntry[];
   audit: AuditEntry[];
   plans: PlanView[];
+  proposals: ProposalView[];
+  planner: { workbench: string; exists: boolean; repos: string[] };
   unplanned: UnplannedView[];
   usage: UsageView;
   errors: string[];
@@ -72,6 +75,8 @@ export class Control {
   readonly notifier: Notifier;
   readonly plans: Plans;
   readonly ops: PlanOps;
+  readonly planner: Planner;
+  readonly plannerName: string;
   private ticking = false;
   private scheduling = false;
   /** Failed automatic resumes, by the blocked round's id. */
@@ -83,6 +88,7 @@ export class Control {
     this.github = github;
     this.state = new StateReader(cfg.wbHome);
     this.notifier = notifier;
+    this.plannerName = cfg.plannerWorkbench ?? "planner";
     mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
 
     const planGithub = new PlanGitHub(github);
@@ -110,9 +116,86 @@ export class Control {
         await this.applySetup(name, wholeSetup(setup), "from its plan");
       },
       isHeadless: (name) => this.getWorkbench(name, []).mode === "headless",
+      isPlanner: (name) => this.isPlanner(name),
       actor: (login, at, repo, number) => this.actor(login, at, repo, number),
       prOf: (name, id) => { const t = this.state.thread(name, id); return t && threadRun(t).pr; },
     });
+    this.planner = new Planner({
+      plans: this.plans, ops: this.ops, github: planGithub,
+      proposals: () => this.state.proposals(this.plannerName),
+      owner: () => github.installationOwner(),
+      repos: async () => (await github.repos()).map((r) => r.repo),
+      workbenchExists: (name) => !!this.state.workbench(name, [], 0),
+      isHeadless: (name) => this.getWorkbench(name, []).mode === "headless",
+      createWorkbench: async (name, setup) => {
+        for (const h of setup.hosts) await this.ensureLibraryRule(h);
+        await this.createWorkbench({ name, spec: wholeSetup(setup) });
+      },
+      normHost,
+      addRule: (host) => this.ensureLibraryRule(host, "plan"),
+      credentialExists: (name) => this.state.credentials([]).some((c) => c.name === name),
+      createCredential: (c, value) => this.createCredential(c, value),
+      audit, now: () => Date.now(),
+    });
+  }
+
+  // --- the planner ------------------------------------------------------------
+
+  isPlanner(name: string): boolean {
+    return name === this.plannerName || this.state.workbench(name, [], 0)?.role === "planner";
+  }
+
+  /** Reuses the planner workbench, or creates it. Its repos become the ones picked. */
+  private async ensurePlanner(repos: string[]): Promise<void> {
+    await this.checkRepos(repos);
+    const name = this.plannerName;
+    const grants = repos.map((repo) => ({ repo, contents: "read", pullRequests: "read", issues: "read", actions: "none", checks: "none" }) as const);
+    const cur = this.state.workbench(name, await this.containers(), 0);
+    if (!cur) {
+      await this.createWorkbench({ name, role: "planner", spec: { grants: [...grants], hosts: [], credentials: [], variables: [], logOnly: false } });
+      return;
+    }
+    if (cur.role !== "planner") throw new CommandError(`${name} exists and isn't a planner workbench`, 409);
+    if (cur.gateway !== "running") await this.setPower(name, true);
+    const same = cur.repos.length === repos.length && repos.every((r) => cur.repos.some((c) => c.toLowerCase() === r.toLowerCase()));
+    if (!same) await this.applySetup(name, { grants: [...grants] }, "repositories picked for a plan");
+  }
+
+  async startPlannerRun(brief: string, repos: string[]): Promise<Run> {
+    const text = brief.trim();
+    if (!text) throw new CommandError("write what to plan");
+    if (text.length > 20_000) throw new CommandError("the brief is longer than 20000 characters");
+    const list = [...new Map(repos.map((r) => [r.toLowerCase(), r])).values()];
+    if (!list.length || list.some((r) => !REPO_RE.test(r))) throw new CommandError("pick at least one repository");
+    const name = this.plannerName;
+    const raw = await this.locks.run("planner", async () => {
+      await this.ensurePlanner(list);
+      if (!(await this.available(name))) throw new CommandError("the planner is busy with another run", 409);
+      return this.locks.run(`wb:${name}`, () => this.wbJson<{ id: string }>(["run", name, "--brief", "-", "--by", "user", "--json"], text));
+    });
+    this.audit("started planner run", name, `${list.join(", ")} · brief: ${text.slice(0, 300)}`);
+    return this.findRun(name, raw.id);
+  }
+
+  /** Send feedback to the agent. It answers with a new revision (and a new ID). */
+  async refineProposal(pid: string, feedback: string): Promise<Run> {
+    const text = feedback.trim();
+    if (!text) throw new CommandError("say what should change");
+    const e = this.planner.draft(pid);
+    const run = await this.resume(this.plannerName, e.run,
+      `The user reviewed your proposal ${pid} (revision ${e.revision}) and asks for changes:\n\n${text}\n\n`
+      + "Call propose_plan again with the updated plan and end with PROPOSED: <proposal id>.");
+    this.audit("refined plan proposal", e.proposal.title, `${pid}: ${text.slice(0, 300)}`);
+    return run;
+  }
+
+  async acceptProposal(email: string, pid: string, input: AcceptInput): Promise<{ plan: string }> {
+    if (!PROPOSAL_RE.test(pid)) throw new CommandError("no such proposal", 404);
+    return this.planner.accept(email, pid, input);
+  }
+
+  rejectProposal(pid: string): void {
+    this.planner.reject(pid);
   }
 
   // --- plans ------------------------------------------------------------------
@@ -293,6 +376,9 @@ export class Control {
       egress,
       audit: readAudit(this.cfg.dataDir),
       plans: this.ops.views(),
+      proposals: this.planner.views(),
+      planner: { workbench: this.plannerName, exists: !!workbenches.find((w) => w.name === this.plannerName),
+        repos: workbenches.find((w) => w.name === this.plannerName)?.repos ?? [] },
       unplanned,
       usage: this.ops.usage(),
       errors,
@@ -348,11 +434,11 @@ export class Control {
 
   // --- workbenches ----------------------------------------------------------
 
-  async createWorkbench(input: { name: string; spec: WorkbenchSpec; startIssue?: { repo: string; number: number }; startPrompt?: string }): Promise<Workbench> {
+  async createWorkbench(input: { name: string; spec: WorkbenchSpec; role?: "planner"; startIssue?: { repo: string; number: number }; startPrompt?: string }): Promise<Workbench> {
     const { name, spec } = input;
     if (!NAME_RE.test(name)) throw new CommandError("name: lower-case letters, digits and dashes, max 20");
     await this.checkRepos(spec.grants.map((g) => g.repo));
-    await this.locks.run(`wb:${name}`, () => this.wb(["create", name, "--mode", "run", "--spec", "-", "--json"], JSON.stringify(spec)));
+    await this.locks.run(`wb:${name}`, () => this.wb(["create", name, "--mode", "run", ...(input.role ? ["--role", input.role] : []), "--spec", "-", "--json"], JSON.stringify(spec)));
     this.audit("created workbench", name, describeSpec(spec));
     if (input.startIssue || input.startPrompt) {
       await this.startRun(name, { repo: input.startIssue?.repo, issue: input.startIssue?.number, prompt: input.startPrompt });
@@ -409,6 +495,7 @@ export class Control {
   async startRun(name: string, t: { repo?: string; issue?: number; prompt?: string }): Promise<Run> {
     const w = this.getWorkbench(name, await this.containers());
     if (w.mode !== "headless") throw new CommandError("runs need a headless workbench");
+    if (w.role === "planner") throw new CommandError("a planner takes a brief: start it from the planner page");
     const prompt = t.prompt?.trim() ?? "";
     if (prompt.length > 8000) throw new CommandError("the prompt is longer than 8000 characters");
     const args = ["run", name, "--by", "user", "--json"];

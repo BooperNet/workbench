@@ -64,6 +64,25 @@ const PlanBodies = {
   add: z.object({ ref, hash, plan: z.string().max(20), ...queue }).strict(),
 };
 
+const pid = z.string().regex(/^pp-[0-9a-f]{8}$/);
+const PlannerBodies = {
+  start: z.object({ brief: z.string().min(1).max(20_000), repos: z.array(z.string().regex(REPO_RE)).min(1).max(30) }).strict(),
+  refine: z.object({ feedback: z.string().min(1).max(4000) }).strict(),
+  accept: z.object({
+    revision: z.number().int().min(1), hash,
+    title, body: text, repo: z.string().regex(REPO_RE),
+    project: z.union([z.object({ id: z.string().min(1).max(100) }).strict(), z.object({ title: z.string().max(256) }).strict()]),
+    issues: z.array(z.object({
+      key: z.string().min(1).max(40), title, body: text, repo: z.string().regex(REPO_RE),
+      priority: z.enum(PRIORITIES), estimate: z.number().int().min(1).max(10 ** 10), dependsOn: z.array(z.string().max(40)).max(40),
+    }).strict()).min(1).max(40),
+    setup: spec.extend({ variables: z.array(variable).max(30).default([]), logOnly: z.boolean().default(false) }),
+    workbench: z.object({ name: z.string().regex(NAME_RE), create: z.boolean() }).strict(),
+    hosts: z.array(host).max(100).default([]),
+    credentials: z.array(credential.extend({ value: z.string().min(1).max(8192).optional() }).strict()).max(30).default([]),
+  }).strict(),
+};
+
 const Bodies = {
   create: z.object({
     name: z.string().regex(NAME_RE),
@@ -304,6 +323,20 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
   app.post("/api/unplanned/dismiss", async (req) => {
     const b = p(PlanBodies.version, req.body);
     await ops.triageDismiss(req.userEmail, b.ref, b.hash);
+    return { ok: true };
+  });
+
+  // --- the planner --------------------------------------------------------------
+  app.post("/api/planner/runs", async (req) => {
+    const b = p(PlannerBodies.start, req.body);
+    return control.startPlannerRun(b.brief, b.repos);
+  });
+  app.post("/api/planner/proposals/:id/refine", async (req) =>
+    control.refineProposal(pid.parse(params(req).id), p(PlannerBodies.refine, req.body).feedback));
+  app.post("/api/planner/proposals/:id/accept", big, async (req) =>
+    control.acceptProposal(req.userEmail, pid.parse(params(req).id), p(PlannerBodies.accept, req.body)));
+  app.post("/api/planner/proposals/:id/reject", async (req) => {
+    control.rejectProposal(pid.parse(params(req).id));
     return { ok: true };
   });
 
