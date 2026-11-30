@@ -9,7 +9,8 @@ Agents can only *ask*. Requests are validated, capped and appended to
 ``/logs/requests.jsonl``; ``wb`` and the control plane read them from there.
 The user's decisions come back inside the gateway's policy (``agent``), and
 the access itself is ordinary policy. Status reports go to
-``/logs/status.jsonl``.
+``/logs/status.jsonl``. Plan proposals (``propose_plan``) are data only and go to
+``/logs/proposals.jsonl``; a later one from the same run replaces the earlier.
 """
 
 from __future__ import annotations
@@ -28,13 +29,18 @@ log = logging.getLogger(__name__)
 
 AGENT_HOST = "workbench.internal"
 MCP_PATH = "/mcp"
-MAX_BODY = 64 * 1024
+MAX_BODY = 192 * 1024  # room for a 100 KB proposal, JSON-escaped
 MAX_PENDING = 10
 MAX_REQUESTS_PER_DAY = 50
 MAX_STATUS_PER_DAY = 200
 MAX_REASON = 1000
 MAX_SHORT = 300
 MAX_VALUE = 500
+MAX_ISSUES = 40
+MAX_PROPOSAL = 100 * 1024
+MAX_PROPOSALS_PER_DAY = 20
+MAX_LIST = 40  # entries in any one list of a proposal
+MAX_TEXT = 20000  # a long text: summary, issue body
 MAX_OPTION = 200
 MIN_OPTIONS, MAX_OPTIONS = 2, 6
 # What makes two requests the same, whatever else they say.
@@ -48,6 +54,19 @@ CRED_RE = re.compile(r"^[a-z][a-z0-9-]{1,39}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
 # Names that resolve inside the host or its networks, never public services.
 INTERNAL_SUFFIXES = (".internal", ".local", ".localhost", ".localdomain", ".lan", ".home.arpa")
+
+ACCESS = ("none", "read", "write")
+SCOPES = ("contents", "pullRequests", "issues", "actions", "checks")
+KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
+# Things that look like credential values, whatever the field they are in.
+TOKEN_RES = (
+    re.compile(r"\b(gh[pousr]_|github_pat_|glpat-|sk-|xox[abprs]-|AKIA|ASIA|AIza|npm_|pypi-)"
+               r"[A-Za-z0-9_-]{8,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\."),
+    re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{20,}"),
+)
+LONG_RE = re.compile(r"[A-Za-z0-9_-]{40,}")
 
 STATES = ["working", "waiting", "blocked", "done"]
 
@@ -112,6 +131,28 @@ TOOLS = [
                      "items": {"type": "string", "maxLength": MAX_OPTION}},
          "context": _text("What the user needs to know to decide.", MAX_REASON)},
          optional=("context",))},
+    {"name": "propose_plan",
+     "description": "Hand the user a structured plan proposal: issues with dependencies, the "
+                    "workbench setup the plan needs, and what doesn't exist yet. It is only "
+                    "data until the user accepts it; it grants nothing. Calling it again "
+                    "replaces your earlier proposal. Never put credential values in it. "
+                    f"Limits: {MAX_ISSUES} issues, {MAX_PROPOSAL // 1024} KB. Fields: "
+                    "issues[] {key, title, body, repo, priority P0|P1|P2, estimateTokens, "
+                    "dependsOn[] (keys, acyclic), phase}; workbench {grants[] {repo, contents, "
+                    "pullRequests, issues, actions, checks: none|read|write}, hosts[], "
+                    "credentials[] {name (must exist in list_credentials), envVar}, "
+                    "variables[] {name, value}}; needs {credentials[] {name, description, "
+                    "hosts[], scope, delivery injected|exposed, reason}, hosts[] {host, "
+                    "reason}, manual[] {text, reason}, outside[] {text, reason}}.",
+     "inputSchema": _schema({
+         "title": _text("Plan title.", MAX_SHORT),
+         "summary": _text("Markdown; shown to the user as untrusted text.", MAX_TEXT),
+         "issues": {"type": "array", "maxItems": MAX_ISSUES, "items": {"type": "object"}},
+         "workbench": {"type": "object"},
+         "needs": {"type": "object"},
+         "risks": {"type": "array", "maxItems": MAX_LIST, "items": {"type": "string"}},
+         "questions": {"type": "array", "maxItems": MAX_LIST, "items": {"type": "string"}}},
+         optional=("workbench", "needs", "risks", "questions"))},
     {"name": "check_requests",
      "description": "List your requests and questions in this run, with the user's decisions "
                     "and answers.",
@@ -156,6 +197,74 @@ def check_domain(value: Any) -> str:
     if host.startswith("*.") and bare.count(".") < 1:
         raise ToolError("that wildcard is too broad")
     return host
+
+
+def _obj(value: Any, name: str, required: tuple[str, ...] = (),
+         optional: tuple[str, ...] = ()) -> dict[str, Any]:
+    """A JSON object with exactly the allowed keys."""
+    if not isinstance(value, dict):
+        raise ToolError(f"{name} must be an object")
+    for k in value:
+        if k not in required and k not in optional:
+            raise ToolError(f"unknown key {str(k)[:40]} in {name}")
+    for k in required:
+        if k not in value:
+            raise ToolError(f"{name} needs {k}")
+    return value
+
+
+def _list(value: Any, name: str, limit: int = MAX_LIST) -> list[Any]:
+    if not isinstance(value, list):
+        raise ToolError(f"{name} must be a list")
+    if len(value) > limit:
+        raise ToolError(f"{name} has more than {limit} entries")
+    return value
+
+
+def _line(value: Any, name: str, limit: int) -> str:
+    text = clean(value, name, limit)
+    if "\n" in text:
+        raise ToolError(f"{name} must be one line")
+    return text
+
+
+def looks_like_secret(text: str) -> bool:
+    if any(r.search(text) for r in TOKEN_RES):
+        return True
+    return any(re.search(r"[a-z]", m) and re.search(r"[A-Z]", m) and re.search(r"\d", m)
+               for m in LONG_RE.findall(text))
+
+
+def reject_secrets(value: Any) -> None:
+    if isinstance(value, str):
+        if looks_like_secret(value):
+            raise ToolError("the proposal contains something that looks like a credential "
+                            "value; never put values in a proposal, only names")
+    elif isinstance(value, list):
+        for v in value:
+            reject_secrets(v)
+    elif isinstance(value, dict):
+        for v in value.values():
+            reject_secrets(v)
+
+
+def find_cycle(deps: dict[str, list[str]]) -> list[str] | None:
+    state: dict[str, int] = {}  # 1 on the current path, 2 done
+
+    def visit(k: str, path: list[str]) -> list[str] | None:
+        state[k] = 1
+        for d in deps[k]:
+            if state.get(d) == 1:
+                return path[path.index(d):] + [d] if d in path else [k, d]
+            if d not in state and (c := visit(d, path + [d])):
+                return c
+        state[k] = 2
+        return None
+
+    for k in deps:
+        if k not in state and (c := visit(k, [k])):
+            return c
+    return None
 
 
 class AgentApi:
@@ -278,6 +387,152 @@ class AgentApi:
         return self._request(agent, {"kind": "question", "question": question,
                                      "options": options}, context)
 
+    def _proposal_issues(self, raw: Any) -> list[dict[str, Any]]:
+        issues, keys = [], set()
+        for i, it in enumerate(_list(raw, "issues", MAX_ISSUES), 1):
+            it = _obj(it, f"issues[{i}]", ("key", "title", "body", "repo", "priority",
+                                          "estimateTokens", "dependsOn", "phase"))
+            key = clean(it["key"], "key", 40)
+            if not KEY_RE.match(key):
+                raise ToolError(f"issue key {key[:40]!r} must be letters, digits, . _ -")
+            if key in keys:
+                raise ToolError(f"issue key {key} is used twice")
+            keys.add(key)
+            repo = clean(it["repo"], "repo", 140)
+            if not REPO_RE.match(repo):
+                raise ToolError(f"issue {key}: repo must be OWNER/NAME")
+            if it["priority"] not in ("P0", "P1", "P2"):
+                raise ToolError(f"issue {key}: priority must be P0, P1 or P2")
+            est = it["estimateTokens"]
+            if type(est) is not int or not 0 < est <= 10**10:
+                raise ToolError(f"issue {key}: estimateTokens must be a positive integer")
+            deps = [clean(d, "dependsOn entry", 40) for d in _list(it["dependsOn"], "dependsOn")]
+            issues.append({"key": key, "title": _line(it["title"], "title", MAX_SHORT),
+                           "body": clean(it["body"], "body", MAX_TEXT), "repo": repo,
+                           "priority": it["priority"], "estimateTokens": est,
+                           "dependsOn": deps, "phase": _line(it["phase"], "phase", 60)})
+        graph = {i["key"]: i["dependsOn"] for i in issues}
+        for k, deps in graph.items():
+            for d in deps:
+                if d not in graph:
+                    raise ToolError(f"issue {k} depends on {d[:40]}, which isn't in the proposal")
+                if d == k:
+                    raise ToolError(f"issue {k} depends on itself")
+            if len(set(deps)) != len(deps):
+                raise ToolError(f"issue {k} lists a dependency twice")
+        if cycle := find_cycle(graph):
+            raise ToolError("dependsOn has a cycle: " + " -> ".join(cycle))
+        return issues
+
+    @staticmethod
+    def _env_name(value: Any, agent: dict[str, Any], what: str) -> str:
+        var = clean(value, what, 64)
+        if not ENV_RE.match(var):
+            raise ToolError(f"{what} {var[:40]!r} must be UPPER_SNAKE_CASE")
+        rules = agent.get("reserved_env") or {}
+        if var in rules.get("names", []) or var.startswith(tuple(rules.get("prefixes", []))) \
+                or var.endswith(tuple(rules.get("suffixes", []))):
+            raise ToolError(f"{var} is reserved and can't be used")
+        return var
+
+    def _proposal_workbench(self, raw: Any, agent: dict[str, Any]) -> dict[str, Any]:
+        wb = _obj(raw, "workbench", optional=("grants", "hosts", "credentials", "variables",
+                                              "logOnly"))
+        out: dict[str, Any] = {"grants": [], "hosts": [], "credentials": []}
+        for g in _list(wb.get("grants", []), "grants"):
+            g = _obj(g, "a grant", ("repo",), SCOPES)
+            repo = clean(g["repo"], "repo", 140)
+            if not REPO_RE.match(repo):
+                raise ToolError("grant repo must be OWNER/NAME")
+            grant = {"repo": repo}
+            for scope in SCOPES:
+                grant[scope] = g.get(scope, "none")
+                if grant[scope] not in ACCESS:
+                    raise ToolError(f"{scope} must be none, read or write")
+            out["grants"].append(grant)
+        out["hosts"] = [check_domain(h) for h in _list(wb.get("hosts", []), "hosts")]
+        stored = {c.get("name") for c in agent.get("credentials") or []}
+        for c in _list(wb.get("credentials", []), "credentials"):
+            c = _obj(c, "a credential", ("name", "envVar"))
+            name = clean(c["name"], "name", 40)
+            if name not in stored:
+                raise ToolError(f"no stored credential named {name[:40]}; see list_credentials, "
+                                "or describe a new one under needs.credentials")
+            out["credentials"].append({"name": name,
+                                       "envVar": self._env_name(c["envVar"], agent, "envVar")})
+        if "variables" in wb:
+            out["variables"] = []
+            for v in _list(wb["variables"], "variables"):
+                v = _obj(v, "a variable", ("name", "value"))
+                out["variables"].append({
+                    "name": self._env_name(v["name"], agent, "variable name"),
+                    "value": _line(v["value"], "variable value", MAX_VALUE)})
+        if "logOnly" in wb:
+            if not isinstance(wb["logOnly"], bool):
+                raise ToolError("logOnly must be true or false")
+            out["logOnly"] = wb["logOnly"]
+        return out
+
+    @staticmethod
+    def _proposal_needs(raw: Any) -> dict[str, Any]:
+        needs = _obj(raw, "needs", optional=("credentials", "hosts", "manual", "outside"))
+        out: dict[str, Any] = {"credentials": [], "hosts": [], "manual": [], "outside": []}
+        for c in _list(needs.get("credentials", []), "needs.credentials"):
+            c = _obj(c, "a needed credential",
+                     ("name", "description", "hosts", "scope", "delivery", "reason"))
+            name = clean(c["name"], "name", 40)
+            if not CRED_RE.match(name) or name == "github":
+                raise ToolError("credential name must be lower-case letters, digits and dashes, "
+                                "not 'github'")
+            if c["delivery"] not in ("injected", "exposed"):
+                raise ToolError("delivery must be injected or exposed")
+            out["credentials"].append({
+                "name": name, "description": clean(c["description"], "description", MAX_REASON),
+                "hosts": [check_domain(h) for h in _list(c["hosts"], "hosts")],
+                "scope": clean(c["scope"], "scope", MAX_SHORT), "delivery": c["delivery"],
+                "reason": clean(c["reason"], "reason", MAX_REASON)})
+        for h in _list(needs.get("hosts", []), "needs.hosts"):
+            h = _obj(h, "a needed host", ("host", "reason"))
+            out["hosts"].append({"host": check_domain(h["host"]),
+                                 "reason": clean(h["reason"], "reason", MAX_REASON)})
+        for kind in ("manual", "outside"):
+            for m in _list(needs.get(kind, []), f"needs.{kind}"):
+                m = _obj(m, f"a {kind} need", ("text", "reason"))
+                out[kind].append({"text": clean(m["text"], "text", MAX_REASON),
+                                  "reason": clean(m["reason"], "reason", MAX_REASON)})
+        return out
+
+    def _propose(self, agent: dict[str, Any], args: dict[str, Any]) -> str:
+        proposal: dict[str, Any] = {
+            "title": _line(args.get("title"), "title", MAX_SHORT),
+            "summary": clean(args.get("summary"), "summary", MAX_TEXT),
+            "issues": self._proposal_issues(args.get("issues")),
+            "workbench": self._proposal_workbench(args.get("workbench") or {}, agent),
+            "needs": self._proposal_needs(args.get("needs") or {}),
+            "risks": [clean(r, "risk", MAX_REASON)
+                      for r in _list(args.get("risks", []), "risks")],
+            "questions": [clean(q, "question", MAX_REASON)
+                          for q in _list(args.get("questions", []), "questions")],
+        }
+        reject_secrets(proposal)
+        if len(json.dumps(proposal, separators=(",", ":"))) > MAX_PROPOSAL:
+            raise ToolError(f"the proposal is larger than {MAX_PROPOSAL // 1024} KB")
+        run = agent.get("run")
+        with self._lock:
+            entries = [e for e in self._read("proposals.jsonl") if e.get("event") == "proposal"]
+            if self._today(entries) >= MAX_PROPOSALS_PER_DAY:
+                raise ToolError("too many proposals in the last 24 hours")
+            revision = 1 + max((int(e.get("revision") or 0) for e in entries
+                                if e.get("run") == run), default=0)
+            pid = "pp-" + secrets.token_hex(4)
+            self._append("proposals.jsonl", {
+                "event": "proposal", "id": pid, "run": run, "revision": revision,
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "proposal": proposal})
+        return (f"Proposal {pid} (revision {revision}) was recorded for the user. It is only a "
+                "proposal: nothing in it is granted until the user accepts it. Calling "
+                "propose_plan again replaces it.")
+
     def call(self, name: str, args: dict[str, Any], agent: dict[str, Any], allowed: Any) -> str:
         tool = next((t for t in TOOLS if t["name"] == name), None)
         if tool is None:
@@ -301,6 +556,8 @@ class AgentApi:
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     "run": agent.get("run"), "state": state, "summary": summary})
             return "Recorded."
+        if name == "propose_plan":
+            return self._propose(agent, args)
         if name == "ask_user":
             return self._ask(agent, args)
         reason = clean(args.get("reason"), "reason", MAX_REASON)

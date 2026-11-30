@@ -520,7 +520,8 @@ class Requests(Base):
         tools = json.loads((await self.rpc("tools/list")).content)["result"]["tools"]
         self.assertEqual([t["name"] for t in tools], [
             "request_egress", "list_credentials", "request_secret", "request_repo",
-            "request_variable", "ask_user", "check_requests", "report_status"])
+            "request_variable", "ask_user", "propose_plan", "check_requests",
+            "report_status"])
 
     async def test_bad_http(self):
         self.assertEqual((await self.post(b"", method="GET")).status_code, 405)
@@ -528,7 +529,7 @@ class Requests(Base):
         self.assertEqual((await self.post(b"nope")).status_code, 400)
         self.assertEqual((await self.post(b"[" * 60000)).status_code, 400)
         self.assertEqual((await self.post(b"[]")).status_code, 400)
-        self.assertEqual((await self.post(b"x" * 70000)).status_code, 413)
+        self.assertEqual((await self.post(b"x" * 200000)).status_code, 413)
 
     async def test_answered_locally_in_log_mode(self):
         write_policy(self.policy, mode="log")
