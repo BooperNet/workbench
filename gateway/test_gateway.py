@@ -16,6 +16,7 @@ import unittest
 from mitmproxy.test import taddons, tflow
 
 import gateway as gw
+from test_github_guard import push
 
 PH = "wb-placeholder-github"
 REAL = "ghs_realtoken123"
@@ -84,6 +85,7 @@ class Base(unittest.IsolatedAsyncioTestCase):
         f.request.method, f.request.path = method, path
         f.request.content = body
         f.request.headers["host"] = host
+        f.request.headers["content-type"] = "application/json"
         if auth:
             f.request.headers["authorization"] = auth
         await self.addon.request(f)
@@ -197,12 +199,13 @@ class Inject(Base):
         self.assertNotIn(REAL, json.dumps(self.log_entries()))
 
     async def test_graphql_injected(self):
-        f = await self.https("api.github.com", "/graphql", "POST", f"bearer {PH}")
+        f = await self.https("api.github.com", "/graphql", "POST", f"bearer {PH}",
+                             b'{"query":"{viewer{login}}"}')
         self.assertEqual(f.request.headers["authorization"], f"bearer {REAL}")
 
     async def test_git_basic_injected(self):
         auth = "Basic " + base64.b64encode(f"x-access-token:{PH}".encode()).decode()
-        f = await self.https("github.com", "/BooperNet/hello.git/git-receive-pack", "POST", auth)
+        f = await self.https("github.com", "/BooperNet/hello.git/git-receive-pack", "POST", auth, b"0000")
         decoded = base64.b64decode(f.request.headers["authorization"].split()[1]).decode()
         self.assertEqual(decoded, f"x-access-token:{REAL}")
 
@@ -240,16 +243,45 @@ class Inject(Base):
 
     async def test_push_to_main_denied(self):
         auth = "Basic " + base64.b64encode(f"x-access-token:{PH}".encode()).decode()
-        cmd = b"0094" + b"a" * 40 + b" " + b"b" * 40 + b" refs/heads/main\x00 report-status side-band-64k\n0000PACK"
+        cmd = push("refs/heads/main")
         f = await self.https("github.com", "/BooperNet/hello.git/git-receive-pack", "POST", auth, cmd)
         self.assertEqual(f.response.status_code, 403)
-        self.assertIn(b"push to main", f.response.content)
+        self.assertIn(b"only push to wb/", f.response.content)
+        self.assertEqual(self.log_entries()[-1]["why"], "github-write")
 
     async def test_push_to_branch_allowed(self):
         auth = "Basic " + base64.b64encode(f"x-access-token:{PH}".encode()).decode()
-        cmd = b"0094" + b"0" * 40 + b" " + b"b" * 40 + b" refs/heads/main-fix\x00 report-status\n0000PACK"
+        cmd = push("refs/heads/wb/main-fix")
         f = await self.https("github.com", "/BooperNet/hello.git/git-receive-pack", "POST", auth, cmd)
         self.assertIsNone(f.response)
+
+    async def test_write_allowlist_needs_no_policy(self):
+        # Old policies, log-only mode and other credentials don't turn it off.
+        for overrides in ({"mode": "log"}, {}):
+            write_policy(self.policy, **overrides)
+            with open(self.policy) as fh:
+                doc = json.load(fh)
+            doc["secrets"][0]["deny"] = []
+            doc["secrets"][0]["name"] = "another-credential"
+            with open(self.policy, "w") as fh:
+                json.dump(doc, fh)
+            self.addon.reload(force=True)
+            for auth in (f"token {PH}", "token some-other-token", None):
+                f = await self.https("api.github.com", "/repos/BooperNet/hello/git/refs/heads/main",
+                                     "PATCH", auth, b"{}")
+                self.assertEqual(f.response.status_code, 403)
+                self.assertEqual(self.log_entries()[-1]["why"], "github-write")
+
+    async def test_compressed_graphql_denied(self):
+        f = tflow.tflow(resp=False)
+        f.request.scheme, f.request.host, f.request.port = "https", "api.github.com", 443
+        f.request.method, f.request.path = "POST", "/graphql"
+        f.request.headers["host"] = "api.github.com"
+        f.request.headers["content-type"] = "application/json"
+        f.request.headers["Content-Encoding"] = "gzip"
+        f.request.content = b'{"query":"{viewer{login}}"}'
+        await self.addon.request(f)
+        self.assertEqual(f.response.status_code, 403)
 
     async def test_streamed_body_fails_closed(self):
         f = tflow.tflow(resp=False)
@@ -382,7 +414,7 @@ class Multi(Base):
         self.assertEqual(len(self.resolved), n)
 
     async def test_graphql_spanning_groups_denied(self):
-        q = json.dumps({"query": "mutation{x}", "variables": {"a": "I_kwDOdocs0001", "b": "PR_kwDOhello01"}}).encode()
+        q = json.dumps({"query": "query{x}", "variables": {"a": "I_kwDOdocs0001", "b": "PR_kwDOhello01"}}).encode()
         f = await self.https("api.github.com", "/graphql", "POST", f"bearer {PH}", q)
         self.assertEqual(f.response.status_code, 403)
         self.assertIn(b"different permissions", f.response.content)

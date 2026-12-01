@@ -119,7 +119,9 @@ DEFAULT_CONFIG = {
     "runs_keep": 3,
 }
 
-# Requests the GitHub credential is never used for, whatever its scope.
+# Requests the GitHub credential is never used for, whatever its scope. This is
+# a second layer: gateway/github_guard.py decides which writes are allowed.
+# Don't rely on these names alone, because they can't cover every way to write.
 # Regexes: method/path are full matches, body is searched (see gateway.py).
 REPO = r"/repos/[^/]+/[^/]+"
 GITHUB_DENY = [
