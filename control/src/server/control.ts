@@ -351,6 +351,9 @@ export class Control {
     } else {
       errors.push("GitHub App is not configured: repositories and PRs are unavailable");
     }
+    for (const w of workbenches) {
+      if (this.state.lockedAt(w.name)) errors.push(`${w.name} is locked after repeated blocked attempts. Check its egress log, then run "wb unlock ${w.name}" on the Mac.`);
+    }
     for (const f of this.resumeFailures.values()) {
       if (f.tries >= MAX_RESUME_TRIES) errors.push(`${f.workbench}: could not resume the run after your decision (${f.error}). Resume it by hand.`);
     }
@@ -581,6 +584,7 @@ export class Control {
     this.ticking = true;
     try {
       const containers = await this.containers();
+      await this.stopLocked(containers);
       await this.collectFinished(containers);
       await this.sweep();
       this.announce();
@@ -592,6 +596,26 @@ export class Control {
       logError("tick", e);
     } finally {
       this.ticking = false;
+    }
+  }
+
+  /**
+   * The gateway already refuses everything for a locked workbench. This also
+   * stops its containers. Only `wb unlock` on the Mac removes the lock: there
+   * is deliberately no route for it.
+   */
+  private async stopLocked(containers: Container[]): Promise<void> {
+    for (const name of this.state.workbenchNames()) {
+      if (!this.state.lockedAt(name) || !containers.some((c) => c.workbench === name && c.state === "running")) continue;
+      try {
+        await this.locks.run(`wb:${name}`, async () => {
+          if (!this.state.lockedAt(name)) return; // unlocked while we waited
+          await this.wb(["stop", name]);
+          this.audit("stopped locked workbench", name, "repeated blocked attempts", "control plane");
+        });
+      } catch (e) {
+        logError("stop locked workbench", e);
+      }
     }
   }
 
@@ -667,6 +691,11 @@ export class Control {
       return true;
     };
     for (const name of this.state.workbenchNames()) {
+      const locked = this.state.lockedAt(name);
+      if (locked && isNew(`${name}/locked/${locked}`)) {
+        this.audit("kill switch locked workbench", name, "repeated blocked attempts", `gateway:${name}`);
+        this.notifier.add(name, "locked");
+      }
       for (const r of this.state.requests(name)) {
         if (!isNew(`${name}/${r.id}`)) continue;
         this.audit(`requested ${r.kind}`, describeRequest(r), undefined, `agent:${name}`);

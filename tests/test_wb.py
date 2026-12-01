@@ -949,6 +949,62 @@ def limits(five=0.83, seven=0.23, **info):
         **info}})
 
 
+class KillSwitch(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        for patch in (mock.patch.object(wb, "WB_HOME", home),
+                      mock.patch.object(wb, "load_wb", lambda n: dict(WB)),
+                      mock.patch.object(wb, "load_config", lambda: CFG)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.lock = wb.lock_path("t")
+        self.lock.parent.mkdir(parents=True)
+        self.lock.write_text('{"at":"2026-12-01T10:00:00Z","run":"r1","reason":"3 requests"}')
+        self.args = SimpleNamespace(name="t")
+
+    def test_nothing_starts_while_locked(self):
+        with mock.patch.object(wb, "podman", side_effect=AssertionError), \
+                mock.patch.object(wb, "run_containers", return_value=[]):
+            for start in (lambda: wb.cmd_start(self.args), lambda: wb.cmd_recreate(self.args),
+                          lambda: wb.start_run(CFG, dict(WB), "r2", [], {})):
+                with self.assertRaisesRegex(wb.WbError, "wb unlock t"):
+                    start()
+
+    def test_unlock_stops_everything_first_and_keeps_a_record(self):
+        for content in (self.lock.read_text(), "broken", "[]"):
+            self.lock.write_text(content)
+            stopped = []
+
+            def podman(*a, **kw):
+                self.assertTrue(self.lock.exists())
+                if a[0] == "stop":
+                    stopped.append(a[-1])
+                else:  # the rename, inside the VM
+                    self.assertEqual(stopped, ["wb-t-gw"])
+                    self.assertEqual(a[-2], "/logs/lockdown.json")
+                    self.lock.rename(self.lock.parent / Path(a[-1]).name)
+
+            out = io.StringIO()
+            with mock.patch.object(wb, "podman", podman), redirect_stdout(out), \
+                    mock.patch.object(wb, "containers_of", return_value=[
+                        {"Names": ["wb-t-gw"], "State": "running"},
+                        {"Names": ["wb-t-run-x"], "State": "exited"}]):
+                wb.cmd_unlock(self.args)
+            self.assertEqual(stopped, ["wb-t-gw"])
+            self.assertFalse(self.lock.exists())
+            self.assertIn("unlocked t", out.getvalue())
+            wb.refuse_if_locked("t")
+        self.assertTrue(list(self.lock.parent.glob("unlocked-*.json")))
+
+    def test_unlock_fails_if_the_lock_is_still_there(self):
+        with mock.patch.object(wb, "podman"), redirect_stdout(io.StringIO()), \
+                mock.patch.object(wb, "containers_of", return_value=[]), \
+                self.assertRaisesRegex(wb.WbError, "still locked"):
+            wb.cmd_unlock(self.args)
+
+
 class Usage(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

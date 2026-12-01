@@ -69,6 +69,15 @@ class Rest(Case):
         ):
             self.assertIsNotNone(self.rest(method, R + path), f"{method} {path}")
 
+    def test_bodies_must_be_readable_json(self):
+        path = R + "/issues/3/comments"
+        self.assertIsNone(self.rest("POST", path, body=b""))
+        self.assertIsNone(self.rest("POST", path, body=b'{"body":"x"}'))
+        for body in (None, b"body=x", b'{"a":1,"a":2}', '{"body":"x"}'.encode("utf-16"),
+                     b"[" * 100_000 + b"]" * 100_000):
+            self.assertIsNotNone(self.rest("POST", path, body=body), (body or b"")[:20])
+        self.assertIsNotNone(self.rest("POST", path, headers={**JSON, "content-encoding": "gzip"}))
+
     def test_path_tricks_refused(self):
         for path in (R + "/pulls/3/../../git/refs", R + "/pulls/", R + "//pulls",
                      R + "/pulls%2f3", R + "/pulls/3%2fmerge", R + "/pulls\n",

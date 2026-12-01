@@ -45,6 +45,29 @@ run approved issues in order, within your Claude usage limits (Phase 5).
   GitHub hosts bound to a credential. Without one, the traffic isn't decrypted.
   `GITHUB_DENY` in `bin/wb` still applies on top, and also blocks reads of
   some settings.
+- **Leak check** ([`leak_check.py`](gateway/leak_check.py)). Requests to the
+  decrypted GitHub hosts are blocked if their URL, headers (except
+  `Authorization`) or text seem to contain a Claude, GitHub, Slack or npm
+  credential, or a private key. JSON is also checked decoded, and REST writes
+  with a body must be valid JSON, uncompressed. The value is never logged. This
+  mainly catches accidents: it **can't see files or commit messages in a
+  push**, secrets that are split or encoded, or other hosts.
+- **Kill switch.** Within an hour, 3 requests blocked by the leak check, or 20
+  other refused GitHub requests, lock the workbench. Blocked hosts don't count.
+  The gateway refuses everything and restarts to cut open connections. The lock
+  is a file (`logs/lockdown.json`) that workbenches can't reach, so it survives
+  restarts. The control plane stops the containers, notifies you and shows a
+  warning. Nothing can start until you unlock it on the Mac; the control panel
+  can't. Counts start again when the gateway restarts. To unlock:
+
+  ```sh
+  bin/wb egress <name> --denied   # what happened
+  bin/wb unlock <name>            # shows the reason; the workbench stays stopped
+  bin/wb start <name>
+  ```
+
+  If the leak check blocked a real credential, rotate it: it may also have been
+  sent somewhere the check can't see.
 - GitHub credentials are either **GitHub App** installation tokens minted by
   the gateway or a fine-grained PAT (fallback). Permissions are set per repo;
   the gateway mints one token per distinct permission set and picks it by

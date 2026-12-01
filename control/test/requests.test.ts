@@ -258,6 +258,30 @@ describe("tick", () => {
     expect(ctx.sent.map((m) => m.body)).toEqual(["demo: run is blocked"]);
   });
 
+  it("stops a locked workbench, says so once, and never unlocks it", async () => {
+    ctx.control.setNotify("on");
+    await ctx.control.tick();
+    expect(ctx.ran("stop")).toEqual([]);
+    const lock = join(ctx.home, "workbenches/demo/logs/lockdown.json");
+    writeFileSync(lock, JSON.stringify({ at: "2026-12-01T10:00:00Z", reason: EVIL }));
+    await ctx.control.tick();
+    expect(ctx.ran("stop").map((c) => c.cmd)).toEqual([["stop", "demo"]]);
+    ctx.opts.gateway = "exited";
+    ctx.opts.running = false;
+    await ctx.control.tick();
+    expect(ctx.ran("stop")).toHaveLength(1);
+    expect(ctx.sent.map((m) => m.body)).toEqual(["demo: locked by the kill switch"]);
+    const errors = (await ctx.control.snapshot("me@x")).errors.join();
+    expect(errors).toContain('run "wb unlock demo" on the Mac');
+    expect(errors + JSON.stringify(readAudit(ctx.cfg.dataDir))).not.toContain(EVIL);
+    writeFileSync(lock, "broken");
+    ctx.opts.gateway = "running";
+    await ctx.control.tick();
+    expect(ctx.ran("stop")).toHaveLength(2);
+    expect(ctx.ran("unlock")).toEqual([]);
+    expect(existsSync(lock)).toBe(true);
+  });
+
   it("sweeps only when there is something to sweep", async () => {
     await ctx.control.tick();
     expect(ctx.ran("sweep")).toEqual([]);
