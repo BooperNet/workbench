@@ -24,6 +24,7 @@ const issue = (number: number, login: string | null, over: object = {}) => ({
 });
 const pull = (number: number, from: string | null, login = "someone") => ({
   number, title: `P${number}`, html_url: `https://github.com/O/hello/pull/${number}`, body: "", created_at: "2026-12-01T10:00:00Z",
+  state: "open", base: { ref: "main", sha: "b".repeat(40) },
   head: { ref: "wb/x", sha: "abc", repo: from === null ? null : { full_name: from } }, user: { login },
 });
 const page = (path: string) => Number(/[?&]page=(\d+)/.exec(path)?.[1] ?? 1);
@@ -96,6 +97,20 @@ describe("pull requests", () => {
     const { gh, paths } = setup(answer);
     expect((await gh.pulls(["O/hello"], () => undefined)).map((p) => p.number).sort()).toEqual([1, 4]);
     expect(paths.some((p) => /\/pulls\/[235]\b/.test(p))).toBe(false);
+  });
+
+  it("describes one commit, even if there's a push while it's being read", async () => {
+    const NEW = "n".repeat(40);
+    const { gh, paths } = setup((path) => {
+      const one = /\/pulls\/1$/.test(path);
+      if (one || /\/pulls\?/.test(path)) {
+        const p = { ...pull(1, "O/hello"), additions: one ? 500 : 1 };
+        return one ? { ...p, head: { ...p.head, sha: NEW } } : [p];
+      }
+      return path.includes("/check-runs") ? { check_runs: [] } : [];
+    });
+    expect(await gh.pulls(["O/hello"], () => undefined)).toMatchObject([{ head: NEW, additions: 500, base: "main", baseSha: "b".repeat(40) }]);
+    expect(paths.filter((p) => p.includes("/check-runs"))).toEqual([expect.stringContaining(NEW)]);
   });
 
   it("knows a fork, also when it was deleted", async () => {

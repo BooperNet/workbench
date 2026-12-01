@@ -94,7 +94,7 @@ export interface OpenIssueData {
 
 export interface OpsDeps {
   plans: Plans;
-  github: Pick<PlanGitHub, "createIssue" | "updateIssue" | "closeNotPlanned" | "addSubIssue" | "dependencies" | "setDependencies"
+  github: Pick<PlanGitHub, "createIssue" | "updateIssue" | "closeNotPlanned" | "addSubIssue" | "removeSubIssue" | "deleteItem" | "dependencies" | "setDependencies"
     | "createProject" | "listProjects" | "ensureFields" | "addItem" | "setFields" | "moveItem" | "issue" | "openIssues">;
   userLogin: string;
   owner(): Promise<string>;
@@ -402,6 +402,24 @@ export class PlanOps {
     const after = dir === "down" ? other.itemId : order[order.indexOf(other.itemId) - 1];
     await this.d.github.moveItem(email, this.d.plans.get(id).projectId, issue.itemId, after);
     this.d.audit("moved issue", ref, dir);
+    await this.refresh(id);
+  }
+
+  /**
+   * Take an issue out of a plan, without changing the issue. Its approval goes
+   * first: if GitHub fails after that, it's still in the plan but can't run,
+   * and this can be tried again.
+   */
+  async removeIssue(email: string, id: string, ref: IssueRef): Promise<void> {
+    const data = await this.d.plans.read(id);
+    const issue = find(data, ref);
+    const plan = this.d.plans.get(id);
+    this.d.plans.forget(id, ref);
+    // Unlinking is last: once that's done, the issue can't be found in the plan.
+    if (issue.itemId) await this.d.github.deleteItem(email, plan.projectId, issue.itemId);
+    await this.d.github.removeSubIssue(email, data.parent, issue.databaseId);
+    this.unplannedCache = undefined;
+    this.d.audit("removed issue from plan", ref, `${this.title(id)}, and its approval`);
     await this.refresh(id);
   }
 

@@ -29,6 +29,7 @@ function world() {
     main: MAIN, behind: 0, unreleased: 0, releaseBehind: 0, released: RELEASED as string | undefined, parentAhead: 0,
     commits: {} as Record<string, MergeCommit>, updates: [] as string[], merges: [] as string[], sent: [] as string[], notes: 0,
     audit: [] as string[], mergeError: undefined as Error | undefined, updateError: undefined as Error | undefined, sendError: "",
+    reviews: [] as { id: number; head: string }[], approvalReads: 0, approvalError: false,
     onCheckMain: undefined as (() => void) | undefined, mergedAnyway: false,
     config: { login: BOT, agent: AGENT, repos: { "o/r": "ci / result" } } as MergeConfig | undefined,
   };
@@ -50,7 +51,7 @@ function world() {
   const make = () => {
     const plans = new Plans(w.dir, deps);
     const merger = new Merger({
-      plans, config: () => w.config, available: async () => w.available, now: () => w.now, notify: () => { w.notes++; },
+      plans, user: ME, config: () => w.config, available: async () => w.available, now: () => w.now, notify: () => { w.notes++; },
       audit: (a, t, _d, actor) => { w.audit.push(`${actor}: ${a} ${t}`); },
       sendBack: async (_wb, run, message) => { w.sent.push(message); if (w.sendError) throw new Error(w.sendError); Object.assign(w.runs.find((r) => r.id === run)!, { status: "running" }); w.runs.find((r) => r.id === run)!.rounds++; },
       github: {
@@ -61,6 +62,11 @@ function world() {
           : head === sha("7") || (base === w.main && head === MAIN) ? { ahead: w.parentAhead, behind: 0 } : { ahead: 1, behind: w.behind }),
         commit: async (_r, s) => w.commits[s]!,
         released: async () => w.released,
+        approval: async (_r, _n, h) => {
+          w.approvalReads++;
+          if (w.approvalError) throw new Error("down");
+          return w.reviews.filter((r) => r.head === h).pop()?.id;
+        },
         updateBranch: async (_r, n, h) => { w.updates.push(`${n} ${h}`); if (w.updateError) throw w.updateError; },
         merge: async (_r, n, h) => {
           w.merges.push(`${n} ${h}`);
@@ -101,6 +107,7 @@ async function review() {
     w, id, end, merged,
     get plans() { return plans; },
     round: () => merger.round(),
+    handling: (repo: string, n: number) => merger.handling(repo, n),
     restart: () => { ({ plans, merger } = make()); },
     state: () => plans.get(id).records[A]!.merge,
     status: (n = 1) => statusOf(w.issues[n - 1]!, plans.get(id).records[`O/r#${n}`], ME, (r) => plans.isMerged(r)),
@@ -384,17 +391,67 @@ describe("failures", () => {
 
   it("asks once when GitHub refuses, and tries again only after a while", async () => {
     const s = await review();
-    s.w.mergeError = new CommandError("GitHub 405: Waiting on code owner review", 400);
+    s.w.mergeError = new CommandError("GitHub 405: Waiting on something else", 400);
     for (let i = 0; i < 5; i++) await s.round();
+    expect(s.w.approvalReads).toBe(0);
     expect(s.w.merges).toHaveLength(1);
     expect(s.state()!.merging).toBeUndefined();
     for (let i = 0; i < 3; i++) { s.w.now += 5 * 60_000; await s.round(); }
     expect(s.w.merges).toHaveLength(4);
-    expect([s.w.notes, s.status().why]).toEqual([1, expect.stringContaining("code owner review")]);
-    s.w.mergeError = undefined; // the user has approved it
+    expect([s.w.notes, s.status().why]).toEqual([1, expect.stringContaining("something else")]);
+    s.w.mergeError = undefined;
     s.w.now += 5 * 60_000;
     await s.round();
     expect(s.status().state).toBe("done");
+  });
+
+  it("merges soon after the user approves a protected file, trying once per approval", async () => {
+    const s = await review();
+    s.w.mergeError = new CommandError("GitHub 405: Waiting on code owner review from me", 400);
+    s.w.reviews = [{ id: 1, head: EVIL }]; // another commit
+    for (let i = 0; i < 4; i++) { await s.round(); s.w.now += 20_000; }
+    expect([s.w.merges.length, s.w.notes]).toEqual([1, 1]);
+    expect(s.status().why).toBe("Pull request #7 changes a protected file. Approve it, and the merge bot will merge it.");
+    s.w.approvalError = true;
+    await s.round();
+    s.w.approvalError = false;
+    s.w.reviews.push({ id: 2, head: HEAD });
+    for (let i = 0; i < 4; i++) { await s.round(); s.w.now += 20_000; }
+    expect(s.w.merges).toHaveLength(2); // GitHub still refused, and it isn't repeated
+    s.restart();
+    await s.round();
+    expect(s.w.merges).toHaveLength(2);
+    s.w.mergeError = undefined;
+    s.w.reviews.push({ id: 3, head: HEAD });
+    await s.round();
+    expect([s.status().state, s.w.notes]).toEqual(["done", 1]);
+  });
+
+  it("still checks everything after an approval", async () => {
+    for (const stop of ["off", "paused", "pushed"]) {
+      const s = await review();
+      s.w.mergeError = new CommandError("GitHub 405: Waiting on code owner review from me", 400);
+      await s.round();
+      s.w.mergeError = undefined;
+      s.w.reviews = [{ id: 2, head: HEAD }];
+      if (stop === "off") s.w.config = undefined;
+      if (stop === "paused") s.plans.setScheduler(s.id, "paused");
+      if (stop === "pushed") { s.w.pulls[7]!.head = EVIL; s.w.checks[EVIL] = "success"; s.w.reviews.push({ id: 3, head: EVIL }); }
+      await s.round();
+      expect(s.w.merges, stop).toHaveLength(1);
+      expect(s.status().state, stop).toBe("review");
+    }
+  });
+
+  it("says which PRs it handles", async () => {
+    const s = await review();
+    expect(s.handling("o/R", 7)).toEqual({ why: undefined, needsUser: false });
+    expect([s.handling("O/r", 8), s.handling("O/other", 7)]).toEqual([undefined, undefined]);
+    s.plans.setScheduler(s.id, "paused");
+    expect(s.handling("O/r", 7)).toBeUndefined();
+    s.plans.setScheduler(s.id, "running");
+    await s.round();
+    expect(s.handling("O/r", 7)).toBeUndefined(); // merged
   });
 
   it("changes nothing when GitHub can't be read", async () => {
@@ -468,6 +525,17 @@ describe("GitHub client", () => {
       { path: "/repos/O/r/pulls/7/merge", method: "PUT", body: { merge_method: "squash", sha: HEAD } },
       { path: "/repos/O/r/pulls/7/update-branch", method: "PUT", body: { expected_head_sha: HEAD } },
     ]);
+  });
+
+  it("only counts the user's own current approval of that commit", async () => {
+    const r = (id: number, state: string, over: object = {}) => ({ id, state, commit_id: HEAD, user: { login: "BjornarFL" }, ...over });
+    const ask = (reviews: object[], user = ME) => client(() => reviews).gh.approval("O/r", 7, HEAD, user);
+    expect(await ask([r(1, "APPROVED"), r(2, "COMMENTED")])).toBe(1);
+    for (const reviews of [[], [r(1, "APPROVED", { commit_id: EVIL })], [r(1, "APPROVED", { user: { login: "other" } })], [r(1, "APPROVED", { user: null })],
+      [r(1, "DISMISSED")], [r(1, "APPROVED"), r(2, "CHANGES_REQUESTED")], [r(1, "APPROVED"), r(2, "DISMISSED")], [r(1, "COMMENTED")]]) {
+      expect(await ask(reviews), JSON.stringify(reviews)).toBeUndefined();
+    }
+    expect(await ask([r(1, "APPROVED", { user: { login: "" } })], "")).toBeUndefined();
   });
 
   it("treats anything unclear as an error", async () => {

@@ -299,6 +299,13 @@ export interface PullRequest {
   files: number;
   reviewState: "review-needed" | "approved" | "changes-requested" | "merged";
   closesIssue?: number;
+  /** The commit that the checks and counts above are for. */
+  head: string;
+  /** The branch it would be merged into, and that branch's commit. */
+  base: string;
+  baseSha: string;
+  /** Set if the merge bot handles it. */
+  automerge?: { why?: string; needsUser: boolean };
 }
 
 export interface Deployment {

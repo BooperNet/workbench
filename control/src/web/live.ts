@@ -266,9 +266,9 @@ const liveActions: Partial<typeof actions> = {
   deleteCredential(name) {
     void act(undefined, () => api("DELETE", `/api/credentials/${enc(name)}`), () => `${name} deleted`);
   },
-  reviewPr(repo, number, kind, comment) {
+  reviewPr(repo, number, kind, head, comment) {
     const pending = { approve: "Approving…", merge: "Approving and merging…", "send-back": "Sending back…" }[kind];
-    void act(pending, () => api<{ message: string }>("POST", `/api/pulls/${repo}/${number}/review`, { kind, comment }), (r) => r.message);
+    void act(pending, () => api<{ message: string }>("POST", `/api/pulls/${repo}/${number}/review`, { kind, head, comment }), (r) => r.message);
   },
   loadIssues(repo) {
     if (loadedIssues.has(repo)) return;
@@ -363,6 +363,9 @@ const liveActions: Partial<typeof actions> = {
   },
   revertIssue(id, ref, hash) {
     void act("Reverting…", () => api("POST", `/api/plans/${enc(id)}/issues/revert`, { ref, hash }), () => `${ref} reverted on GitHub`);
+  },
+  async removeIssue(id, ref) {
+    return !!(await act("Removing…", () => api("POST", `/api/plans/${enc(id)}/issues/remove`, { ref }), () => `${ref} removed from the plan`));
   },
   move(id, ref, dir) {
     void act("Moving…", () => api("POST", `/api/plans/${enc(id)}/issues/move`, { ref, dir: dir < 0 ? "up" : "down" }));

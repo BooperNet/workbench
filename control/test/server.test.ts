@@ -246,16 +246,23 @@ describe("GitHub App JWT", () => {
 });
 
 describe("PR review", () => {
-  function withGithub(author: string, me = "me", fork = false) {
+  const HEAD = "a".repeat(40), PUSHED = "b".repeat(40);
+  function withGithub(author: string, me = "me", over: object = {}, after: object | Error = {}, dismissFails = false) {
     const ctx = setup();
     const calls: string[] = [];
     const gh = {
       canRead: true, canConnect: true,
       repos: async () => [{ repo: "O/hello", private: true, description: "" }],
       connected: () => me,
-      pullInfo: async () => ({ author, fork }),
-      review: async (_e: string, _r: string, _n: number, ev: string) => { calls.push(`review ${ev}`); },
-      merge: async () => { calls.push("merge"); },
+      pullInfo: async () => {
+        const approved = calls.some((c) => c.startsWith("approve"));
+        if (approved && after instanceof Error) throw after;
+        return { author, fork: false, head: HEAD, base: "main", open: true, ...over, ...(approved ? after : {}) };
+      },
+      approve: async (_e: string, _r: string, _n: number, head: string) => { calls.push(`approve ${head}`); return 77; },
+      requestChanges: async () => { calls.push("changes"); },
+      dismissReview: async (_e: string, _r: string, _n: number, id: number) => { calls.push(`dismiss ${id}`); if (dismissFails) throw new Error("no"); },
+      merge: async (_e: string, _r: string, _n: number, head: string) => { calls.push(`merge ${head}`); },
     } as unknown as GitHub;
     const control = new Control(ctx.cfg, async () => ({ code: 0, stdout: "[]", stderr: "" }), gh);
     return { control, calls };
@@ -263,25 +270,68 @@ describe("PR review", () => {
 
   it("approves then merges someone else's PR", async () => {
     const { control, calls } = withGithub("boopernet-workbench[bot]");
-    expect(await control.reviewPr("me@x", "O/hello", 5, "merge")).toBe("Approved and merged hello#5");
-    expect(calls).toEqual(["review APPROVE", "merge"]);
+    expect(await control.reviewPr("me@x", "O/hello", 5, "merge", HEAD)).toBe("Approved and merged hello#5");
+    expect(calls).toEqual([`approve ${HEAD}`, `merge ${HEAD}`]);
   });
 
   it("merges your own PR without an approval GitHub would refuse", async () => {
     const { control, calls } = withGithub("Me");
-    expect(await control.reviewPr("me@x", "O/hello", 4, "merge")).toBe("Merged hello#4");
-    expect(calls).toEqual(["merge"]);
-    await expect(control.reviewPr("me@x", "O/hello", 4, "approve")).rejects.toThrow(/own pull request/);
+    expect(await control.reviewPr("me@x", "O/hello", 4, "merge", HEAD)).toBe("Merged hello#4");
+    expect(calls).toEqual([`merge ${HEAD}`]);
+    await expect(control.reviewPr("me@x", "O/hello", 4, "approve", HEAD)).rejects.toThrow(/own pull request/);
   });
 
   it("never approves, merges or answers a PR from a fork", async () => {
     for (const author of ["stranger", "me"]) {
-      const { control, calls } = withGithub(author, "me", true);
+      const { control, calls } = withGithub(author, "me", { fork: true });
       for (const kind of ["approve", "merge", "send-back"] as const) {
-        await expect(control.reviewPr("me@x", "O/hello", 6, kind, "text")).rejects.toThrow(/fork/);
+        await expect(control.reviewPr("me@x", "O/hello", 6, kind, HEAD, "text")).rejects.toThrow(/fork/);
       }
       expect(calls).toEqual([]);
     }
+  });
+
+  it("only approves or merges the open commit that was looked at, for main", async () => {
+    for (const author of ["boopernet-workbench[bot]", "me"]) {
+      for (const [over, head, why] of [[{}, undefined, /reload/], [{ head: PUSHED }, HEAD, /changed since you opened/],
+        [{ base: "wb/other" }, HEAD, /not main/], [{ open: false }, HEAD, /closed/]] as [object, string | undefined, RegExp][]) {
+        for (const kind of ["approve", "merge"] as const) {
+          const { control, calls } = withGithub(author, "me", over);
+          await expect(control.reviewPr("me@x", "O/hello", 5, kind, head)).rejects.toThrow(why);
+          expect(calls).toEqual([]);
+        }
+      }
+    }
+  });
+
+  it("withdraws an approval if the PR changed during it, or can't be checked, and doesn't merge", async () => {
+    for (const after of [{ head: PUSHED }, { base: "wb/other" }, new Error("down")]) {
+      for (const kind of ["approve", "merge"] as const) {
+        const { control, calls } = withGithub("bot", "me", {}, after);
+        await expect(control.reviewPr("me@x", "O/hello", 5, kind, HEAD)).rejects.toThrow("your approval was withdrawn");
+        expect(calls).toEqual([`approve ${HEAD}`, "dismiss 77"]);
+        const stuck = withGithub("bot", "me", {}, after, true);
+        await expect(stuck.control.reviewPr("me@x", "O/hello", 5, kind, HEAD)).rejects.toThrow("COULDN'T BE WITHDRAWN");
+        expect(stuck.calls).not.toContain(`merge ${HEAD}`);
+      }
+    }
+  });
+
+  it("tells GitHub exactly which commit is approved and merged", async () => {
+    const sent: { path: string; body: unknown }[] = [];
+    const fake = (async (url: string, init: RequestInit = {}) => {
+      sent.push({ path: String(url).replace("https://api.github.com", ""), body: JSON.parse(String(init.body)) });
+      return new Response(JSON.stringify({ id: 9 }));
+    }) as unknown as typeof fetch;
+    const gh = new GitHub({ devToken: "t" }, "/nonexistent", fake);
+    expect(await gh.approve("e", "O/r", 5, HEAD, "ok")).toBe(9);
+    await gh.merge("e", "O/r", 5, HEAD);
+    await gh.dismissReview("e", "O/r", 5, 9, "why");
+    expect(sent).toEqual([
+      { path: "/repos/O/r/pulls/5/reviews", body: { event: "APPROVE", commit_id: HEAD, body: "ok" } },
+      { path: "/repos/O/r/pulls/5/merge", body: { merge_method: "squash", sha: HEAD } },
+      { path: "/repos/O/r/pulls/5/reviews/9/dismissals", body: { message: "why", event: "DISMISS" } },
+    ]);
   });
 
   it("never answers 502/504 for GitHub failures (Cloudflare would hide the message)", () => {

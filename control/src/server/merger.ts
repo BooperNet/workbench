@@ -25,6 +25,8 @@ export interface MergeConfig {
 export interface MergerDeps {
   plans: Plans;
   github: MergeApi;
+  /** The user's GitHub login, whose reviews count for protected files. */
+  user: string;
   /** Read again every time, so that taking a repository out stops it at once. */
   config(): MergeConfig | undefined;
   available(workbench: string): Promise<boolean>;
@@ -105,7 +107,7 @@ export class Merger {
   /** True if something changed on GitHub or in the workbench. */
   private async handle(c: Candidate): Promise<boolean> {
     const before = this.state(c);
-    if (before?.retryAt !== undefined && this.d.now() < before.retryAt) return false;
+    if (before?.retryAt !== undefined && this.d.now() < before.retryAt && !(await this.newlyApproved(c, before))) return false;
     let wait: Wait;
     try {
       return await this.step(c);
@@ -126,6 +128,31 @@ export class Merger {
       this.d.notify(c.plan.records[c.ref]!.attempt!.workbench);
     }
     return false;
+  }
+
+  /**
+   * The user has approved the commit that was waiting for their review, so
+   * there's no need to wait any longer. Once per approval.
+   */
+  private async newlyApproved(c: Candidate, m: MergeState): Promise<boolean> {
+    if (!m.pr || !m.head || m.reviewFor !== m.head) return false;
+    const id = await this.d.github.approval(c.repo, m.pr, m.head, this.d.user).catch(() => undefined);
+    if (!id || id === m.approvalTried) return false;
+    const now = this.allowed(c.plan.id, c.ref);
+    if (!now || now.plan.records[c.ref]!.attempt!.at !== m.attempt) return false;
+    this.save(c, { approvalTried: id });
+    return true;
+  }
+
+  /** What to show for a PR that this handles, or undefined. */
+  handling(repo: string, number: number): { why?: string; needsUser: boolean } | undefined {
+    for (const c of this.candidates()) {
+      const url = PR_URL.exec(this.d.plans.runOf(c.plan.records[c.ref]!.attempt!)?.pr ?? "");
+      if (!url || Number(url[2]) !== number || [url[1]!, c.repo].some((r) => r.toLowerCase() !== repo.toLowerCase())) continue;
+      const m = this.state(c);
+      return { why: m?.why, needsUser: !!m?.needsUser };
+    }
+    return undefined;
   }
 
   private async step(c: Candidate): Promise<boolean> {
@@ -249,8 +276,9 @@ export class Merger {
       return await f();
     } catch (e) {
       if (!(e instanceof CommandError) || e.status === 424) throw e;
-      this.save(c, { ...undo, retryAt: this.d.now() + RETRY_MS });
-      // For example, a protected file needs the user's review.
+      const review = /code owner review/i.test(e.message);
+      this.save(c, { ...undo, retryAt: this.d.now() + RETRY_MS, reviewFor: review ? this.state(c)?.head : undefined });
+      if (review) throw needsYou(`Pull request #${this.state(c)?.pr} changes a protected file. Approve it, and the merge bot will merge it.`);
       throw needsYou(`GitHub refused: ${e.message.slice(0, 300)}`);
     }
   }

@@ -107,7 +107,7 @@ export class Control {
       now: () => Date.now(),
     });
     this.merger = new Merger({
-      plans: this.plans, audit,
+      plans: this.plans, audit, user: userLogin,
       github: new MergeGitHub(github, () => {
         const a = this.automerge();
         return a && cfg.github.mergeKeyFile ? { appId: a.appId, installationId: a.installationId, keyFile: cfg.github.mergeKeyFile } : undefined;
@@ -375,7 +375,8 @@ export class Control {
     if (this.github.canRead) {
       try {
         repos = await this.github.repos();
-        pulls = await this.github.pulls(repos.map((r) => r.repo), this.prOrigin);
+        pulls = (await this.github.pulls(repos.map((r) => r.repo), this.prOrigin))
+          .map((x) => ({ ...x, automerge: this.merger.handling(x.repo, x.number) }));
       } catch (e) {
         errors.push((e as Error).message);
       }
@@ -888,7 +889,26 @@ export class Control {
 
   // --- pull requests ------------------------------------------------------------
 
-  async reviewPr(email: string, repo: string, number: number, kind: "approve" | "merge" | "send-back", comment?: string): Promise<string> {
+  /**
+   * A push or a new target just before the approval would be covered by it, as
+   * GitHub only withdraws approvals when something changes after them. If we
+   * can't tell, it's withdrawn too.
+   */
+  private async confirmApproval(email: string, repo: string, number: number, head: string, review: number, target: string): Promise<void> {
+    const now = await this.github.pullInfo(repo, number).catch(() => undefined);
+    if (now?.head === head && now.base === "main") return;
+    const why = now ? "changed while you were approving it" : "couldn't be checked after you approved it";
+    try {
+      await this.github.dismissReview(email, repo, number, review, `Withdrawn: the pull request ${why}.`);
+    } catch (e) {
+      this.audit("couldn't withdraw approval", target, why, "control plane");
+      throw new CommandError(`${target} ${why}, and YOUR APPROVAL COULDN'T BE WITHDRAWN. Dismiss your review on GitHub now. (${(e as Error).message.slice(0, 200)})`, 409);
+    }
+    this.audit("withdrew approval", target, why, "control plane");
+    throw new CommandError(`${target} ${why}, so your approval was withdrawn. Look at it again.`, 409);
+  }
+
+  async reviewPr(email: string, repo: string, number: number, kind: "approve" | "merge" | "send-back", head?: string, comment?: string): Promise<string> {
     if (!REPO_RE.test(repo) || !Number.isInteger(number)) throw new CommandError("bad pull request");
     const managed = (await this.github.repos()).some((r) => r.repo.toLowerCase() === repo.toLowerCase());
     if (!managed) throw new CommandError(`${repo} is not a managed repository`, 403);
@@ -896,24 +916,32 @@ export class Control {
     const pull = await this.github.pullInfo(repo, number);
     if (pull.fork) throw new CommandError(`${target} comes from a fork, so it can't be handled here`, 403);
     if (kind === "approve" || kind === "merge") {
+      // Only what the user looked at: the PR can change while they read it.
+      if (!head) throw new CommandError("reload the page: it must say which commit you reviewed");
+      if (!pull.open) throw new CommandError(`${target} is closed`, 409);
+      // Otherwise its diff may not show everything, and it could be pointed at
+      // main after it's approved.
+      if (pull.base !== "main") throw new CommandError(`${target} is for ${pull.base}, not main`, 409);
+      if (pull.head !== head) throw new CommandError(`${target} has changed since you opened its diff. Look at it again.`, 409);
       // GitHub doesn't let you approve your own PR; merging it is still yours to do.
       const me = this.github.connected(email);
       const own = !!me && pull.author.toLowerCase() === me.toLowerCase();
       if (own && kind === "approve") throw new CommandError("GitHub doesn't let you approve your own pull request; merge it instead");
       if (!own) {
-        await this.github.review(email, repo, number, "APPROVE", comment);
-        this.audit("approved PR", target, comment, "you (GitHub)");
+        const review = await this.github.approve(email, repo, number, head, comment);
+        await this.confirmApproval(email, repo, number, head, review, target);
+        this.audit("approved PR", target, [`commit ${head.slice(0, 7)}`, comment].filter(Boolean).join(" · "), "you (GitHub)");
       }
       if (kind === "merge") {
-        await this.github.merge(email, repo, number);
-        this.audit("merged PR", target, "squash", "you (GitHub)");
+        await this.github.merge(email, repo, number, head);
+        this.audit("merged PR", target, `squash, commit ${head.slice(0, 7)}`, "you (GitHub)");
         return own ? `Merged ${target}` : `Approved and merged ${target}`;
       }
       return `Approved ${target}`;
     }
     const text = comment?.trim();
     if (!text) throw new CommandError("say what should change");
-    await this.github.review(email, repo, number, "REQUEST_CHANGES", text);
+    await this.github.requestChanges(email, repo, number, text);
     this.audit("requested changes on PR", target, text.slice(0, 300), "you (GitHub)");
     const o = this.prOrigin(`https://github.com/${repo}/pull/${number}`);
     if (o) {

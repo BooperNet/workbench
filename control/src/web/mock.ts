@@ -272,18 +272,21 @@ export const requests: AgentRequest[] = [
 
 export const pulls: PullRequest[] = [
   {
+    head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", base: "main", baseSha: "0000000000000000000000000000000000000000",
     repo: "BooperNet/phone-remote", number: 16, title: "Smooth scroll inertia with rAF-based decay",
     branch: "wb/issue-12-scroll-inertia", author: "booper-workbench[bot]", workbench: "remote",
     runId: "r-102", created: ago(112), checks: "success", checkSummary: "3/3 checks passed",
     additions: 84, deletions: 31, files: 3, reviewState: "review-needed", closesIssue: 12,
   },
   {
+    head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", base: "main", baseSha: "0000000000000000000000000000000000000000",
     repo: "BooperNet/workbench", number: 11, title: "Control plane: workbench lifecycle API",
     branch: "wb/issue-7-lifecycle-api", author: "booper-workbench[bot]", workbench: "cp",
     runId: "r-101", created: ago(252), checks: "failure", checkSummary: "lint failed · 2/3 passed",
     additions: 612, deletions: 8, files: 14, reviewState: "review-needed", closesIssue: 7,
   },
   {
+    head: "cccccccccccccccccccccccccccccccccccccccc", base: "main", baseSha: "0000000000000000000000000000000000000000",
     repo: "BooperNet/docs", number: 4, title: "Plan: Phase 1-2 status and findings", branch: "phase-1-2-status",
     author: "you", created: ago(60 * 6), checks: "none", checkSummary: "no checks",
     additions: 31, deletions: 2, files: 1, reviewState: "review-needed",

@@ -181,6 +181,11 @@ export class PlanGitHub {
     await this.rest(email, "PATCH", `/repos/${repo}/issues/${number}`, { state: "closed", state_reason: "not_planned" });
   }
 
+  /** The issue itself doesn't change. */
+  async removeSubIssue(email: string, parent: { repo: string; number: number }, databaseId: number): Promise<void> {
+    await this.rest(email, "DELETE", `/repos/${parent.repo}/issues/${parent.number}/sub_issue`, { sub_issue_id: databaseId });
+  }
+
   /** `move` takes it from its current parent. Without it, GitHub refuses an issue that has another parent. */
   async addSubIssue(email: string, parent: { repo: string; number: number }, databaseId: number, move = false): Promise<void> {
     const path = `/repos/${parent.repo}/issues/${parent.number}/sub_issues`;
@@ -270,6 +275,11 @@ export class PlanGitHub {
     const d = await this.user<{ addProjectV2ItemById: { item: { id: string } } }>(email,
       `mutation($p: ID!, $c: ID!) { addProjectV2ItemById(input: {projectId: $p, contentId: $c}) { item { id } } }`, { p: projectId, c: issueId });
     return d.addProjectV2ItemById.item.id;
+  }
+
+  async deleteItem(email: string, projectId: string, itemId: string): Promise<void> {
+    await this.user(email, `mutation($p: ID!, $i: ID!) {
+      deleteProjectV2Item(input: {projectId: $p, itemId: $i}) { clientMutationId } }`, { p: projectId, i: itemId });
   }
 
   async setFields(email: string, projectId: string, itemId: string, fields: ProjectFields, v: { priority?: Priority; estimate?: number }): Promise<void> {

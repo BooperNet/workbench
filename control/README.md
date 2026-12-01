@@ -110,6 +110,34 @@ The GitHub App needs the organization permission **Projects: read and write**.
 After changing it, approve it for the installation and reconnect GitHub in the
 control panel.
 
+## Approving pull requests
+
+The page refreshes by itself, so a PR can get new commits while you're reading
+it. An approval or merge only covers the commit whose diff you opened:
+
+- **Diff** compares two fixed commits, so it can't change while you read it.
+  Approve and merge are off until you open it, and again after a new push.
+- The page sends that commit. The server refuses if the PR has changed, is
+  closed, or isn't for `main`. In a PR for another branch, the diff can leave out
+  code, and the PR could be pointed at `main` later without a new commit.
+- GitHub is told the exact commit to approve and merge. Right after approving,
+  the server checks the PR again. If it has changed, or can't be checked, the
+  approval is withdrawn and nothing is merged. If it can't be withdrawn, you're
+  told to dismiss your review on GitHub.
+- For PRs that the merge bot handles, **Approve** is enough. **Merge it
+  myself…** is there in case the bot gets stuck. That merge isn't in the bot's
+  records, so dependent issues wait until you've closed the issue as completed.
+
+Opening the diff doesn't show that it was read. Approvals made on GitHub don't
+get these extra checks.
+
+**Remove from plan…** (on the issue's page) takes an issue out of a plan. It
+clears its approval first, then removes it from the Project and unlinks it from
+the plan's parent issue. If GitHub fails partway, the issue can't run, and you
+can try again. It's refused while its run is active or its PR is being merged.
+The issue itself doesn't change, and its last attempt is remembered, so it won't
+run again by itself.
+
 ## Automatic merges
 
 The merge bot merges the PRs of approved plan issues, so that issues depending
@@ -157,8 +185,10 @@ What else it does:
 - **Out of date:** it updates the PR with `main`, and CI runs again.
 - **Failed CI or conflicts:** it sends the PR back to its agent, at most twice
   per attempt.
-- **Needs you:** for example, a protected file waiting for your review. The
-  issue says why. You get one notification when it starts to need you, if
+- **Needs you:** for example, a protected file waiting for your review. Approve
+  its PR, and the bot merges it, usually within about 20 seconds. It looks for
+  your approval of its saved commit in each round, and tries once per approval.
+  The issue says why it's waiting. You get one notification when it starts to need you, if
   notifications are on. If GitHub refuses a change, it tries again after 5
   minutes.
 - **Records:** each merge is saved in `plans.json` with its PR and commits. Only

@@ -63,6 +63,8 @@ function world() {
       i.parent = to;
       gh.subs.push(i.number);
     },
+    deleteItem: async (_e, _p, item) => { write("deleteItem"); gh.items = gh.items.filter((n) => n !== num(item)); },
+    removeSubIssue: async (_e, _p, db) => { write("removeSubIssue"); const i = byDb(db); i.parent = undefined; gh.subs = gh.subs.filter((n) => n !== i.number); },
     dependencies: async (_e, i) => issues.get(i.number)!.deps.map((d) => ({ ref: `${REPO}#${byDb(d).number}`, databaseId: d })),
     setDependencies: async (_e, i, want) => { write("setDependencies"); issues.get(i.number)!.deps = want; },
     createProject: async () => { write("createProject"); return { id: "PVT", number: 1, title: "Board", url: "https://project" }; },
@@ -99,6 +101,33 @@ function setup() {
   });
   return { ...w, plans, ops, log };
 }
+
+describe("removing an issue from a plan", () => {
+  it("clears its approval, the Project item and the link, and nothing else", async () => {
+    const s = await withPlan();
+    const before = structuredClone(s.gh);
+    await s.ops.removeIssue(EMAIL, s.id, s.b);
+    const n = Number(s.b.split("#")[1]);
+    expect([s.gh.subs, s.gh.items]).toEqual([before.subs.filter((x) => x !== n), before.items.filter((x) => x !== n)]);
+    expect(Object.keys(s.plans.get(s.id).records)).toEqual([s.a]);
+    expect((await s.github.issue(REPO, n)).open).toBe(true);
+    expect((await s.ops.unplanned(0)).map((i) => i.ref)).toEqual([s.b]);
+    await expect(s.ops.removeIssue(EMAIL, s.id, s.b)).rejects.toThrow();
+  });
+
+  it("can't run after a failure on GitHub, and can be tried again", async () => {
+    for (const step of ["deleteItem", "removeSubIssue"] as const) {
+      const s = await withPlan();
+      const real = s.github[step];
+      (s.github as unknown as Record<string, unknown>)[step] = async () => { throw new Error("down"); };
+      await expect(s.ops.removeIssue(EMAIL, s.id, s.a)).rejects.toThrow("down");
+      expect(s.view(s.a)).toMatchObject({ state: "unapproved", approval: "draft" });
+      (s.github as unknown as Record<string, unknown>)[step] = real;
+      await s.ops.removeIssue(EMAIL, s.id, s.a);
+      expect(s.gh.subs).not.toContain(Number(s.a.split("#")[1]));
+    }
+  });
+});
 
 const input = (over: Partial<IssueInput> = {}): IssueInput => ({ title: "Task", body: "Do it.", blockedBy: [], estimate: 5000, priority: "P1", ...over });
 

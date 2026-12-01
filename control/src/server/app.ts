@@ -59,6 +59,7 @@ const PlanBodies = {
   newIssue: z.object({ repo: z.string().regex(REPO_RE), title, body: text, ...queue }).strict(),
   editIssue: z.object({ ref, hash, title, body: text, ...queue }).strict(),
   version: z.object({ ref, hash }).strict(),
+  remove: z.object({ ref }).strict(),
   move: z.object({ ref, dir: z.enum(["up", "down"]) }).strict(),
   run: z.object({ ref }).strict(),
   add: z.object({ ref, hash, plan: z.string().max(20), ...queue }).strict(),
@@ -115,7 +116,9 @@ const Bodies = {
     // wb checks these against the kind of request; only questions take answers.
   }).strict().refine((b) => !b.approve || !!b.expiry || b.option !== undefined || !!b.answer, "an approval needs an expiry"),
   notify: z.object({ action: z.enum(["on", "off", "new-topic", "test"]) }),
-  review: z.object({ kind: z.enum(["approve", "merge", "send-back"]), comment: z.string().max(4000).optional() }),
+  review: z.object({ kind: z.enum(["approve", "merge", "send-back"]), comment: z.string().max(4000).optional(),
+    /** The commit the user looked at. Needed to approve or merge. */
+    head: z.string().regex(/^[0-9a-f]{40}$/).optional() }),
 };
 
 // Never log request headers (they carry the Access JWT).
@@ -314,6 +317,10 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
     await ops.move(req.userEmail, params(req).id!, b.ref, b.dir);
     return { ok: true };
   });
+  app.post("/api/plans/:id/issues/remove", async (req) => {
+    await ops.removeIssue(req.userEmail, params(req).id!, p(PlanBodies.remove, req.body).ref);
+    return { ok: true };
+  });
   app.post("/api/plans/:id/issues/run", async (req) => ops.runNow(params(req).id!, p(PlanBodies.run, req.body).ref));
   app.post("/api/unplanned/add", async (req) => {
     const b = p(PlanBodies.add, req.body);
@@ -344,7 +351,7 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
   app.post("/api/pulls/:owner/:repo/:number/review", async (req) => {
     const b = p(Bodies.review, req.body);
     const pr = params(req);
-    return { message: await control.reviewPr(req.userEmail, `${pr.owner}/${pr.repo}`, Number(pr.number), b.kind, b.comment) };
+    return { message: await control.reviewPr(req.userEmail, `${pr.owner}/${pr.repo}`, Number(pr.number), b.kind, b.head, b.comment) };
   });
 
   // --- GitHub sign-in (the App's user access tokens) -----------------------------
