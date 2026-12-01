@@ -17,6 +17,8 @@ export interface GithubConfig {
    * and github.trusted_authors in config.json. Nobody else's are.
    */
   trustedAuthors?: string[];
+  /** PEM of the merge bot's private key. Its App is in config.json. */
+  mergeKeyFile?: string;
   /** Dev only: a token used in place of App and user tokens. */
   devToken?: string;
 }
@@ -52,6 +54,27 @@ export function trustedAuthors(gh: { git_name?: unknown; trusted_authors?: unkno
   // Only Apps can have "[bot]" in their login, so a person can't take it.
   const bot = String(gh.git_name ?? "").endsWith("[bot]") ? [gh.git_name] : [];
   return [...new Set([allowedLogin ?? "", ...listed, ...bot].map((a) => String(a).trim().toLowerCase()).filter(Boolean))];
+}
+
+export interface Automerge { appId: string; installationId: string; login: string; agent: string; repos: Record<string, string> }
+
+/**
+ * Automatic merging, from config.json. Anything missing or unclear turns it
+ * off: {"automerge": {"app_id", "installation_id", "login": "name[bot]",
+ * "repos": {"Owner/name": "required check"}}}
+ */
+export function parseAutomerge(config: unknown): Automerge | undefined {
+  const c = config as { automerge?: Record<string, unknown>; github?: { git_name?: unknown } } | null | undefined;
+  const a = c?.automerge;
+  const agent = c?.github?.git_name;
+  const id = (v: unknown) => (/^[0-9]+$/.test(String(v ?? "")) ? String(v) : undefined);
+  const bot = (v: unknown): v is string => typeof v === "string" && /^[a-z0-9-]+\[bot\]$/i.test(v);
+  if (!a || typeof a !== "object" || !a.repos || typeof a.repos !== "object" || Array.isArray(a.repos)) return undefined;
+  const appId = id(a.app_id), installationId = id(a.installation_id);
+  const entries = Object.entries(a.repos as Record<string, unknown>);
+  if (!appId || !installationId || !bot(a.login) || !bot(agent) || a.login.toLowerCase() === agent.toLowerCase() || !entries.length
+    || entries.some(([r, check]) => !/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(r) || typeof check !== "string" || !check.trim())) return undefined;
+  return { appId, installationId, login: a.login, agent, repos: Object.fromEntries(entries.map(([r, check]) => [r.toLowerCase(), check as string])) };
 }
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
@@ -129,6 +152,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       clientSecret: fromEnvOrFile(env, "GITHUB_CLIENT_SECRET", true),
       allowedLogin,
       trustedAuthors: trustedAuthors(gh, allowedLogin),
+      mergeKeyFile: env.MERGE_APP_KEY_FILE?.trim() || undefined,
       devToken,
     },
   };

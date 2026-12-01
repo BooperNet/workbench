@@ -7,9 +7,11 @@ import { join } from "node:path";
 import type {
   AgentRequest, AuditEntry, Credential, Decision, EgressEntry, ManagedRepo, NetworkRule, NotifyInfo, PullRequest, Run, RunEvent, Workbench, WorkbenchSpec,
 } from "../shared/types.ts";
-import type { Config } from "./config.ts";
+import { parseAutomerge, type Automerge, type Config } from "./config.ts";
 import { CommandError, Locks, wbError, type Exec } from "./exec.ts";
 import type { GitHub, OpenIssue } from "./github.ts";
+import { MergeGitHub } from "./merge-github.ts";
+import { Merger } from "./merger.ts";
 import { Notifier } from "./notify.ts";
 import { PlanGitHub } from "./plan-github.ts";
 import { PlanOps, type Actor, type PlanView, type UnplannedView, type UsageView } from "./plan-ops.ts";
@@ -76,6 +78,7 @@ export class Control {
   readonly plans: Plans;
   readonly ops: PlanOps;
   readonly planner: Planner;
+  readonly merger: Merger;
   readonly plannerName: string;
   private ticking = false;
   private scheduling = false;
@@ -101,6 +104,18 @@ export class Control {
       available: (name) => this.available(name),
       start: (input) => this.startPlanRun(input),
       checkUsage: async () => { await this.locks.run("usage", () => this.wb(["usage", "--check", "--json"])); },
+      now: () => Date.now(),
+    });
+    this.merger = new Merger({
+      plans: this.plans, audit,
+      github: new MergeGitHub(github, () => {
+        const a = this.automerge();
+        return a && cfg.github.mergeKeyFile ? { appId: a.appId, installationId: a.installationId, keyFile: cfg.github.mergeKeyFile } : undefined;
+      }),
+      config: () => this.automerge(),
+      available: (name) => this.available(name),
+      sendBack: async (name, runId, message) => { await this.resume(name, runId, message, "merge bot"); },
+      notify: (name) => this.notifier.add(name, "merge"),
       now: () => Date.now(),
     });
     this.ops = new PlanOps({
@@ -203,8 +218,24 @@ export class Control {
   private planRuns(name: string): RunInfo[] {
     return this.state.runs(name).map((r) => ({
       id: r.id, plan: r.planId, repo: r.repo, issue: r.issue, started: r.started, status: r.status,
-      outputTokens: r.usage?.outputTokens ?? 0,
+      outputTokens: r.usage?.outputTokens ?? 0, rounds: r.rounds ?? 1, pr: r.pr,
     }));
+  }
+
+  /** Read every time, so that changing config.json works at once. */
+  private automerge(): Automerge | undefined {
+    if (!this.cfg.github.mergeKeyFile) return undefined;
+    try {
+      return parseAutomerge(JSON.parse(readFileSync(join(this.cfg.wbHome, "config.json"), "utf8")));
+    } catch {
+      return undefined; // missing or broken: off
+    }
+  }
+
+  /** One round of automatic merging. Separate from tick: GitHub can be slow. */
+  async mergeRound(): Promise<void> {
+    if (!this.automerge()) return;
+    await this.merger.round().catch((e) => logError("merge", e));
   }
 
   private async available(name: string): Promise<boolean> {
@@ -523,7 +554,7 @@ export class Control {
     return this.findRun(name, raw.id);
   }
 
-  async resume(name: string, runId: string, message: string): Promise<Run> {
+  async resume(name: string, runId: string, message: string, actor?: string): Promise<Run> {
     if (!NAME_RE.test(name) || !RUN_RE.test(runId)) throw new CommandError("no such run", 404);
     const msg = message.trim().slice(0, 4000);
     if (!msg) throw new CommandError("write an answer first");
@@ -534,7 +565,7 @@ export class Control {
     if (prev.status === "running") throw new CommandError("the run is still running");
     // On stdin, so the answer is never parsed as arguments.
     const raw = await this.locks.run(`wb:${name}`, () => this.wbJson<{ id: string }>(["resume", name, prev.id, "--json", "--stdin"], msg));
-    this.audit("resumed run", `${name} · ${rounds[0]!.issue ? `${(prev.repo ?? "").split("/")[1]}#${prev.issue}` : rounds[0]!.id}`, msg.slice(0, 300));
+    this.audit("resumed run", `${name} · ${rounds[0]!.issue ? `${(prev.repo ?? "").split("/")[1]}#${prev.issue}` : rounds[0]!.id}`, msg.slice(0, 300), actor);
     return this.findRun(name, raw.id);
   }
 

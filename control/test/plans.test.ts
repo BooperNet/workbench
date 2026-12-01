@@ -42,7 +42,7 @@ function setup(dir = mkdtempSync(join(tmpdir(), "wbs-"))) {
       w.onStart?.();
       if (w.startError) throw new Error(w.startError);
       const id = `run-${w.started.length}`;
-      w.runs.push({ id, plan: input.plan, repo: input.repo, issue: input.number, started: new Date(w.now).toISOString(), status: "running", outputTokens: 0 });
+      w.runs.push({ id, plan: input.plan, repo: input.repo, issue: input.number, started: new Date(w.now).toISOString(), status: "running", outputTokens: 0, rounds: 1 });
       return { id };
     },
     reading: (): Reading | undefined => {
@@ -203,7 +203,7 @@ describe("crashes", () => {
     expect(lost.w.started).toEqual([]);
 
     const found = restart();
-    const run = { id: "run-x", plan: id, repo: "O/r", issue: 1, started: new Date(T0).toISOString(), status: "running" as const, outputTokens: 0 };
+    const run = { id: "run-x", plan: id, repo: "O/r", issue: 1, started: new Date(T0).toISOString(), status: "running" as const, outputTokens: 0, rounds: 1 };
     found.w.runs = [{ ...run, id: "other-plan", plan: "pl-ffffffff" }, { ...run, id: "older", started: new Date(T0 - 60_000).toISOString() }, run];
     await found.plans.schedule();
     expect(found.plans.get(id).records[A]!.attempt).toMatchObject({ outcome: "running", runId: "run-x" });
@@ -212,7 +212,7 @@ describe("crashes", () => {
 
   it("keeps a run that started although starting it reported an error", async () => {
     const { w, plans, id, outcome } = await ready(A);
-    w.onStart = () => { w.runs.push({ id: "run-late", plan: id, repo: "O/r", issue: 1, started: new Date(w.now).toISOString(), status: "running", outputTokens: 0 }); };
+    w.onStart = () => { w.runs.push({ id: "run-late", plan: id, repo: "O/r", issue: 1, started: new Date(w.now).toISOString(), status: "running", outputTokens: 0, rounds: 1 }); };
     w.startError = "timed out";
     await plans.schedule();
     expect(outcome(A)).toBe("running");

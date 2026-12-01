@@ -153,7 +153,7 @@ export class PlanOps {
   private issueView(p: StoredPlan, i: PlanIssueData): IssueView {
     const r = p.records[i.ref];
     const content = contentOf(i);
-    const status = statusOf(i, r, this.d.userLogin);
+    const status = statusOf(i, r, this.d.userLogin, (ref) => this.d.plans.isMerged(ref));
     const tooBig = status.state === "ready" ? this.d.plans.tooBig(i.estimate) : undefined;
     return {
       ref: i.ref, repo: i.repo, number: i.number, ...content, priority: i.priority,
