@@ -93,6 +93,28 @@ describe("approving", () => {
   });
 });
 
+describe("forgetting an issue", () => {
+  it("is refused while it's active, and never makes it run again by itself", async () => {
+    const { w, plans, id, outcome, end } = await ready(A);
+    await plans.schedule();
+    expect(() => plans.forget(id, A)).toThrow("hasn't ended");
+    end("blocked");
+    expect(() => plans.forget(id, A)).toThrow("hasn't ended");
+    end("pr-opened");
+    plans.sync();
+    const at = plans.get(id).records[A]!.attempt!.at;
+    plans.setMerge(id, A, at, { merging: "a".repeat(40) });
+    expect(() => plans.forget(id, A)).toThrow("being merged");
+    plans.setMerge(id, A, at, { merging: undefined });
+    plans.forget(id, A);
+    expect(plans.get(id).records[A]).toBeUndefined();
+    plans.forget(id, A); // nothing left to do
+    await plans.approve(id, A, hash(w.issues[0]!));
+    await plans.schedule();
+    expect([outcome(A), w.started.length]).toEqual(["review", 1]);
+  });
+});
+
 describe("scheduling", () => {
   it("starts one approved issue at a time, with the approved text", async () => {
     const { w, plans, id, outcome, end } = await ready(A, B);

@@ -42,6 +42,8 @@ export interface MergeApi {
   commit(repo: string, sha: string): Promise<MergeCommit>;
   /** The commit approved for production, or undefined if there is none. */
   released(repo: string): Promise<string | undefined>;
+  /** The review by which this user approves exactly this commit, if it still counts. */
+  approval(repo: string, number: number, head: string, user: string): Promise<number | undefined>;
   updateBranch(repo: string, number: number, head: string): Promise<void>;
   merge(repo: string, number: number, head: string): Promise<string>;
 }
@@ -151,6 +153,14 @@ export class MergeGitHub implements MergeApi {
     const doc = JSON.parse(Buffer.from(f.content, "base64").toString("utf8")) as { version?: unknown; apps?: Record<string, unknown> };
     if (doc.version !== 1 || typeof doc.apps !== "object" || doc.apps === null) throw new Error("release.json has an unknown format");
     return Object.hasOwn(doc.apps, name) ? sha(doc.apps[name]) : undefined;
+  }
+
+  async approval(repo: string, number: number, head: string, user: string): Promise<number | undefined> {
+    const reviews = await this.get<{ id: number; state: string; commit_id: string | null; user: { login: string } | null }[]>(
+      repo, `/pulls/${number}/reviews?per_page=100`);
+    // Comments don't change whether the PR is approved. The newest is last.
+    const last = reviews.filter((r) => r.user?.login.toLowerCase() === user.toLowerCase() && r.state !== "COMMENTED").pop();
+    return user && last?.state === "APPROVED" && last.commit_id === head ? last.id : undefined;
   }
 
   async updateBranch(repo: string, number: number, head: string): Promise<void> {

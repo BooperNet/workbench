@@ -216,9 +216,11 @@ export class GitHub {
       const out: PullRequest[] = [];
       for (const repo of repos) {
         const list = await this.list<PullJson>(`/repos/${repo}/pulls?state=open`, tok);
-        for (const p of list.filter((x) => inRepo(x, repo))) {
-          const [full, checks, reviews] = await Promise.all([
-            this.call<PullJson>(`/repos/${repo}/pulls/${p.number}`, tok),
+        for (const { number } of list.filter((x) => inRepo(x, repo))) {
+          // Everything below is for this one commit.
+          const p = await this.call<PullJson>(`/repos/${repo}/pulls/${number}`, tok);
+          if (!inRepo(p, repo) || p.state === "closed") continue;
+          const [checks, reviews] = await Promise.all([
             this.call<{ check_runs: { status: string; conclusion: string | null }[] }>(`/repos/${repo}/commits/${p.head.sha}/check-runs?per_page=50`, tok)
               .catch(() => ({ check_runs: [] })),
             this.call<{ state: string; user: { login: string } }[]>(`/repos/${repo}/pulls/${p.number}/reviews?per_page=50`, tok)
@@ -231,14 +233,15 @@ export class GitHub {
           const latest = new Map<string, string>();
           for (const r of reviews) if (r.state !== "COMMENTED") latest.set(r.user.login, r.state);
           const states = [...latest.values()];
-          const m = /\b(?:closes|fixes|resolves)\s+#(\d+)/i.exec(full.body ?? "");
+          const m = /\b(?:closes|fixes|resolves)\s+#(\d+)/i.exec(p.body ?? "");
           const o = origin(p.html_url);
           out.push({
             repo, number: p.number, title: p.title, branch: p.head.ref, author: p.user.login,
             workbench: o?.workbench, runId: o?.runId, created: p.created_at,
             checks: state,
             checkSummary: runs.length === 0 ? "No checks" : failed ? `${failed} of ${runs.length} failed` : pending ? `${pending} of ${runs.length} running` : `${runs.length} passed`,
-            additions: full.additions ?? 0, deletions: full.deletions ?? 0, files: full.changed_files ?? 0,
+            additions: p.additions ?? 0, deletions: p.deletions ?? 0, files: p.changed_files ?? 0,
+            head: p.head.sha, base: p.base.ref, baseSha: p.base.sha,
             reviewState: states.includes("CHANGES_REQUESTED") ? "changes-requested" : states.includes("APPROVED") ? "approved" : "review-needed",
             closesIssue: m ? Number(m[1]) : undefined,
           });
@@ -335,25 +338,45 @@ export class GitHub {
     return t.access_token;
   }
 
-  async review(email: string, repo: string, number: number, event: "APPROVE" | "REQUEST_CHANGES", body?: string): Promise<void> {
+  async requestChanges(email: string, repo: string, number: number, body: string): Promise<void> {
     await this.call(`/repos/${repo}/pulls/${number}/reviews`, await this.userToken(email), {
-      method: "POST", body: JSON.stringify({ event, ...(body ? { body } : {}) }),
+      method: "POST", body: JSON.stringify({ event: "REQUEST_CHANGES", body }),
     });
     this.invalidate("pulls:");
   }
 
-  async pullInfo(repo: string, number: number): Promise<{ author: string; fork: boolean }> {
-    const p = await this.call<PullJson>(`/repos/${repo}/pulls/${number}`, await this.readToken());
-    return { author: p.user.login, fork: !inRepo(p, repo) };
+  /** Approve one commit. Returns the review's ID. */
+  async approve(email: string, repo: string, number: number, head: string, body?: string): Promise<number> {
+    const r = await this.call<{ id: number }>(`/repos/${repo}/pulls/${number}/reviews`, await this.userToken(email), {
+      method: "POST", body: JSON.stringify({ event: "APPROVE", commit_id: head, ...(body ? { body } : {}) }),
+    });
+    this.invalidate("pulls:");
+    return r.id;
   }
 
-  async merge(email: string, repo: string, number: number): Promise<void> {
+  async dismissReview(email: string, repo: string, number: number, review: number, message: string): Promise<void> {
+    await this.call(`/repos/${repo}/pulls/${number}/reviews/${review}/dismissals`, await this.userToken(email), {
+      method: "PUT", body: JSON.stringify({ message, event: "DISMISS" }),
+    });
+    this.invalidate("pulls:");
+  }
+
+  /** Never cached. */
+  async pullInfo(repo: string, number: number): Promise<PullInfo> {
+    const p = await this.call<PullJson>(`/repos/${repo}/pulls/${number}`, await this.readToken());
+    return { author: p.user.login, fork: !inRepo(p, repo), head: p.head.sha, base: p.base.ref, open: p.state === "open" };
+  }
+
+  /** Merge one commit: GitHub refuses if the PR has changed. */
+  async merge(email: string, repo: string, number: number, head: string): Promise<void> {
     await this.call(`/repos/${repo}/pulls/${number}/merge`, await this.userToken(email), {
-      method: "PUT", body: JSON.stringify({ merge_method: "squash" }),
+      method: "PUT", body: JSON.stringify({ merge_method: "squash", sha: head }),
     });
     this.invalidate("pulls:");
   }
 }
+
+export interface PullInfo { author: string; fork: boolean; head: string; base: string; open: boolean }
 
 /** Not from a fork: pushing its branch took write access. */
 const inRepo = (p: PullJson, repo: string): boolean => p.head.repo?.full_name.toLowerCase() === repo.toLowerCase();
@@ -365,6 +388,7 @@ interface RepoJson { full_name: string; private: boolean; description: string | 
 interface IssueJson { number: number; title: string; user: { login: string } | null; labels: (string | { name?: string })[]; pull_request?: unknown }
 interface PullJson {
   number: number; title: string; html_url: string; body?: string | null; created_at: string;
+  state?: string; base: { ref: string; sha: string };
   head: { ref: string; sha: string; repo: { full_name: string } | null }; user: { login: string };
   additions?: number; deletions?: number; changed_files?: number;
 }

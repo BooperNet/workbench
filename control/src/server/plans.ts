@@ -43,6 +43,10 @@ export interface MergeState {
   merging?: string;
   sentBack?: { round: number; times: number };
   retryAt?: number;
+  /** GitHub wants the user's review of this commit. */
+  reviewFor?: string;
+  /** The user's review that already made us try again early. */
+  approvalTried?: number;
   why?: string;
   needsUser?: boolean;
 }
@@ -294,6 +298,26 @@ export class Plans {
 
   setSetup(id: string, setup: WorkbenchSpec): void {
     this.updatePlan(id, (p) => { p.setup = structuredClone(setup); });
+  }
+
+  /**
+   * Forget an issue's approval in this plan. Its last attempt is kept, so it
+   * isn't run again by itself if it's added to a plan later.
+   */
+  forget(id: string, ref: IssueRef): void {
+    this.sync();
+    const r = this.get(id).records[ref];
+    if (this.starting.has(`${id} ${ref}`) || ["starting", "running", "blocked"].includes(r?.attempt?.outcome ?? "")) {
+      throw new CommandError("its run hasn't ended; finish or stop it first", 409);
+    }
+    // Forgetting it now could lose the record of the merge.
+    if (r?.merge?.merging) throw new CommandError("its pull request is being merged; try again in a minute", 409);
+    if (!r) return;
+    this.update((s) => {
+      const old = s.past?.[ref];
+      if (r.attempt && !(old && old.at > r.attempt.at)) s.past = { ...s.past, [ref]: structuredClone(r.attempt) };
+      delete s.plans.find((p) => p.id === id)!.records[ref];
+    });
   }
 
   /** Forget a plan. Nothing changes on GitHub, and its attempts are kept. */

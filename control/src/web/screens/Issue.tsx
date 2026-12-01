@@ -29,6 +29,7 @@ export function IssueDetail({ planId, issueRef }: { planId: string; issueRef: st
   // and saving must not cover an edit that came in since.
   const [editing, setEditing] = useState<{ hash?: string }>();
   const [starting, setStarting] = useState(false);
+  const [removing, setRemoving] = useState<"ask" | "busy">();
   if (!plan || !issue) return <div className="screen"><Empty>Issue not found.</Empty></div>;
 
   const approval = approvalOf(issue);
@@ -115,6 +116,22 @@ export function IssueDetail({ planId, issueRef }: { planId: string; issueRef: st
               }}>
               <Icon name="play" size={15} /> Run now
             </button>
+          </div>
+          {removing && (
+            <p className="small">Remove {shortRepo(issue.repo)}#{issue.number} from {plan.title}? This also clears its approval here. The issue itself doesn't change on GitHub. If it has a pull request, the merge bot won't handle it any more.</p>
+          )}
+          <div className="actions">
+            {removing ? (
+              <>
+                <button className="btn" disabled={removing === "busy"} onClick={() => setRemoving(undefined)}>Cancel</button>
+                <button className="btn danger" disabled={removing === "busy"}
+                  onClick={async () => {
+                    setRemoving("busy");
+                    if (await actions.removeIssue(plan.id, issue.ref)) go({ name: "plan", id: plan.id });
+                    else setRemoving(undefined);
+                  }}>Remove</button>
+              </>
+            ) : <button className="btn" disabled={["running", "blocked"].includes(issue.state)} onClick={() => setRemoving("ask")}>Remove from plan…</button>}
           </div>
           {issue.runId && <p className="tiny muted">Last run: <a href={href({ name: "run", id: issue.runId })}>{issue.runId}</a>{issue.pr && <> · <a href={issue.pr} target="_blank" rel="noreferrer">PR</a></>}</p>}
         </Card>
