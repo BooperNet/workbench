@@ -20,6 +20,10 @@ cache can serve stale content to a long-running process for several seconds.
   literal ``repository(...)`` calls, or node IDs resolved through the API.
 - On GitHub hosts, writes must be on the allowlist in github_guard.py. It is
   built in, so no policy or mode turns it off.
+- Requests to GitHub are also checked for credentials (leak_check.py).
+- Kill switch: repeated blocked attempts lock the workbench. The gateway then
+  refuses everything, and restarts to cut open connections. The lock is a file
+  that only ``wb unlock`` removes, so it survives restarts.
 - Temporary access ends here, not only in the control plane: a policy with
   ``until`` carries the policy that replaces it then (``after``).
 - ``http://workbench.internal/mcp`` is answered by the gateway itself: agents
@@ -44,12 +48,14 @@ import re
 import threading
 import time
 import urllib.request
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
 from mitmproxy import ctx, http, tls
 
 import github_guard
+import leak_check
 from agent_api import AGENT_HOST, AgentApi
 
 log = logging.getLogger(__name__)
@@ -58,6 +64,17 @@ DEFAULT_POLICY = "/run/gateway/policy.json"  # pushed live by wb (tmpfs)
 SEED_POLICY = "/etc/gateway/policy.json"  # host copy, used until a push
 DEFAULT_LOG = "/logs/egress.jsonl"
 GITHUB_API = "https://api.github.com"
+
+# The kill switch: this many of one kind within the window locks the workbench.
+# Blocked hosts don't count, because package installs can hit many by accident.
+LOCK_FILE = "lockdown.json"  # next to the egress log; its existence is the lock
+STRIKE_WINDOW = 3600.0
+STRIKE_LIMITS = {
+    "leak": (3, "requests that seemed to contain a credential"),
+    "refused": (20, "refused GitHub requests"),
+}
+LOCKED = ("this workbench is locked because of repeated blocked attempts. "
+          "Stop here: only the user can unlock it")
 
 
 # --------------------------------------------------------------------------
@@ -520,6 +537,9 @@ class Gateway:
         self._policy_checked = 0.0
         self.agent_api = AgentApi(os.path.dirname(DEFAULT_LOG))
         self._log_lock = threading.Lock()
+        self.locked = False
+        self._strikes: dict[str, deque[float]] = {k: deque() for k in STRIKE_LIMITS}
+        self.exit = os._exit  # replaced in tests
         self._node_repo: dict[str, str | None] = {}
         self.resolve_node = graphql_node_repo  # replaced in tests
 
@@ -535,6 +555,10 @@ class Gateway:
         if "gateway_log" in updated:
             self.log_path = ctx.options.gateway_log
             self.agent_api.log_dir = os.path.dirname(self.log_path)
+            self.locked = self.locked or os.path.lexists(self._lock_path())
+            if self.locked:
+                # Not an error: mitmdump exits if one is logged during startup.
+                log.warning("this workbench is locked; everything is refused")
         if "gateway_policy_seed" in updated:
             self.seed_path = ctx.options.gateway_policy_seed
         if "gateway_policy" in updated or "gateway_policy_seed" in updated:
@@ -607,6 +631,42 @@ class Gateway:
                 log.error(f"cannot write egress log: {e}")
         log.info(line)
 
+    # kill switch ---------------------------------------------------------
+
+    def _lock_path(self) -> str:
+        return os.path.join(os.path.dirname(self.log_path), LOCK_FILE)
+
+    def strike(self, kind: str) -> None:
+        """Count a blocked attempt, and lock the workbench at the limit."""
+        limit, what = STRIKE_LIMITS[kind]
+        now, times = time.monotonic(), self._strikes[kind]
+        times.append(now)
+        while now - times[0] > STRIKE_WINDOW:
+            times.popleft()
+        if len(times) >= limit and not self.locked:
+            self.lock_down(f"{len(times)} {what} within {int(STRIKE_WINDOW // 60)} minutes")
+
+    def lock_down(self, reason: str) -> None:
+        self.locked = True  # first, so it holds even if the file can't be saved
+        self.record({"event": "lockdown", "reason": reason})
+        path = self._lock_path()
+        try:
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                           "run": self.policy.agent.get("run"), "reason": reason}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(path + ".tmp", path)
+        except OSError as e:
+            # A restart would unlock it, so keep running. Open passthrough
+            # connections stay open until the containers are stopped.
+            log.error(f"cannot save the lock, not restarting: {e}")
+            return
+        # Tunnels that are passed through never reach our hooks again, so end
+        # the process to cut them. Podman restarts it, still locked. The delay
+        # lets the agent see why.
+        asyncio.get_running_loop().call_later(1.0, self.exit, 1)
+
     # hooks ---------------------------------------------------------------
 
     def http_connect(self, flow: http.HTTPFlow) -> None:
@@ -614,6 +674,10 @@ class Gateway:
         host, port = norm_host(flow.request.host), flow.request.port
         base = {"event": "connect", "host": host, "port": port,
                 "client": flow.client_conn.peername[0] if flow.client_conn.peername else None}
+        if self.locked:
+            self.record({**base, "action": "deny", "why": "locked"})
+            deny(flow, 403, LOCKED)
+            return
         if self.policy.mode != "log" and port not in self.policy.connect_ports:
             self.record({**base, "action": "deny", "why": "port"})
             deny(flow, 403, f"port {port} is not allowed (HTTPS on 443 only)")
@@ -639,6 +703,12 @@ class Gateway:
         path_only = req.path.split("?", 1)[0]
         base = {"event": "request", "method": req.method, "host": host,
                 "port": req.port, "path": path_only, "scheme": req.scheme}
+
+        if self.locked:
+            # The path could hold what got it locked.
+            self.record({**base, "path": "(hidden)", "action": "deny", "why": "locked"})
+            deny(flow, 403, LOCKED)
+            return
 
         if host == AGENT_HOST:
             # Answered here in every mode, never forwarded.
@@ -674,10 +744,21 @@ class Gateway:
             return
         body = None if req.stream else req.raw_content
         if github_guard.is_github(host):
+            # First, so that a credential in the path isn't logged below.
+            kind = leak_check.check(req.path, req.headers, body)
+            if kind:
+                self.record({**base, "path": "(hidden)", "action": "deny",
+                             "why": "credential-leak", "kind": kind})
+                deny(flow, 403, f"this request seems to contain a credential ({kind}), so it was "
+                                "not sent. Remove the value, and don't send it in another form. "
+                                "Repeated attempts lock this workbench")
+                self.strike("leak")
+                return
             why = github_guard.check(req.method, host, req.path, req.headers, body)
             if why:
                 self.record({**base, "action": "deny", "why": "github-write", "reason": why[:300]})
                 deny(flow, 403, why)
+                self.strike("refused")
                 return
         if body is not None and req.headers.get("content-encoding"):
             body = req.get_content(strict=False)
@@ -688,6 +769,8 @@ class Gateway:
                     self.record({**base, "action": "deny", "why": "rule", "rule": rule})
                     deny(flow, 403, rule.get("why") or
                          f"{req.method} {path_only} is blocked for {s.name}")
+                    if github_guard.is_github(host):
+                        self.strike("refused")
                     return
 
         secret = next((s for s in bound

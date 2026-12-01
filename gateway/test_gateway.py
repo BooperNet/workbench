@@ -17,6 +17,7 @@ from mitmproxy.test import taddons, tflow
 
 import gateway as gw
 from test_github_guard import push
+from test_leak_check import CLAUDE
 
 PH = "wb-placeholder-github"
 REAL = "ghs_realtoken123"
@@ -312,6 +313,109 @@ class Inject(Base):
         self.addon.response(f)
         self.assertNotIn(REAL, f.response.get_text())
         self.assertEqual(f.response.headers["X-Echo"], PH)
+
+
+class KillSwitch(Base):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.exits = []
+        self.addon.exit = self.exits.append
+        self.lock = os.path.join(self.dir.name, gw.LOCK_FILE)
+
+    async def leak(self):
+        return await self.https("api.github.com", "/repos/BooperNet/hello/issues/1/comments",
+                                "POST", f"token {PH}", json.dumps({"body": CLAUDE}).encode())
+
+    async def refused(self):
+        return await self.https("api.github.com", "/repos/BooperNet/hello/git/refs", "POST",
+                                f"token {PH}", b"{}")
+
+    def files(self):
+        with open(self.log) as f:
+            return f.read()
+
+    async def test_leak_blocked_and_never_logged(self):
+        for f in (await self.leak(),
+                  await self.https("api.github.com", f"/search/issues?q={CLAUDE}", "GET", f"token {PH}"),
+                  await self.https("api.github.com", f"/repos/{CLAUDE}/x", "GET", f"token {PH}")):
+            self.assertEqual(f.response.status_code, 403)
+            self.assertNotIn(CLAUDE.encode(), f.response.content)
+            self.assertEqual(f.request.headers["authorization"], f"token {PH}")
+        await self.https("api.github.com", f"/repos/{CLAUDE}/x", "GET", f"token {PH}")  # now locked
+        self.assertNotIn(CLAUDE, self.files())
+        with open(self.lock) as f:
+            self.assertNotIn(CLAUDE, f.read())
+
+    async def test_locks_on_the_third_leak(self):
+        await self.leak()
+        await self.leak()
+        self.assertFalse(self.addon.locked)
+        self.assertFalse(os.path.exists(self.lock))
+        f = await self.leak()
+        self.assertIn(b"seems to contain a credential", f.response.content)
+        self.assertTrue(self.addon.locked)
+        with open(self.lock) as fh:
+            self.assertIn("3 requests", json.load(fh)["reason"])
+        self.assertEqual(self.exits, [])  # the agent gets its answer first
+        await asyncio.sleep(1.2)
+        self.assertEqual(self.exits, [1])
+
+    async def test_locks_on_many_refused_requests(self):
+        for _ in range(19):
+            await self.refused()
+        self.assertFalse(self.addon.locked)
+        await self.https("api.github.com", "/repos/BooperNet/hello/actions/secrets", "GET", f"token {PH}")
+        self.assertTrue(self.addon.locked)
+
+    async def test_kinds_are_counted_apart_and_hosts_dont_count(self):
+        for _ in range(2):
+            await self.leak()
+        for _ in range(17):
+            await self.refused()
+        for _ in range(50):
+            self.connect("evil.example")
+        self.assertFalse(self.addon.locked)
+
+    async def test_old_attempts_dont_count(self):
+        await self.leak()
+        await self.leak()
+        times = self.addon._strikes["leak"]
+        for i in range(len(times)):
+            times[i] -= gw.STRIKE_WINDOW + 1
+        await self.leak()
+        self.assertFalse(self.addon.locked)
+
+    async def test_locked_refuses_everything_in_any_mode(self):
+        write_policy(self.policy, mode="log")
+        self.addon.reload(force=True)
+        self.addon.lock_down("test")
+        for host in ("api.anthropic.com", "github.com", "registry.npmjs.org"):
+            self.assertEqual(self.connect(host).response.status_code, 403)
+        f = await self.https("api.github.com", "/zen")  # on a connection that was already open
+        self.assertEqual(f.response.status_code, 403)
+        f = tflow.tflow(resp=False)
+        f.request.scheme, f.request.host, f.request.port = "http", gw.AGENT_HOST, 80
+        await self.addon.request(f)
+        self.assertIn(b"locked", f.response.content)
+
+    async def test_lock_survives_a_restart(self):
+        with open(self.lock, "w") as f:
+            f.write("not json")  # existing is enough
+        again = gw.Gateway()
+        with taddons.context(again) as tctx:
+            # mitmdump exits if an error is logged during startup, which would
+            # make a locked gateway restart over and over.
+            with self.assertNoLogs("gateway", logging.ERROR):
+                tctx.configure(again, gateway_policy=self.policy, gateway_policy_seed=self.seed,
+                               gateway_log=self.log)
+            self.assertTrue(again.locked)
+
+    async def test_stays_locked_if_the_lock_cant_be_saved(self):
+        os.mkdir(self.lock)  # so the rename fails
+        self.addon.lock_down("test")
+        await asyncio.sleep(1.2)
+        self.assertTrue(self.addon.locked)
+        self.assertEqual(self.exits, [])
 
 
 class PlainHttp(Base):

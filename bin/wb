@@ -775,6 +775,17 @@ def workbench_mounts(wb: dict) -> list[str]:
     ]
 
 
+def lock_path(name: str) -> Path:
+    """Written by the gateway's kill switch. Its existence is the lock."""
+    return wb_dir(name) / "logs" / "lockdown.json"
+
+
+def refuse_if_locked(name: str) -> None:
+    if os.path.lexists(lock_path(name)):
+        raise WbError(f"{name} is locked because of repeated blocked attempts. Check "
+                      f"`wb egress {name} --denied`, then run `wb unlock {name}` on the Mac")
+
+
 def ensure_networks(name: str) -> None:
     if not exists("network", f"wb-{name}"):
         podman("network", "create", "--internal", "--label", f"{LABEL}={name}", f"wb-{name}")
@@ -1121,6 +1132,7 @@ def start_run(cfg: dict, wb: dict, run_id: str, cmd: list[str], meta: dict,
     n = wb["name"]
     if wb.get("mode") != "run":
         raise WbError(f"{n} is an interactive (rc) workbench; runs need --mode run")
+    refuse_if_locked(n)
     for c in run_containers(n):
         if c.get("State") == "running":
             raise WbError(f"{c['Names'][0]} is still running; wait or `wb stop {n}`")
@@ -1409,7 +1421,8 @@ def cmd_ls(args: argparse.Namespace) -> None:
             running = [k for k, v in states.items() if "-run-" in k and v == "running"]
             extra = f" run={'running' if running else 'idle'}"
         print(f"{n:20} {wb['mode']:4} gw={gw}{extra}  repos={','.join(wb['repos'])}"
-              f"{'  LOG-ONLY' if wb.get('log_only') else ''}")
+              f"{'  LOG-ONLY' if wb.get('log_only') else ''}"
+              f"{'  LOCKED' if os.path.lexists(lock_path(n)) else ''}")
 
 
 def cmd_show(args: argparse.Namespace) -> None:
@@ -1961,11 +1974,38 @@ def cmd_stop(args: argparse.Namespace) -> None:
 def cmd_start(args: argparse.Namespace) -> None:
     cfg = load_config()
     wb = load_wb(args.name)
+    refuse_if_locked(wb["name"])
     ensure_networks(wb["name"])
     start_gateway(cfg, wb)
     if wb["mode"] == "rc":
         start_rc(cfg, wb)
     print(f"started {wb['name']}")
+
+
+def cmd_unlock(args: argparse.Namespace) -> None:
+    """Remove the kill switch's lock. The workbench stays stopped."""
+    n = load_wb(args.name)["name"]
+    path = lock_path(n)
+    if not os.path.lexists(path):
+        print(f"{n} is not locked")
+        return
+    try:
+        info = read_json(path)
+        print(f"locked {info.get('at')}: {info.get('reason')} (run {info.get('run')})")
+    except (OSError, ValueError, AttributeError):
+        print("the lock file can't be read")
+    # A gateway that keeps running stays locked, so stop everything first.
+    for c in containers_of(n):
+        if c.get("State") == "running":
+            podman("stop", "-t", "10", c["Names"][0])
+    # Renamed (as a record) inside the VM: after a rename on the Mac, the VM can
+    # see the old name for several seconds, and the gateway would start locked.
+    podman("run", "--rm", "--network", "none", *hardening(), "-v", f"{path.parent}:/logs",
+           "--entrypoint", "mv", GATEWAY_IMAGE, f"/logs/{path.name}",
+           f"/logs/unlocked-{datetime.now():%Y%m%d-%H%M%S}.json")
+    if os.path.lexists(path):
+        raise WbError(f"could not remove {path}; {n} is still locked")
+    print(f"unlocked {n}; `wb start {n}` starts it again")
 
 
 def cmd_recreate(args: argparse.Namespace) -> None:
@@ -1976,6 +2016,7 @@ def cmd_recreate(args: argparse.Namespace) -> None:
     cfg = load_config()
     wb = load_wb(args.name)
     n = wb["name"]
+    refuse_if_locked(n)
     for c in containers_of(n):
         name = c["Names"][0]
         if name in (f"wb-{n}-gw", f"wb-{n}-rc"):
@@ -2171,6 +2212,10 @@ def main(argv: list[str] | None = None) -> None:
         if verb == "stop":
             s.add_argument("--run", help="stop only this run")
         s.set_defaults(func=fn)
+
+    s = sub.add_parser("unlock", help="unlock a workbench after its kill switch was triggered")
+    s.add_argument("name")
+    s.set_defaults(func=cmd_unlock)
 
     s = sub.add_parser("recreate", help="replace containers with the current images")
     s.add_argument("name")

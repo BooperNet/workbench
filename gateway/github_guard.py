@@ -111,6 +111,9 @@ def _check(method: str, host: str, target: str, headers: Mapping[str, str],
             return
     if host == "api.github.com" and any(
             method == m and p.fullmatch(path) for m, p in REST_WRITES):
+        # Also so that leak_check sees the same text as GitHub.
+        if _require_plain(headers, body):
+            _json(body, "GitHub")
         return
     raise Refused(f"{method} {path} is not one of the GitHub writes agents may make")
 
@@ -170,8 +173,15 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     # Parsers disagree about which duplicate wins.
     d = dict(pairs)
     if len(d) != len(pairs):
-        raise Refused("the GraphQL request has duplicate keys")
+        raise Refused("the request has duplicate JSON keys")
     return d
+
+
+def _json(body: bytes | None, what: str) -> Any:
+    try:
+        return json.loads((body or b"").decode("utf-8"), object_pairs_hook=_unique)
+    except ValueError:
+        raise Refused(f"the {what} request is not valid JSON") from None
 
 
 def _check_graphql(headers: Mapping[str, str], body: bytes | None) -> None:
@@ -182,10 +192,7 @@ def _check_graphql(headers: Mapping[str, str], body: bytes | None) -> None:
     if not re.fullmatch(r"application/json(\s*;\s*charset=\"?utf-8\"?)?",
                         headers.get("content-type", "").strip().lower()):
         raise Refused("GraphQL requests need the header Content-Type: application/json")
-    try:
-        doc = json.loads(body.decode("utf-8"), object_pairs_hook=_unique)
-    except ValueError:
-        raise Refused("the GraphQL request is not valid JSON") from None
+    doc = _json(body, "GraphQL")
     if not isinstance(doc, dict) or not isinstance(doc.get("query"), str):
         raise Refused("the GraphQL request needs one query")
     if set(doc) - {"query", "variables", "operationName"}:
