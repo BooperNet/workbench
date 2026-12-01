@@ -54,6 +54,9 @@ GATEWAY_IMAGE = os.environ.get("WB_GATEWAY_IMAGE", "localhost/boopernet-wb-gatew
 LABEL = "dev.boopernet.workbench"
 
 PLACEHOLDER = "wb-placeholder-github"
+# Stored credentials can't have "_" in their names, so theirs can't match this.
+CLAUDE_PLACEHOLDER = "wb-placeholder-claude_code"
+CLAUDE_HOST = "api.anthropic.com"
 GITHUB_HOSTS = ["github.com", "api.github.com", "uploads.github.com"]
 RULES_PATH = WB_HOME / "rules.json"
 CREDS_PATH = WB_HOME / "credentials.json"
@@ -598,6 +601,31 @@ def gateway_secret_set(wb: dict) -> str:
     return ",".join(sorted(parts))
 
 
+def gateway_wants(wb: dict) -> str:
+    """gateway_secret_set plus the Claude token's current version.
+
+    Containers keep the secret value they were created with, so a replaced
+    token (which gets a new ID) needs a new gateway container.
+    """
+    parts = [gateway_secret_set(wb)]
+    if wb.get("mode") == "run":
+        proc = podman("secret", "inspect", SECRET_CLAUDE, "--format", "{{.ID}}", check=False)
+        if proc.returncode == 0:
+            parts.append(f"claude_code@{proc.stdout.strip()}")
+    return ",".join(p for p in parts if p)
+
+
+def claude_secret() -> dict:
+    """Policy entry: the gateway adds the Claude token to headless runs' requests."""
+    return {
+        "name": "claude_code",
+        "placeholder": CLAUDE_PLACEHOLDER,
+        "hosts": [CLAUDE_HOST],
+        "model_api": True,
+        "source": {"type": "file", "path": "/run/secrets/claude_token"},
+    }
+
+
 def validate_host(h: str) -> str:
     h = h.strip().lower().rstrip(".")
     if not HOST_RE.match(h):
@@ -688,6 +716,8 @@ def plain_policy(cfg: dict, wb: dict) -> dict:
             "header": c.get("header") or "authorization",
             "source": {"type": "file", "path": f"/run/secrets/cred_{b['name']}"},
         })
+    if wb.get("mode") == "run":  # interactive ones use their own login
+        policy["secrets"].append(claude_secret())
     return policy
 
 
@@ -749,6 +779,7 @@ def workbench_env(cfg: dict, wb: dict, mode: str) -> list[str]:
         env[b["envVar"]] = f"wb-placeholder-{b['name']}"
     if mode == "run":
         env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = CLAUDE_PLACEHOLDER
     if mode == "rc" and wb["repos"]:
         env["WORKBENCH_DIR"] = f"/workspace/{wb['repos'][0].split('/', 1)[1]}"
         env["WB_CONTAINER"] = f"wb-{wb['name']}-rc"
@@ -799,7 +830,7 @@ def start_gateway(cfg: dict, wb: dict) -> None:
     for sub in ("gateway", "ca", "logs"):
         (d / sub).mkdir(parents=True, exist_ok=True)
     cname = f"wb-{n}-gw"
-    want = gateway_secret_set(wb)
+    want = gateway_wants(wb)
     if exists("container", cname):
         if gateway_mounts(cname, wb) == want:
             podman("start", cname)
@@ -827,6 +858,8 @@ def start_gateway(cfg: dict, wb: dict) -> None:
     elif auth == "app":
         need_secret(SECRET_GITHUB_APP_KEY)
         args += ["--secret", f"{SECRET_GITHUB_APP_KEY},target=github_app_key,uid=1000,mode=0400"]
+    if "claude_code@" in want:
+        args += ["--secret", f"{SECRET_CLAUDE},target=claude_token,uid=1000,mode=0400"]
     for b, _ in bound_creds(wb, "injected"):
         need_secret(cred_secret(b["name"]))
         args += ["--secret", f"{cred_secret(b['name'])},target=cred_{b['name']},uid=1000,mode=0400"]
@@ -956,7 +989,7 @@ def summarize_stream(lines: list[str]) -> dict:
 
 # Can't clash with a workbench: their names start with a letter.
 PROBE = "_usage"
-PROBE_HOSTS = ["api.anthropic.com"]
+PROBE_HOSTS = [CLAUDE_HOST]
 USAGE_WINDOWS = ("five_hour", "seven_day")
 
 
@@ -1016,8 +1049,8 @@ def probe_usage(cfg: dict) -> dict:
     """Get a reading with a one-turn Claude run that can't do anything else.
 
     It has no tools, MCP servers, settings, volumes, repositories or
-    credentials (except the Claude token), and its own short-lived gateway
-    that only allows Anthropic's API.
+    credentials. Its own short-lived gateway only allows Anthropic's API, and
+    adds the Claude token.
     """
     need_secret(SECRET_CLAUDE)
     WB_HOME.mkdir(parents=True, exist_ok=True)
@@ -1030,7 +1063,8 @@ def probe_usage(cfg: dict) -> dict:
         remove_probe()  # left over if an earlier check was killed
         try:
             write_json(wb_dir(PROBE) / "gateway" / "policy.json", {
-                "workbench": PROBE, "mode": "enforce", "allow": PROBE_HOSTS, "secrets": []})
+                "workbench": PROBE, "mode": "enforce", "allow": PROBE_HOSTS,
+                "secrets": [claude_secret()]})
             ensure_networks(PROBE)
             start_gateway(cfg, wb)
             at = now_iso()
@@ -1042,7 +1076,6 @@ def probe_usage(cfg: dict) -> dict:
                 "--tmpfs", "/tmp:size=64m", "--tmpfs", "/home/agent:size=64m,U",
                 "--tmpfs", "/workspace:size=8m,U",
                 "-v", f"{ca}:/etc/workbench/gateway-ca.pem:ro",
-                "--secret", f"{SECRET_CLAUDE},type=env,target=CLAUDE_CODE_OAUTH_TOKEN",
                 *workbench_env(cfg, {**wb, "repos": []}, "run"), WORKBENCH_IMAGE,
                 "claude", "-p", "--output-format", "stream-json", "--verbose",
                 "--model", "haiku", "--tools", "", "--strict-mcp-config",
@@ -1165,7 +1198,6 @@ def start_run(cfg: dict, wb: dict, run_id: str, cmd: list[str], meta: dict,
     podman("run", "-d", "--name", cname, "--label", f"{LABEL}={n}",
            *hardening(), "--memory", cfg["run_memory"], "--cpus", "2",
            "--network", f"wb-{n}",
-           "--secret", f"{SECRET_CLAUDE},type=env,target=CLAUDE_CODE_OAUTH_TOKEN",
            *workbench_mounts(wb), *workbench_env(cfg, wb, "run"),
            "-e", f"WB_RUN_ID={root}", "-e", f"WB_KEEP_RUNS={' '.join(keep)}",
            *[a for k, v in (env or {}).items() for a in ("-e", f"{k}={v}")],
@@ -1292,6 +1324,8 @@ def cmd_secret(args: argparse.Namespace) -> None:
         value = value.strip()
     podman("secret", "create", "--replace", name, "-", input=value)
     print(f"stored Podman secret {name}")
+    if args.kind == "claude":
+        print("each workbench uses it from its next run")
 
 
 def read_spec(arg: str | None) -> dict:
@@ -1462,7 +1496,7 @@ def apply_live(cfg: dict, wb: dict) -> str:
     cname = f"wb-{wb['name']}-gw"
     if not exists("container", cname):
         return "pending"
-    if gateway_mounts(cname, wb) == gateway_secret_set(wb):
+    if gateway_mounts(cname, wb) == gateway_wants(wb):
         return "live" if live else "pending"
     if any(c.get("State") == "running" for c in run_containers(wb["name"])):
         return "next-run"

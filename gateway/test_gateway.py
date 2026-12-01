@@ -315,6 +315,101 @@ class Inject(Base):
         self.assertEqual(f.response.headers["X-Echo"], PH)
 
 
+class ModelApi(Base):
+    PH = "wb-placeholder-claude_code"
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.use()
+
+    def use(self, model_api=True, extra=()):
+        write_policy(self.policy, secrets=[
+            {"name": "claude_code", "placeholder": self.PH, "hosts": ["api.anthropic.com"],
+             "model_api": model_api, "source": {"type": "file", "path": self.policy + ".secret"}},
+            *extra])
+        self.addon.reload(force=True)
+
+    async def call(self, headers):
+        f = tflow.tflow(resp=False)
+        f.request.scheme, f.request.host, f.request.port = "https", "api.anthropic.com", 443
+        f.request.method, f.request.path = "POST", "/v1/messages?beta=true"
+        f.request.headers["host"] = "api.anthropic.com"
+        f.request.headers["accept-encoding"] = "gzip, br"
+        for k, v in headers.items():
+            f.request.headers[k] = v
+        await self.addon.request(f)
+        return f
+
+    def reply(self, f, **headers):
+        f.response = gw.http.Response.make(200, b"", {
+            k.replace("_", "-"): v for k, v in headers.items()})
+        del f.response.headers["content-length"]
+        for k, v in headers.items():
+            f.response.headers[k.replace("_", "-")] = v
+        self.addon.responseheaders(f)
+        return f.response
+
+    async def test_injected(self):
+        f = await self.call({"Authorization": f"Bearer {self.PH}"})
+        self.assertIsNone(f.response)
+        self.assertEqual(f.request.headers["authorization"], f"Bearer {REAL}")
+        self.assertEqual(f.request.headers["accept-encoding"], "identity")
+        self.assertNotIn(REAL, json.dumps(self.log_entries()))
+
+    async def test_other_credentials_refused(self):
+        for headers in ({"Authorization": "Bearer attacker"}, {"X-Api-Key": "attacker"},
+                        {"Authorization": f"Bearer {self.PH}", "X-Api-Key": "attacker"},
+                        {"X-Api-Key": self.PH}):
+            f = await self.call(headers)
+            self.assertEqual(f.response.status_code, 403, headers)
+            self.assertNotIn(REAL, str(f.request.headers))
+            self.assertEqual(self.log_entries()[-1]["why"], "other-credential")
+            self.assertNotIn("attacker", json.dumps(self.log_entries()))
+        self.assertIsNone((await self.call({})).response)  # no credential at all
+
+    async def test_the_users_own_bound_credential_still_works(self):
+        own = {"name": "my-key", "placeholder": "wb-placeholder-my-key", "header": "x-api-key",
+               "hosts": ["api.anthropic.com"],
+               "source": {"type": "file", "path": self.policy + ".secret"}}
+        self.use(extra=[own])
+        f = await self.call({"X-Api-Key": "wb-placeholder-my-key"})
+        self.assertEqual(f.request.headers["x-api-key"], REAL)
+        # Interactive workbenches use their own login, so nothing is exclusive there.
+        self.use(model_api=False)
+        self.assertIsNone((await self.call({"Authorization": "Bearer login"})).response)
+
+    async def test_event_streams_are_streamed_and_scrubbed(self):
+        f = await self.call({"Authorization": f"Bearer {self.PH}"})
+        r = self.reply(f, content_type="text/event-stream; charset=utf-8", x_echo=REAL)
+        self.assertEqual(r.headers["x-echo"], self.PH)
+        out = r.stream(b"data: " + REAL[:5].encode())
+        self.assertEqual(out, [b"data: "])
+        out += r.stream(REAL[5:].encode() + b"\n\n") + r.stream(b"")
+        self.assertEqual(b"".join(out), f"data: {self.PH}\n\n".encode())
+
+    async def test_other_replies_are_buffered(self):
+        for headers in ({"content_type": "application/json"},
+                        {"content_type": "text/event-stream", "content_encoding": "gzip"},
+                        {"content_type": "text/event-stream", "content_length": "10"}):
+            f = await self.call({"Authorization": f"Bearer {self.PH}"})
+            self.assertFalse(self.reply(f, **headers).stream, headers)
+        f = await self.call({})  # nothing was injected
+        self.assertFalse(self.reply(f, content_type="text/event-stream").stream)
+
+    def test_scrubber(self):
+        real = "aab-aab-secret"
+        text = f"x{real}y{real}{real}aab-aab-z aab-aab-aab-secret aab".encode()
+        want = text.replace(real.encode(), b"PLACE")
+        for size in range(1, len(text) + 1):
+            scrub = gw.stream_scrubber(real, "PLACE")
+            out = [c for i in range(0, len(text), size) for c in scrub(text[i:i + size])]
+            out += scrub(b"")
+            self.assertEqual(b"".join(out), want, size)
+            self.assertNotIn(b"", out)
+        # Nothing is held back unless it could be the start of the secret.
+        self.assertEqual(gw.stream_scrubber(real, "PLACE")(b"data: hi\n\n"), [b"data: hi\n\n"])
+
+
 class KillSwitch(Base):
     async def asyncSetUp(self):
         await super().asyncSetUp()

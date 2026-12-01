@@ -13,6 +13,10 @@ cache can serve stale content to a long-running process for several seconds.
 - On bound hosts, a credential's placeholder in its header (Authorization by
   default) is replaced with the real value. A workbench can have several
   named credentials; each is bound to its own hosts.
+- A credential marked ``model_api`` (headless runs' Claude token) is the only
+  way to authenticate on its hosts, apart from other credentials bound there.
+  Otherwise an agent could send data to someone else's account with their key.
+  Its event streams are passed on as they arrive, and still scrubbed.
 - GitHub credentials are limited to the workbench's repositories. A GitHub
   App source can hold several permission groups (one installation token per
   distinct permission set); the token is picked by the repository a request
@@ -283,6 +287,7 @@ class Secret:
     repos: list[str] = field(default_factory=list)  # "owner/name", lower-case
     deny: list[dict[str, str]] = field(default_factory=list)
     header: str = "authorization"  # where the placeholder is swapped
+    model_api: bool = False  # see the module docstring
 
     def bound_to(self, host: str) -> bool:
         return any(host_matches(host, h) for h in self.hosts)
@@ -334,6 +339,7 @@ class Policy:
                 repos=[r.lower() for r in s.get("repos", [])],
                 deny=list(s.get("deny", [])),
                 header=str(s.get("header") or "authorization").lower(),
+                model_api=s.get("model_api") is True,
             )
             for s in d.get("secrets", [])
         ]
@@ -508,6 +514,28 @@ def replace_placeholder(value: str, placeholder: str, real: str) -> str | None:
 
 def contains_placeholder(value: str, placeholder: str) -> bool:
     return replace_placeholder(value, placeholder, "x") is not None
+
+
+def stream_scrubber(real: str, placeholder: str) -> Any:
+    """Replace ``real`` in a streamed body, also when it's split across chunks.
+
+    Only holds back bytes that could be the start of ``real``, so events aren't
+    delayed. mitmproxy calls it with b"" at the end.
+    """
+    secret, safe = real.encode(), placeholder.encode()
+    held = b""
+
+    def scrub(chunk: bytes) -> list[bytes]:
+        nonlocal held
+        data = (held + chunk).replace(secret, safe)
+        keep = 0
+        if chunk:
+            keep = next((n for n in range(min(len(secret) - 1, len(data)), 0, -1)
+                         if data.endswith(secret[:n])), 0)
+        out, held = data[:len(data) - keep], data[len(data) - keep:]
+        return [out] if out else []  # an empty chunk could end the response
+
+    return scrub
 
 
 # --------------------------------------------------------------------------
@@ -762,6 +790,17 @@ class Gateway:
                 return
         if body is not None and req.headers.get("content-encoding"):
             body = req.get_content(strict=False)
+        model_api = any(s.model_api for s in bound)
+        if model_api:
+            for h in ("authorization", "x-api-key"):
+                if h in req.headers and not any(
+                        s.header == h and contains_placeholder(req.headers[h], s.placeholder)
+                        for s in bound):
+                    self.record({**base, "action": "deny", "why": "other-credential"})
+                    deny(flow, 403, f"only this workbench's own credentials may be used on {host}")
+                    return
+            # So that the reply can be scrubbed while it streams.
+            req.headers["accept-encoding"] = "identity"
         # Every bound credential's rules apply on its hosts, used or not.
         for s in bound:
             for rule in s.deny:
@@ -808,6 +847,7 @@ class Gateway:
         assert new_value is not None
         req.headers[secret.header] = new_value
         flow.metadata["wb_secret"] = (secret.placeholder, real)
+        flow.metadata["wb_stream"] = model_api
         self.record({**base, "action": "inject", "secret": secret.name,
                      **({"repo": repo} if repo else {})})
 
@@ -844,15 +884,34 @@ class Gateway:
                               "send one request per repository")
         return sorted(repos)[0] if repos else None
 
+    @staticmethod
+    def _scrub_headers(flow: http.HTTPFlow, placeholder: str, real: str) -> None:
+        assert flow.response is not None
+        for k, v in list(flow.response.headers.items(multi=True)):
+            if real in v:
+                flow.response.headers[k] = v.replace(real, placeholder)
+
+    def responseheaders(self, flow: http.HTTPFlow) -> None:
+        """Stream the model API's events instead of waiting for the whole reply."""
+        pair = flow.metadata.get("wb_secret")
+        if not pair or not flow.metadata.get("wb_stream") or flow.response is None:
+            return
+        h = flow.response.headers
+        # Anything else is buffered, then decoded and scrubbed in response().
+        if (not h.get("content-type", "").lower().startswith("text/event-stream")
+                or "content-encoding" in h or "content-length" in h):
+            return
+        placeholder, real = pair
+        self._scrub_headers(flow, placeholder, real)  # sent before response()
+        flow.response.stream = stream_scrubber(real, placeholder)
+
     def response(self, flow: http.HTTPFlow) -> None:
         """Never let a real credential flow back into the workbench."""
         pair = flow.metadata.get("wb_secret")
         if not pair or flow.response is None:
             return
         placeholder, real = pair
-        for k, v in list(flow.response.headers.items(multi=True)):
-            if real in v:
-                flow.response.headers[k] = v.replace(real, placeholder)
+        self._scrub_headers(flow, placeholder, real)
         if flow.response.raw_content is not None and not flow.response.stream:
             try:
                 body = flow.response.get_content(strict=False)
