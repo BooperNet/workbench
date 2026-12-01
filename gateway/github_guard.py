@@ -26,6 +26,10 @@ from typing import Any, Mapping
 # Anything larger is refused, so both always look at the whole request.
 MAX_GRAPHQL_BODY = 256 * 1024
 
+# Python's own limit on nested JSON depends on its version and the processor,
+# and can be over 100,000. Code that walks the JSON later can't handle that.
+MAX_JSON_DEPTH = 100
+
 PUSH_BRANCHES = "wb/"
 
 _REPO = r"/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+"
@@ -177,11 +181,23 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return d
 
 
+def _check_depth(doc: Any) -> None:
+    level = [doc]  # level by level, not recursive
+    for _ in range(MAX_JSON_DEPTH + 1):
+        level = [x for v in level if isinstance(v, (dict, list))
+                 for x in (v.values() if isinstance(v, dict) else v)]
+        if not level:
+            return
+    raise Refused("the request is nested too deeply to check")
+
+
 def _json(body: bytes | None, what: str) -> Any:
     try:
-        return json.loads((body or b"").decode("utf-8"), object_pairs_hook=_unique)
+        doc = json.loads((body or b"").decode("utf-8"), object_pairs_hook=_unique)
     except ValueError:
         raise Refused(f"the {what} request is not valid JSON") from None
+    _check_depth(doc)
+    return doc
 
 
 def _check_graphql(headers: Mapping[str, str], body: bytes | None) -> None:

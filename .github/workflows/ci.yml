@@ -72,7 +72,9 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - run: podman build --pull=newer -t ci-control -f control/Containerfile .
+      # With Docker: the runner's older Podman can't check the checksums of the
+      # files that this Containerfile downloads. Don't remove those checksums.
+      - run: docker build --pull -t ci-control -f control/Containerfile .
 
   # The only check the ruleset requires. GitHub counts a skipped job as passing,
   # so this one always runs, and needs every other job to succeed.
