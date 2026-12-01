@@ -28,11 +28,23 @@ run approved issues in order, within your Claude usage limits (Phase 5).
   IP, DNS, UDP and SSH leaks).
 - The gateway decrypts only hosts bound to a credential. There it swaps the
   credential's placeholder in its header (`Authorization` by default) for the
-  real value. GitHub credentials only work for the workbench's repositories,
-  and the gateway refuses merges, settings, secrets,
-  workflow runs, deployments, `DELETE`s and pushes to `main`/`master`
-  (`GITHUB_DENY` in `bin/wb`). Everything else, including Anthropic traffic,
-  is passed through untouched.
+  real value. GitHub credentials only work for the workbench's repositories.
+  Everything else, including Anthropic traffic, is passed through untouched.
+- **GitHub writes are an allowlist**
+  ([`github_guard.py`](gateway/github_guard.py)): pushes to `wb/*` branches
+  (no deletes), and creating, editing and commenting on PRs and issues,
+  including labels, assignees, sub-issues and "blocked by" links. Everything
+  else is refused, including other branches, tags, merges, "Update branch",
+  reviews, review requests, comment edits, releases and Git LFS uploads. So is
+  any write the gateway can't fully read. GraphQL must be a `POST` with
+  `Content-Type: application/json`, at most 256 KiB, without block strings
+  (`"""`): put text in variables, as `gh` does. From a branch with another
+  name, use `git push origin HEAD:wb/<name>`. The allowlist is part of the
+  gateway image, so it applies whatever the policy says, also in log-only
+  mode, but **only after `wb build` and `wb recreate <name>`**. It covers
+  GitHub hosts bound to a credential. Without one, the traffic isn't decrypted.
+  `GITHUB_DENY` in `bin/wb` still applies on top, and also blocks reads of
+  some settings.
 - GitHub credentials are either **GitHub App** installation tokens minted by
   the gateway or a fine-grained PAT (fallback). Permissions are set per repo;
   the gateway mints one token per distinct permission set and picks it by

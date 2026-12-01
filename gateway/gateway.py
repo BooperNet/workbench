@@ -18,6 +18,8 @@ cache can serve stale content to a long-running process for several seconds.
   distinct permission set); the token is picked by the repository a request
   targets: REST and git paths, and for GraphQL the owner/name variables,
   literal ``repository(...)`` calls, or node IDs resolved through the API.
+- On GitHub hosts, writes must be on the allowlist in github_guard.py. It is
+  built in, so no policy or mode turns it off.
 - Temporary access ends here, not only in the control plane: a policy with
   ``until`` carries the policy that replaces it then (``after``).
 - ``http://workbench.internal/mcp`` is answered by the gateway itself: agents
@@ -47,6 +49,7 @@ from typing import Any
 
 from mitmproxy import ctx, http, tls
 
+import github_guard
 from agent_api import AGENT_HOST, AgentApi
 
 log = logging.getLogger(__name__)
@@ -670,6 +673,12 @@ class Gateway:
             deny(flow, 421, "Host header does not match the connection")
             return
         body = None if req.stream else req.raw_content
+        if github_guard.is_github(host):
+            why = github_guard.check(req.method, host, req.path, req.headers, body)
+            if why:
+                self.record({**base, "action": "deny", "why": "github-write", "reason": why[:300]})
+                deny(flow, 403, why)
+                return
         if body is not None and req.headers.get("content-encoding"):
             body = req.get_content(strict=False)
         # Every bound credential's rules apply on its hosts, used or not.
