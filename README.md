@@ -29,7 +29,10 @@ run approved issues in order, within your Claude usage limits (Phase 5).
 - The gateway decrypts only hosts bound to a credential. There it swaps the
   credential's placeholder in its header (`Authorization` by default) for the
   real value. GitHub credentials only work for the workbench's repositories.
-  Everything else, including Anthropic traffic, is passed through untouched.
+  On headless workbenches it also adds the Claude token to requests to
+  `api.anthropic.com` (see [Claude token](#setup)). Everything else is passed
+  through untouched, including Claude traffic from interactive workbenches,
+  unless you attach a credential for that host.
 - **GitHub writes are an allowlist**
   ([`github_guard.py`](gateway/github_guard.py)): pushes to `wb/*` branches
   (no deletes), and creating, editing and commenting on PRs and issues,
@@ -140,8 +143,20 @@ touched; tagged images, images in use, and other stacks' images are not. Pass
 clean those up by hand.
 
 **Claude token** (non-interactive runs). `claude setup-token` creates a
-long-lived token that can only make model requests. It is given to run
-containers as `CLAUDE_CODE_OAUTH_TOKEN`; treat it as readable by the agent.
+long-lived token that can only make model requests. **Runs never get it.**
+Their `CLAUDE_CODE_OAUTH_TOKEN` is a placeholder, which the gateway swaps for
+the real token on `api.anthropic.com`. Usage checks work the same way.
+
+- Only the workbench's own credentials work on that host: the placeholder, or
+  one you attached. An agent can't send data to someone else's Claude account
+  with their key. It can still use your quota.
+- To do this, the gateway decrypts the run's Claude traffic. It isn't logged or
+  stored. Replies are streamed, with the real token removed if it ever appears.
+  Requests over 20 MB fail, because they are sent before the token can be added.
+- After `wb secret claude`, each workbench gets the new token at its next run,
+  in a new gateway container.
+- Interactive workbenches use their own claude.ai login, which their agent
+  **can** read.
 
 ```sh
 claude setup-token           # on the Mac, interactive

@@ -41,7 +41,7 @@ class Policy(unittest.TestCase):
         self.assertEqual(p["mode"], "enforce")
         self.assertIn("example.com", p["allow"])
         self.assertIn("api.anthropic.com", p["allow"])
-        self.assertEqual(p["secrets"], [])
+        self.assertEqual(p["secrets"], [wb.claude_secret()])
 
     def test_pat(self):
         p = wb.build_policy(CFG, {**WB, "github": "pat"})
@@ -245,7 +245,7 @@ class WithState(unittest.TestCase):
 
     def test_injected_credential_in_policy_and_env(self):
         w = {**WB, "credentials": [{"name": "cloudflare-api", "envVar": "CF_TOKEN"}]}
-        s = wb.build_policy(CFG, w)["secrets"][-1]
+        s = wb.build_policy(CFG, w)["secrets"][0]
         self.assertEqual(s["placeholder"], "wb-placeholder-cloudflare-api")
         self.assertEqual(s["hosts"], ["api.cloudflare.com"])
         self.assertEqual(s["source"]["path"], "/run/secrets/cred_cloudflare-api")
@@ -261,7 +261,7 @@ class WithState(unittest.TestCase):
     def test_exposed_credential_is_env_secret(self):
         w = {**WB, "credentials": [{"name": "db-url", "envVar": "DATABASE_URL"}]}
         policy = wb.build_policy(CFG, w)
-        self.assertEqual(len(policy["secrets"]), 0)
+        self.assertEqual(policy["secrets"], [wb.claude_secret()])
         self.assertIn("db.example.net", policy["allow"])
         orig = wb.need_secret
         wb.need_secret = lambda name: None
@@ -748,7 +748,8 @@ class AgentRequests(unittest.TestCase):
         self.refused(rid, expiry="run", narrowed="x")
         self.decide(rid, approve=True, expiry="run")
         w = wb.load_wb("t")
-        self.assertEqual([s["name"] for s in self.policy()["secrets"]], ["sentry"])
+        self.assertEqual([s["name"] for s in self.policy()["secrets"]],
+                         ["sentry", "claude_code"])
         self.assertIn("SENTRY=wb-placeholder-sentry", wb.workbench_env(CFG, w, "run"))
         self.assertTrue(wb.gateway_secret_set(w).startswith("sentry@"))
         w["active_run"] = OTHER
@@ -949,6 +950,57 @@ def limits(five=0.83, seven=0.23, **info):
         **info}})
 
 
+class ClaudeToken(unittest.TestCase):
+    def podman(self, calls=None, secret_id="id1"):
+        def run(*args, **kw):
+            if calls is not None:
+                calls.append(args)
+            if args[:2] == ("secret", "inspect"):
+                return SimpleNamespace(returncode=0 if secret_id else 1,
+                                       stdout=f"{secret_id}\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return mock.patch.object(wb, "podman", run)
+
+    def test_only_headless_policies_have_it(self):
+        for mode, want in (("run", True), ("rc", False)):
+            names = [s["name"] for s in wb.plain_policy(CFG, {**WB, "mode": mode})["secrets"]]
+            self.assertEqual("claude_code" in names, want, mode)
+            env = wb.workbench_env(CFG, {**WB, "mode": mode}, mode)
+            self.assertEqual(f"CLAUDE_CODE_OAUTH_TOKEN={wb.CLAUDE_PLACEHOLDER}" in env, want, mode)
+        self.assertIsNone(wb.CRED_RE.match(wb.CLAUDE_PLACEHOLDER.removeprefix("wb-placeholder-")))
+
+    def test_a_replaced_token_needs_a_new_gateway(self):
+        seen = set()
+        for secret_id in ("id1", "id2", None):
+            with self.podman(secret_id=secret_id):
+                seen.add(wb.gateway_wants(WB))
+                self.assertEqual(wb.gateway_wants({**WB, "mode": "rc"}), "")
+        self.assertEqual(seen, {"claude_code@id1", "claude_code@id2", ""})
+
+    def test_run_gets_a_placeholder_and_the_gateway_gets_the_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for mode, want in (("run", True), ("rc", False)):
+                calls = []
+                with mock.patch.object(wb, "WB_HOME", Path(tmp)), self.podman(calls), \
+                        mock.patch.object(wb, "exists", lambda kind, name: kind != "container"), \
+                        mock.patch.object(wb, "wait_gateway"):
+                    ca = wb.wb_dir("t") / "ca" / "mitmproxy-ca-cert.pem"
+                    ca.parent.mkdir(parents=True, exist_ok=True)
+                    ca.write_text("x")
+                    wb.start_gateway(CFG, {**WB, "mode": mode})
+                [gw] = [c for c in calls if c[0] == "run"]
+                self.assertEqual(any(a.startswith(wb.SECRET_CLAUDE) for a in gw), want, mode)
+            calls = []
+            with mock.patch.object(wb, "WB_HOME", Path(tmp)), self.podman(calls), \
+                    mock.patch.object(wb, "start_gateway"), mock.patch.object(wb, "write_policy"), \
+                    mock.patch.object(wb, "save_wb"), mock.patch.object(wb.time, "sleep"), \
+                    mock.patch.object(wb, "run_containers", return_value=[]):
+                wb.start_run(CFG, dict(WB), "r1", ["x"], {})
+            [run] = [c for c in calls if c[0] == "run"]
+            self.assertFalse(any(wb.SECRET_CLAUDE in a for a in run))
+            self.assertIn(f"CLAUDE_CODE_OAUTH_TOKEN={wb.CLAUDE_PLACEHOLDER}", run)
+
+
 class KillSwitch(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1072,15 +1124,15 @@ class Usage(unittest.TestCase):
             self.assertIn(flag, run)
         self.assertEqual(run[run.index("--tools") + 1], "")
         self.assertEqual(run[run.index("--network") + 1], "wb-_usage")
-        self.assertEqual([run[i + 1].split(",")[0] for i, a in enumerate(run) if a == "--secret"],
-                         [wb.SECRET_CLAUDE])
+        self.assertNotIn("--secret", run)  # the gateway has the token
+        self.assertIn(f"CLAUDE_CODE_OAUTH_TOKEN={wb.CLAUDE_PLACEHOLDER}", run)
         mounts = [run[i + 1] for i, a in enumerate(run) if a == "-v"]
         self.assertEqual(len(mounts), 1)
         self.assertTrue(mounts[0].endswith("gateway-ca.pem:ro"))
         self.assertFalse(any(a.startswith("GH_TOKEN=") for a in run))
         policy = wb.read_json(wb.wb_dir("_usage") / "gateway" / "policy.json")
         self.assertEqual((policy["allow"], policy["secrets"], policy["mode"]),
-                         (["api.anthropic.com"], [], "enforce"))
+                         (["api.anthropic.com"], [wb.claude_secret()], "enforce"))
         self.assertIsNone(wb.NAME_RE.match("_usage"))
 
     def test_failed_probe_cleans_up_and_keeps_no_reading(self):
