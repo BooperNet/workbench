@@ -862,10 +862,12 @@ export class Control {
     const managed = (await this.github.repos()).some((r) => r.repo.toLowerCase() === repo.toLowerCase());
     if (!managed) throw new CommandError(`${repo} is not a managed repository`, 403);
     const target = `${repo.split("/")[1]}#${number}`;
+    const pull = await this.github.pullInfo(repo, number);
+    if (pull.fork) throw new CommandError(`${target} comes from a fork, so it can't be handled here`, 403);
     if (kind === "approve" || kind === "merge") {
       // GitHub doesn't let you approve your own PR; merging it is still yours to do.
       const me = this.github.connected(email);
-      const own = !!me && (await this.github.pullAuthor(repo, number)).toLowerCase() === me.toLowerCase();
+      const own = !!me && pull.author.toLowerCase() === me.toLowerCase();
       if (own && kind === "approve") throw new CommandError("GitHub doesn't let you approve your own pull request; merge it instead");
       if (!own) {
         await this.github.review(email, repo, number, "APPROVE", comment);

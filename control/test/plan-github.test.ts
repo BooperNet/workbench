@@ -9,7 +9,7 @@ import { statusOf } from "../src/server/schedule.ts";
 
 interface Call { method: string; path: string; body?: Record<string, any> }
 
-function setup(answer: (c: Call) => unknown, cfg: ConstructorParameters<typeof GitHub>[0] = { devToken: "t" }) {
+function setup(answer: (c: Call) => unknown, cfg: ConstructorParameters<typeof GitHub>[0] = { devToken: "t", trustedAuthors: ["bjornarfl"] }) {
   const calls: Call[] = [];
   const fake = (async (url: string, init: RequestInit = {}) => {
     const c: Call = { method: init.method ?? "GET", path: String(url).replace("https://api.github.com", ""), body: init.body ? JSON.parse(String(init.body)) : undefined };
@@ -143,7 +143,7 @@ describe("writing", () => {
 
   it("reads an issue's parent and dependencies, also in other repositories", async () => {
     const api = "https://api.github.com/repos";
-    const issue = { id: 7, node_id: "I_7", number: 7, title: "T", body: null, state: "open", created_at: "", user: null, labels: [] };
+    const issue = { id: 7, node_id: "I_7", number: 7, title: "T", body: null, state: "open", created_at: "", user: { login: "bjornarfl" }, labels: [] };
     const read = (over: object) => setup(() => ({ ...issue, ...over })).plans.issue("O/hello", 7);
     expect((await read({ parent_issue_url: `${api}/O/docs/issues/12` })).issue.parent).toBe("O/docs#12");
     expect((await read({})).issue.parent).toBeUndefined();

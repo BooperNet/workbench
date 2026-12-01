@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Non-interactive run for one GitHub issue.
 #   run-issue.sh issue OWNER/REPO NUMBER        (WB_PROMPT: optional user instructions;
-#                 WB_APPROVED_ISSUE: run this {"title","body"}, don't read the issue)
+#                 WB_APPROVED_ISSUE: run this {"title","body"}, don't read the issue;
+#                 WB_TRUSTED_AUTHORS: JSON list of logins, otherwise)
 #   run-issue.sh prompt OWNER/REPO               (WB_PROMPT: the task; REPO is the work dir)
 #   run-issue.sh plan OWNER/REPO                 (WB_BRIEF: the brief; planner workbenches)
 #   run-issue.sh resume OWNER/REPO SESSION_ID MESSAGE...
@@ -86,6 +87,9 @@ user_block() {
 
 # The issue as JSON: the version the user approved, if there is one. Then
 # nothing is read from GitHub, where the text and comments can have changed.
+# Otherwise only comments by trusted authors are kept, and .trusted says whether
+# the issue is by one. This uses REST, where bots' logins end in "[bot]". In
+# `gh issue view` they don't, so a person could have the same login as a bot.
 load_issue() {
   if [ -n "${WB_APPROVED_ISSUE:-}" ]; then
     jq -cen --argjson number "$number" --arg repo "$repo" '
@@ -94,7 +98,19 @@ load_issue() {
       | . + {number: $number, url: "https://github.com/\($repo)/issues/\($number)", comments: [], approved: true}
     ' 2>/dev/null || return 1
   else
-    gh issue view "$number" -R "$repo" --json number,title,body,url,labels,comments
+    { gh api "repos/$repo/issues/$number" &&
+      gh api --paginate --slurp "repos/$repo/issues/$number/comments?per_page=100"; } |
+      jq -ces '
+        (env.WB_TRUSTED_AUTHORS // "[]" | fromjson | map(ascii_downcase)) as $authors
+        | def trusted: (.user.login // "" | ascii_downcase) as $l | $l != "" and any($authors[]; . == $l);
+        if length == 2 and (.[0].title | type) == "string" and (.[1] | type) == "array" then . else error("incomplete") end
+        | .[0] as $i | (.[1] | add // []) as $c
+        | if $i.pull_request then error("a pull request") else . end
+        | {number: $i.number, title: $i.title, body: ($i.body // ""), url: $i.html_url,
+           author: ($i.user.login // "ghost"), trusted: ($i | trusted),
+           comments: [$c[] | select(trusted) | {author: {login: .user.login}, body: (.body // "")}],
+           hidden: ([$c[] | select(trusted | not)] | length)}
+      ' 2>/dev/null || return 1
   fi
 }
 
@@ -108,6 +124,10 @@ issue)
     note "reading issue $repo#$number"
   fi
   issue=$(load_issue) || die "could not load issue $repo#$number"
+  jq -e '.approved or .trusted' <<<"$issue" >/dev/null ||
+    die "$repo#$number was opened by $(jq -r .author <<<"$issue"), who isn't a trusted author. Open your own issue, or start the run with a prompt"
+  hidden=$(jq -r '.hidden // 0' <<<"$issue")
+  [ "$hidden" = 0 ] || note "left out $hidden comment(s) by others"
   prompt=$(user_block; jq -r --arg repo "$repo" --arg extra "${WB_PROMPT:+Follow the instructions from the user above first; the issue is context for them.}" '
     "Resolve GitHub issue \($repo)#\(.number): \(.title)\n\(.url)\n\n" +
     (if $extra != "" then $extra + "\n\n" else "" end) +

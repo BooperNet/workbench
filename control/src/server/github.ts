@@ -42,6 +42,8 @@ export function githubStatus(s: number): number {
   return s >= 500 ? 424 : 400;
 }
 
+const MAX_PAGES = 10;
+
 export interface OpenIssue { number: number; title: string; labels: string[] }
 
 /** Workbench/run that opened a PR, from run records (PR URL match). */
@@ -65,6 +67,25 @@ export class GitHub {
 
   get canRead(): boolean { return !!(this.cfg.devToken || (this.cfg.appId && this.cfg.installationId && this.cfg.appKeyFile)); }
   get canConnect(): boolean { return !!(this.cfg.devToken || (this.cfg.clientId && this.cfg.clientSecret && this.cfg.allowedLogin)); }
+
+  /** Whether this login's issues may be shown and used (see trustedAuthors). */
+  trusts(login: string | undefined): boolean {
+    return !!login && (this.cfg.trustedAuthors ?? []).includes(login.toLowerCase());
+  }
+
+  /**
+   * A whole list, so that outsiders can't push our own entries off the first
+   * page. One that is too long is an error rather than cut short.
+   */
+  async list<T>(path: string, token: string): Promise<T[]> {
+    const out: T[] = [];
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const items = await this.call<T[]>(`${path}&per_page=100${page > 1 ? `&page=${page}` : ""}`, token);
+      out.push(...items);
+      if (items.length < 100) return out;
+    }
+    throw new CommandError(`GitHub returned more than ${MAX_PAGES * 100} entries for ${path.split("?")[0]}; close some, or limit who can post`, 424);
+  }
 
   async call<T>(path: string, token: string, init: RequestInit = {}): Promise<T> {
     const res = await this.fetchImpl(path.startsWith("http") ? path : `${API}${path}`, {
@@ -170,20 +191,23 @@ export class GitHub {
 
   async openIssues(repo: string): Promise<OpenIssue[]> {
     return this.cached(`issues:${repo}`, 30_000, async () => {
-      const data = await this.call<IssueJson[]>(`/repos/${repo}/issues?state=open&per_page=50`, await this.readToken());
-      return data.filter((i) => !i.pull_request).map((i) => ({
+      const data = await this.list<IssueJson>(`/repos/${repo}/issues?state=open`, await this.readToken());
+      return data.filter((i) => !i.pull_request && this.trusts(i.user?.login)).map((i) => ({
         number: i.number, title: i.title, labels: i.labels.map((l) => (typeof l === "string" ? l : l.name ?? "")),
       }));
     });
   }
 
+  /** For starting a run. The run checks the author again when it reads the issue. */
   async issueTitle(repo: string, number: number): Promise<string | undefined> {
+    let i: IssueJson;
     try {
-      const i = await this.call<IssueJson>(`/repos/${repo}/issues/${number}`, await this.readToken());
-      return i.title;
+      i = await this.call<IssueJson>(`/repos/${repo}/issues/${number}`, await this.readToken());
     } catch {
       return undefined;
     }
+    if (!this.trusts(i.user?.login)) throw notTrusted(repo, number);
+    return i.title;
   }
 
   async pulls(repos: string[], origin: PrOrigin): Promise<PullRequest[]> {
@@ -191,8 +215,8 @@ export class GitHub {
       const tok = await this.readToken();
       const out: PullRequest[] = [];
       for (const repo of repos) {
-        const list = await this.call<PullJson[]>(`/repos/${repo}/pulls?state=open&per_page=30`, tok);
-        for (const p of list) {
+        const list = await this.list<PullJson>(`/repos/${repo}/pulls?state=open`, tok);
+        for (const p of list.filter((x) => inRepo(x, repo))) {
           const [full, checks, reviews] = await Promise.all([
             this.call<PullJson>(`/repos/${repo}/pulls/${p.number}`, tok),
             this.call<{ check_runs: { status: string; conclusion: string | null }[] }>(`/repos/${repo}/commits/${p.head.sha}/check-runs?per_page=50`, tok)
@@ -318,9 +342,9 @@ export class GitHub {
     this.invalidate("pulls:");
   }
 
-  async pullAuthor(repo: string, number: number): Promise<string> {
+  async pullInfo(repo: string, number: number): Promise<{ author: string; fork: boolean }> {
     const p = await this.call<PullJson>(`/repos/${repo}/pulls/${number}`, await this.readToken());
-    return p.user.login;
+    return { author: p.user.login, fork: !inRepo(p, repo) };
   }
 
   async merge(email: string, repo: string, number: number): Promise<void> {
@@ -331,10 +355,16 @@ export class GitHub {
   }
 }
 
+/** Not from a fork: pushing its branch took write access. */
+const inRepo = (p: PullJson, repo: string): boolean => p.head.repo?.full_name.toLowerCase() === repo.toLowerCase();
+
+export const notTrusted = (repo: string, number: number): CommandError =>
+  new CommandError(`${repo}#${number} wasn't opened by a trusted author; open your own issue instead`, 403);
+
 interface RepoJson { full_name: string; private: boolean; description: string | null; archived?: boolean }
-interface IssueJson { number: number; title: string; labels: (string | { name?: string })[]; pull_request?: unknown }
+interface IssueJson { number: number; title: string; user: { login: string } | null; labels: (string | { name?: string })[]; pull_request?: unknown }
 interface PullJson {
   number: number; title: string; html_url: string; body?: string | null; created_at: string;
-  head: { ref: string; sha: string }; user: { login: string };
+  head: { ref: string; sha: string; repo: { full_name: string } | null }; user: { login: string };
   additions?: number; deletions?: number; changed_files?: number;
 }
