@@ -78,6 +78,18 @@ class Rest(Case):
             self.assertIsNotNone(self.rest("POST", path, body=body), (body or b"")[:20])
         self.assertIsNotNone(self.rest("POST", path, headers={**JSON, "content-encoding": "gzip"}))
 
+    def test_nesting_has_a_fixed_limit(self):
+        path, n = R + "/issues", guard.MAX_JSON_DEPTH
+        for opening, closing in ((b"[", b"]"), (b'{"a":', b"}")):
+            def nested(depth):
+                return opening * depth + b"1" + closing * depth
+            self.assertIsNone(self.rest("POST", path, body=nested(n)))
+            for depth in (n + 1, n + 100, 100_000):
+                self.assertIn("nested too deeply", self.rest("POST", path, body=nested(depth)) or "", depth)
+            for depth, ok in ((n - 1, True), (n, False)):  # the request itself is one level
+                body = b'{"query":"{a}","variables":' + nested(depth) + b"}"
+                self.assertEqual(self.graphql(body) is None, ok, depth)
+
     def test_path_tricks_refused(self):
         for path in (R + "/pulls/3/../../git/refs", R + "/pulls/", R + "//pulls",
                      R + "/pulls%2f3", R + "/pulls/3%2fmerge", R + "/pulls\n",

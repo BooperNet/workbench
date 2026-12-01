@@ -308,6 +308,11 @@ python3 -m unittest discover -s tests   # wb CLI and run script, without contain
 bin/wb test <name>   # live leak/policy checks against a running workbench
 ```
 
+CI runs these for every PR, except `wb test`, along with the control plane's
+tests and all three image builds. The ruleset on `main` should only require the
+`result` check. Files in [`.github/CODEOWNERS`](.github/CODEOWNERS) are meant to
+need the owner's review.
+
 ## Known limits
 
 - **Injection stops theft, not misuse.** Within its repos the agent can do

@@ -1,0 +1,33 @@
+# Changes to these files need the owner's review, also in automatic merges.
+# This repository contains the limits that agents work under, so almost
+# everything is listed. What's left is mostly docs, tests and some of the UI.
+/.github/                      @bjornarfl
+Containerfile                  @bjornarfl
+.containerignore               @bjornarfl
+.dockerignore                  @bjornarfl
+compose.yaml                   @bjornarfl
+/Makefile                      @bjornarfl
+package.json                   @bjornarfl
+package-lock.json              @bjornarfl
+.npmrc                         @bjornarfl
+tsconfig*.json                 @bjornarfl
+vite.config.*                  @bjornarfl
+vitest.config.*                @bjornarfl
+CLAUDE.md                      @bjornarfl
+AGENTS.md                      @bjornarfl
+.mcp.json                      @bjornarfl
+.claude/                       @bjornarfl
+.vscode/                       @bjornarfl
+# What agents can reach and do, also its tests.
+/bin/                          @bjornarfl
+/gateway/                      @bjornarfl
+/image/                        @bjornarfl
+/tests/                        @bjornarfl
+# The control plane: scheduler, merge bot, approvals and access.
+/control/src/server/           @bjornarfl
+/control/src/shared/           @bjornarfl
+/control/test/                 @bjornarfl
+# What shows the user changes and takes their approvals.
+/control/src/web/*             @bjornarfl
+/control/src/web/components/   @bjornarfl
+/control/src/web/screens/      @bjornarfl
