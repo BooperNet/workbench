@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Code from a PR only runs in containers (Swift can't, so it has its own job).
+# Every job checks out the PR's exact commit. See github.com/BooperNet/ci.
+jobs:
+  node:
+    uses: BooperNet/ci/.github/workflows/node.yml@02f421c679eed92840a5c4698c8dc1e1c9c82181
+    with:
+      image: docker.io/library/node:24-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f
+      directory: control
+      script: npm run typecheck && npm test && npm run build
+
+  # Not through the Makefile: that would run the PR's commands on the runner.
+  gateway-and-wb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: podman build --pull=newer -t ci-gateway gateway
+      - name: Gateway tests
+        run: |
+          podman run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges -e PYTHONDONTWRITEBYTECODE=1 \
+            -v "$PWD:/src:ro" -w /src/gateway --entrypoint python3 ci-gateway \
+            -m unittest discover -p 'test_*.py'
+      - name: wb tests
+        run: |
+          podman run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges -e PYTHONDONTWRITEBYTECODE=1 \
+            -v "$PWD:/src:ro" -w /src --entrypoint python3 ci-gateway \
+            -m unittest discover -s tests
+
+  # These need bash, git and jq, so the gateway image skips them. Fails if any
+  # of them are skipped here.
+  run-script:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: podman build --pull=newer -t ci-workbench image
+      - name: Run script tests
+        run: |
+          podman run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges -e PYTHONDONTWRITEBYTECODE=1 \
+            -v "$PWD:/src:ro" -w /src --entrypoint python3 ci-workbench -c '
+          import sys, unittest
+          sys.path.insert(0, "tests")
+          tests = unittest.defaultTestLoader.loadTestsFromName("test_wb.Checkouts")
+          r = unittest.TextTestRunner().run(tests)
+          sys.exit(not r.wasSuccessful() or bool(r.skipped) or not r.testsRun)'
+
+  # Only built: the control plane needs secrets and the Podman socket to start.
+  control-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      # With Docker: the runner's older Podman can't check the checksums of the
+      # files that this Containerfile downloads. Don't remove those checksums.
+      - run: docker build --pull -t ci-control -f control/Containerfile .
+
+  # The only check the ruleset requires. GitHub counts a skipped job as passing,
+  # so this one always runs, and needs every other job to succeed.
+  result:
+    if: always()
+    needs: [node, gateway-and-wb, run-script, control-image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'length > 0 and all(.[]; . == "success")' <<<"$RESULTS"

@@ -7,9 +7,11 @@ import { join } from "node:path";
 import type {
   AgentRequest, AuditEntry, Credential, Decision, EgressEntry, ManagedRepo, NetworkRule, NotifyInfo, PullRequest, Run, RunEvent, Workbench, WorkbenchSpec,
 } from "../shared/types.ts";
-import type { Config } from "./config.ts";
+import { parseAutomerge, type Automerge, type Config } from "./config.ts";
 import { CommandError, Locks, wbError, type Exec } from "./exec.ts";
 import type { GitHub, OpenIssue } from "./github.ts";
+import { MergeGitHub } from "./merge-github.ts";
+import { Merger } from "./merger.ts";
 import { Notifier } from "./notify.ts";
 import { PlanGitHub } from "./plan-github.ts";
 import { PlanOps, type Actor, type PlanView, type UnplannedView, type UsageView } from "./plan-ops.ts";
@@ -76,6 +78,7 @@ export class Control {
   readonly plans: Plans;
   readonly ops: PlanOps;
   readonly planner: Planner;
+  readonly merger: Merger;
   readonly plannerName: string;
   private ticking = false;
   private scheduling = false;
@@ -101,6 +104,18 @@ export class Control {
       available: (name) => this.available(name),
       start: (input) => this.startPlanRun(input),
       checkUsage: async () => { await this.locks.run("usage", () => this.wb(["usage", "--check", "--json"])); },
+      now: () => Date.now(),
+    });
+    this.merger = new Merger({
+      plans: this.plans, audit, user: userLogin,
+      github: new MergeGitHub(github, () => {
+        const a = this.automerge();
+        return a && cfg.github.mergeKeyFile ? { appId: a.appId, installationId: a.installationId, keyFile: cfg.github.mergeKeyFile } : undefined;
+      }),
+      config: () => this.automerge(),
+      available: (name) => this.available(name),
+      sendBack: async (name, runId, message) => { await this.resume(name, runId, message, "merge bot"); },
+      notify: (name) => this.notifier.add(name, "merge"),
       now: () => Date.now(),
     });
     this.ops = new PlanOps({
@@ -203,8 +218,24 @@ export class Control {
   private planRuns(name: string): RunInfo[] {
     return this.state.runs(name).map((r) => ({
       id: r.id, plan: r.planId, repo: r.repo, issue: r.issue, started: r.started, status: r.status,
-      outputTokens: r.usage?.outputTokens ?? 0,
+      outputTokens: r.usage?.outputTokens ?? 0, rounds: r.rounds ?? 1, pr: r.pr,
     }));
+  }
+
+  /** Read every time, so that changing config.json works at once. */
+  private automerge(): Automerge | undefined {
+    if (!this.cfg.github.mergeKeyFile) return undefined;
+    try {
+      return parseAutomerge(JSON.parse(readFileSync(join(this.cfg.wbHome, "config.json"), "utf8")));
+    } catch {
+      return undefined; // missing or broken: off
+    }
+  }
+
+  /** One round of automatic merging. Separate from tick: GitHub can be slow. */
+  async mergeRound(): Promise<void> {
+    if (!this.automerge()) return;
+    await this.merger.round().catch((e) => logError("merge", e));
   }
 
   private async available(name: string): Promise<boolean> {
@@ -344,12 +375,16 @@ export class Control {
     if (this.github.canRead) {
       try {
         repos = await this.github.repos();
-        pulls = await this.github.pulls(repos.map((r) => r.repo), this.prOrigin);
+        pulls = (await this.github.pulls(repos.map((r) => r.repo), this.prOrigin))
+          .map((x) => ({ ...x, automerge: this.merger.handling(x.repo, x.number) }));
       } catch (e) {
         errors.push((e as Error).message);
       }
     } else {
       errors.push("GitHub App is not configured: repositories and PRs are unavailable");
+    }
+    for (const w of workbenches) {
+      if (this.state.lockedAt(w.name)) errors.push(`${w.name} is locked after repeated blocked attempts. Check its egress log, then run "wb unlock ${w.name}" on the Mac.`);
     }
     for (const f of this.resumeFailures.values()) {
       if (f.tries >= MAX_RESUME_TRIES) errors.push(`${f.workbench}: could not resume the run after your decision (${f.error}). Resume it by hand.`);
@@ -520,7 +555,7 @@ export class Control {
     return this.findRun(name, raw.id);
   }
 
-  async resume(name: string, runId: string, message: string): Promise<Run> {
+  async resume(name: string, runId: string, message: string, actor?: string): Promise<Run> {
     if (!NAME_RE.test(name) || !RUN_RE.test(runId)) throw new CommandError("no such run", 404);
     const msg = message.trim().slice(0, 4000);
     if (!msg) throw new CommandError("write an answer first");
@@ -531,7 +566,7 @@ export class Control {
     if (prev.status === "running") throw new CommandError("the run is still running");
     // On stdin, so the answer is never parsed as arguments.
     const raw = await this.locks.run(`wb:${name}`, () => this.wbJson<{ id: string }>(["resume", name, prev.id, "--json", "--stdin"], msg));
-    this.audit("resumed run", `${name} · ${rounds[0]!.issue ? `${(prev.repo ?? "").split("/")[1]}#${prev.issue}` : rounds[0]!.id}`, msg.slice(0, 300));
+    this.audit("resumed run", `${name} · ${rounds[0]!.issue ? `${(prev.repo ?? "").split("/")[1]}#${prev.issue}` : rounds[0]!.id}`, msg.slice(0, 300), actor);
     return this.findRun(name, raw.id);
   }
 
@@ -581,6 +616,7 @@ export class Control {
     this.ticking = true;
     try {
       const containers = await this.containers();
+      await this.stopLocked(containers);
       await this.collectFinished(containers);
       await this.sweep();
       this.announce();
@@ -592,6 +628,26 @@ export class Control {
       logError("tick", e);
     } finally {
       this.ticking = false;
+    }
+  }
+
+  /**
+   * The gateway already refuses everything for a locked workbench. This also
+   * stops its containers. Only `wb unlock` on the Mac removes the lock: there
+   * is deliberately no route for it.
+   */
+  private async stopLocked(containers: Container[]): Promise<void> {
+    for (const name of this.state.workbenchNames()) {
+      if (!this.state.lockedAt(name) || !containers.some((c) => c.workbench === name && c.state === "running")) continue;
+      try {
+        await this.locks.run(`wb:${name}`, async () => {
+          if (!this.state.lockedAt(name)) return; // unlocked while we waited
+          await this.wb(["stop", name]);
+          this.audit("stopped locked workbench", name, "repeated blocked attempts", "control plane");
+        });
+      } catch (e) {
+        logError("stop locked workbench", e);
+      }
     }
   }
 
@@ -667,6 +723,11 @@ export class Control {
       return true;
     };
     for (const name of this.state.workbenchNames()) {
+      const locked = this.state.lockedAt(name);
+      if (locked && isNew(`${name}/locked/${locked}`)) {
+        this.audit("kill switch locked workbench", name, "repeated blocked attempts", `gateway:${name}`);
+        this.notifier.add(name, "locked");
+      }
       for (const r of this.state.requests(name)) {
         if (!isNew(`${name}/${r.id}`)) continue;
         this.audit(`requested ${r.kind}`, describeRequest(r), undefined, `agent:${name}`);
@@ -828,30 +889,59 @@ export class Control {
 
   // --- pull requests ------------------------------------------------------------
 
-  async reviewPr(email: string, repo: string, number: number, kind: "approve" | "merge" | "send-back", comment?: string): Promise<string> {
+  /**
+   * A push or a new target just before the approval would be covered by it, as
+   * GitHub only withdraws approvals when something changes after them. If we
+   * can't tell, it's withdrawn too.
+   */
+  private async confirmApproval(email: string, repo: string, number: number, head: string, review: number, target: string): Promise<void> {
+    const now = await this.github.pullInfo(repo, number).catch(() => undefined);
+    if (now?.head === head && now.base === "main") return;
+    const why = now ? "changed while you were approving it" : "couldn't be checked after you approved it";
+    try {
+      await this.github.dismissReview(email, repo, number, review, `Withdrawn: the pull request ${why}.`);
+    } catch (e) {
+      this.audit("couldn't withdraw approval", target, why, "control plane");
+      throw new CommandError(`${target} ${why}, and YOUR APPROVAL COULDN'T BE WITHDRAWN. Dismiss your review on GitHub now. (${(e as Error).message.slice(0, 200)})`, 409);
+    }
+    this.audit("withdrew approval", target, why, "control plane");
+    throw new CommandError(`${target} ${why}, so your approval was withdrawn. Look at it again.`, 409);
+  }
+
+  async reviewPr(email: string, repo: string, number: number, kind: "approve" | "merge" | "send-back", head?: string, comment?: string): Promise<string> {
     if (!REPO_RE.test(repo) || !Number.isInteger(number)) throw new CommandError("bad pull request");
     const managed = (await this.github.repos()).some((r) => r.repo.toLowerCase() === repo.toLowerCase());
     if (!managed) throw new CommandError(`${repo} is not a managed repository`, 403);
     const target = `${repo.split("/")[1]}#${number}`;
+    const pull = await this.github.pullInfo(repo, number);
+    if (pull.fork) throw new CommandError(`${target} comes from a fork, so it can't be handled here`, 403);
     if (kind === "approve" || kind === "merge") {
+      // Only what the user looked at: the PR can change while they read it.
+      if (!head) throw new CommandError("reload the page: it must say which commit you reviewed");
+      if (!pull.open) throw new CommandError(`${target} is closed`, 409);
+      // Otherwise its diff may not show everything, and it could be pointed at
+      // main after it's approved.
+      if (pull.base !== "main") throw new CommandError(`${target} is for ${pull.base}, not main`, 409);
+      if (pull.head !== head) throw new CommandError(`${target} has changed since you opened its diff. Look at it again.`, 409);
       // GitHub doesn't let you approve your own PR; merging it is still yours to do.
       const me = this.github.connected(email);
-      const own = !!me && (await this.github.pullAuthor(repo, number)).toLowerCase() === me.toLowerCase();
+      const own = !!me && pull.author.toLowerCase() === me.toLowerCase();
       if (own && kind === "approve") throw new CommandError("GitHub doesn't let you approve your own pull request; merge it instead");
       if (!own) {
-        await this.github.review(email, repo, number, "APPROVE", comment);
-        this.audit("approved PR", target, comment, "you (GitHub)");
+        const review = await this.github.approve(email, repo, number, head, comment);
+        await this.confirmApproval(email, repo, number, head, review, target);
+        this.audit("approved PR", target, [`commit ${head.slice(0, 7)}`, comment].filter(Boolean).join(" · "), "you (GitHub)");
       }
       if (kind === "merge") {
-        await this.github.merge(email, repo, number);
-        this.audit("merged PR", target, "squash", "you (GitHub)");
+        await this.github.merge(email, repo, number, head);
+        this.audit("merged PR", target, `squash, commit ${head.slice(0, 7)}`, "you (GitHub)");
         return own ? `Merged ${target}` : `Approved and merged ${target}`;
       }
       return `Approved ${target}`;
     }
     const text = comment?.trim();
     if (!text) throw new CommandError("say what should change");
-    await this.github.review(email, repo, number, "REQUEST_CHANGES", text);
+    await this.github.requestChanges(email, repo, number, text);
     this.audit("requested changes on PR", target, text.slice(0, 300), "you (GitHub)");
     const o = this.prOrigin(`https://github.com/${repo}/pull/${number}`);
     if (o) {

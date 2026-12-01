@@ -28,11 +28,64 @@ run approved issues in order, within your Claude usage limits (Phase 5).
   IP, DNS, UDP and SSH leaks).
 - The gateway decrypts only hosts bound to a credential. There it swaps the
   credential's placeholder in its header (`Authorization` by default) for the
-  real value. GitHub credentials only work for the workbench's repositories,
-  and the gateway refuses merges, settings, secrets,
-  workflow runs, deployments, `DELETE`s and pushes to `main`/`master`
-  (`GITHUB_DENY` in `bin/wb`). Everything else, including Anthropic traffic,
-  is passed through untouched.
+  real value. GitHub credentials only work for the workbench's repositories.
+  On headless workbenches it also adds the Claude token to requests to
+  `api.anthropic.com` (see [Claude token](#setup)). Everything else is passed
+  through untouched, including Claude traffic from interactive workbenches,
+  unless you attach a credential for that host.
+- **GitHub writes are an allowlist**
+  ([`github_guard.py`](gateway/github_guard.py)): pushes to `wb/*` branches
+  (no deletes), and creating, editing and commenting on PRs and issues,
+  including labels, assignees, sub-issues and "blocked by" links. Everything
+  else is refused, including other branches, tags, merges, "Update branch",
+  reviews, review requests, comment edits, releases and Git LFS uploads. So is
+  any write the gateway can't fully read. GraphQL must be a `POST` with
+  `Content-Type: application/json`, at most 256 KiB, without block strings
+  (`"""`): put text in variables, as `gh` does. From a branch with another
+  name, use `git push origin HEAD:wb/<name>`. The allowlist is part of the
+  gateway image, so it applies whatever the policy says, also in log-only
+  mode, but **only after `wb build` and `wb recreate <name>`**. It covers
+  GitHub hosts bound to a credential. Without one, the traffic isn't decrypted.
+  `GITHUB_DENY` in `bin/wb` still applies on top, and also blocks reads of
+  some settings.
+- **Leak check** ([`leak_check.py`](gateway/leak_check.py)). Requests to the
+  decrypted GitHub hosts are blocked if their URL, headers (except
+  `Authorization`) or text seem to contain a Claude, GitHub, Slack or npm
+  credential, or a private key. JSON is also checked decoded, and REST writes
+  with a body must be valid JSON, uncompressed. The value is never logged. This
+  mainly catches accidents: it **can't see files or commit messages in a
+  push**, secrets that are split or encoded, or other hosts.
+- **Kill switch.** Within an hour, 3 requests blocked by the leak check, or 20
+  other refused GitHub requests, lock the workbench. Blocked hosts don't count.
+  The gateway refuses everything and restarts to cut open connections. The lock
+  is a file (`logs/lockdown.json`) that workbenches can't reach, so it survives
+  restarts. The control plane stops the containers, notifies you and shows a
+  warning. Nothing can start until you unlock it on the Mac; the control panel
+  can't. Counts start again when the gateway restarts. To unlock:
+
+  ```sh
+  bin/wb egress <name> --denied   # what happened
+  bin/wb unlock <name>            # shows the reason; the workbench stays stopped
+  bin/wb start <name>
+  ```
+
+  If the leak check blocked a real credential, rotate it: it may also have been
+  sent somewhere the check can't see.
+- **Outside content.** Once a repo is public, anyone can open issues and PRs
+  and comment.
+  - A run started on an issue only works if a **trusted author** opened it, and
+    only their comments go into the prompt. The control panel only shows and
+    uses their issues. Scheduled runs use the version you approved, and never
+    read comments.
+  - Trusted authors are the App's bot (`github.git_name`) and the logins in
+    `github.trusted_authors` in `config.json`. **Add your own GitHub login**,
+    or runs on issues you opened will be refused. The control plane also trusts
+    `GITHUB_ALLOWED_LOGIN`. Restart it after changing the list.
+  - The control panel hides PRs from forks, and won't approve, merge or send
+    them back. Dependabot's PRs come from the repo itself, so they're shown.
+  - Agents can still find outside text on GitHub themselves. Their prompt says
+    to treat it as information, but that can't be enforced, so limit who can
+    post in public repos.
 - GitHub credentials are either **GitHub App** installation tokens minted by
   the gateway or a fine-grained PAT (fallback). Permissions are set per repo;
   the gateway mints one token per distinct permission set and picks it by
@@ -105,8 +158,20 @@ touched; tagged images, images in use, and other stacks' images are not. Pass
 clean those up by hand.
 
 **Claude token** (non-interactive runs). `claude setup-token` creates a
-long-lived token that can only make model requests. It is given to run
-containers as `CLAUDE_CODE_OAUTH_TOKEN`; treat it as readable by the agent.
+long-lived token that can only make model requests. **Runs never get it.**
+Their `CLAUDE_CODE_OAUTH_TOKEN` is a placeholder, which the gateway swaps for
+the real token on `api.anthropic.com`. Usage checks work the same way.
+
+- Only the workbench's own credentials work on that host: the placeholder, or
+  one you attached. An agent can't send data to someone else's Claude account
+  with their key. It can still use your quota.
+- To do this, the gateway decrypts the run's Claude traffic. It isn't logged or
+  stored. Replies are streamed, with the real token removed if it ever appears.
+  Requests over 20 MB fail, because they are sent before the token can be added.
+- After `wb secret claude`, each workbench gets the new token at its next run,
+  in a new gateway container.
+- Interactive workbenches use their own claude.ai login, which their agent
+  **can** read.
 
 ```sh
 claude setup-token           # on the Mac, interactive
@@ -238,10 +303,15 @@ work should use `bin/wb create --mode rc` instead.
 ## Tests
 
 ```sh
-make test     # gateway addon + wb CLI, both inside the gateway image
-python3 -m unittest discover -s tests   # also runs the checkout tests (bash, git, jq)
+make test     # gateway addon, wb CLI and run script, all in containers
+python3 -m unittest discover -s tests   # wb CLI and run script, without containers
 bin/wb test <name>   # live leak/policy checks against a running workbench
 ```
+
+CI runs these for every PR, except `wb test`, along with the control plane's
+tests and all three image builds. The ruleset on `main` should only require the
+`result` check. Files in [`.github/CODEOWNERS`](.github/CODEOWNERS) are meant to
+need the owner's review.
 
 ## Known limits
 

@@ -13,11 +13,21 @@ cache can serve stale content to a long-running process for several seconds.
 - On bound hosts, a credential's placeholder in its header (Authorization by
   default) is replaced with the real value. A workbench can have several
   named credentials; each is bound to its own hosts.
+- A credential marked ``model_api`` (headless runs' Claude token) is the only
+  way to authenticate on its hosts, apart from other credentials bound there.
+  Otherwise an agent could send data to someone else's account with their key.
+  Its event streams are passed on as they arrive, and still scrubbed.
 - GitHub credentials are limited to the workbench's repositories. A GitHub
   App source can hold several permission groups (one installation token per
   distinct permission set); the token is picked by the repository a request
   targets: REST and git paths, and for GraphQL the owner/name variables,
   literal ``repository(...)`` calls, or node IDs resolved through the API.
+- On GitHub hosts, writes must be on the allowlist in github_guard.py. It is
+  built in, so no policy or mode turns it off.
+- Requests to GitHub are also checked for credentials (leak_check.py).
+- Kill switch: repeated blocked attempts lock the workbench. The gateway then
+  refuses everything, and restarts to cut open connections. The lock is a file
+  that only ``wb unlock`` removes, so it survives restarts.
 - Temporary access ends here, not only in the control plane: a policy with
   ``until`` carries the policy that replaces it then (``after``).
 - ``http://workbench.internal/mcp`` is answered by the gateway itself: agents
@@ -42,11 +52,14 @@ import re
 import threading
 import time
 import urllib.request
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
 from mitmproxy import ctx, http, tls
 
+import github_guard
+import leak_check
 from agent_api import AGENT_HOST, AgentApi
 
 log = logging.getLogger(__name__)
@@ -55,6 +68,17 @@ DEFAULT_POLICY = "/run/gateway/policy.json"  # pushed live by wb (tmpfs)
 SEED_POLICY = "/etc/gateway/policy.json"  # host copy, used until a push
 DEFAULT_LOG = "/logs/egress.jsonl"
 GITHUB_API = "https://api.github.com"
+
+# The kill switch: this many of one kind within the window locks the workbench.
+# Blocked hosts don't count, because package installs can hit many by accident.
+LOCK_FILE = "lockdown.json"  # next to the egress log; its existence is the lock
+STRIKE_WINDOW = 3600.0
+STRIKE_LIMITS = {
+    "leak": (3, "requests that seemed to contain a credential"),
+    "refused": (20, "refused GitHub requests"),
+}
+LOCKED = ("this workbench is locked because of repeated blocked attempts. "
+          "Stop here: only the user can unlock it")
 
 
 # --------------------------------------------------------------------------
@@ -263,6 +287,7 @@ class Secret:
     repos: list[str] = field(default_factory=list)  # "owner/name", lower-case
     deny: list[dict[str, str]] = field(default_factory=list)
     header: str = "authorization"  # where the placeholder is swapped
+    model_api: bool = False  # see the module docstring
 
     def bound_to(self, host: str) -> bool:
         return any(host_matches(host, h) for h in self.hosts)
@@ -314,6 +339,7 @@ class Policy:
                 repos=[r.lower() for r in s.get("repos", [])],
                 deny=list(s.get("deny", [])),
                 header=str(s.get("header") or "authorization").lower(),
+                model_api=s.get("model_api") is True,
             )
             for s in d.get("secrets", [])
         ]
@@ -490,6 +516,28 @@ def contains_placeholder(value: str, placeholder: str) -> bool:
     return replace_placeholder(value, placeholder, "x") is not None
 
 
+def stream_scrubber(real: str, placeholder: str) -> Any:
+    """Replace ``real`` in a streamed body, also when it's split across chunks.
+
+    Only holds back bytes that could be the start of ``real``, so events aren't
+    delayed. mitmproxy calls it with b"" at the end.
+    """
+    secret, safe = real.encode(), placeholder.encode()
+    held = b""
+
+    def scrub(chunk: bytes) -> list[bytes]:
+        nonlocal held
+        data = (held + chunk).replace(secret, safe)
+        keep = 0
+        if chunk:
+            keep = next((n for n in range(min(len(secret) - 1, len(data)), 0, -1)
+                         if data.endswith(secret[:n])), 0)
+        out, held = data[:len(data) - keep], data[len(data) - keep:]
+        return [out] if out else []  # an empty chunk could end the response
+
+    return scrub
+
+
 # --------------------------------------------------------------------------
 # Addon
 
@@ -517,6 +565,9 @@ class Gateway:
         self._policy_checked = 0.0
         self.agent_api = AgentApi(os.path.dirname(DEFAULT_LOG))
         self._log_lock = threading.Lock()
+        self.locked = False
+        self._strikes: dict[str, deque[float]] = {k: deque() for k in STRIKE_LIMITS}
+        self.exit = os._exit  # replaced in tests
         self._node_repo: dict[str, str | None] = {}
         self.resolve_node = graphql_node_repo  # replaced in tests
 
@@ -532,6 +583,10 @@ class Gateway:
         if "gateway_log" in updated:
             self.log_path = ctx.options.gateway_log
             self.agent_api.log_dir = os.path.dirname(self.log_path)
+            self.locked = self.locked or os.path.lexists(self._lock_path())
+            if self.locked:
+                # Not an error: mitmdump exits if one is logged during startup.
+                log.warning("this workbench is locked; everything is refused")
         if "gateway_policy_seed" in updated:
             self.seed_path = ctx.options.gateway_policy_seed
         if "gateway_policy" in updated or "gateway_policy_seed" in updated:
@@ -604,6 +659,42 @@ class Gateway:
                 log.error(f"cannot write egress log: {e}")
         log.info(line)
 
+    # kill switch ---------------------------------------------------------
+
+    def _lock_path(self) -> str:
+        return os.path.join(os.path.dirname(self.log_path), LOCK_FILE)
+
+    def strike(self, kind: str) -> None:
+        """Count a blocked attempt, and lock the workbench at the limit."""
+        limit, what = STRIKE_LIMITS[kind]
+        now, times = time.monotonic(), self._strikes[kind]
+        times.append(now)
+        while now - times[0] > STRIKE_WINDOW:
+            times.popleft()
+        if len(times) >= limit and not self.locked:
+            self.lock_down(f"{len(times)} {what} within {int(STRIKE_WINDOW // 60)} minutes")
+
+    def lock_down(self, reason: str) -> None:
+        self.locked = True  # first, so it holds even if the file can't be saved
+        self.record({"event": "lockdown", "reason": reason})
+        path = self._lock_path()
+        try:
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                           "run": self.policy.agent.get("run"), "reason": reason}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(path + ".tmp", path)
+        except OSError as e:
+            # A restart would unlock it, so keep running. Open passthrough
+            # connections stay open until the containers are stopped.
+            log.error(f"cannot save the lock, not restarting: {e}")
+            return
+        # Tunnels that are passed through never reach our hooks again, so end
+        # the process to cut them. Podman restarts it, still locked. The delay
+        # lets the agent see why.
+        asyncio.get_running_loop().call_later(1.0, self.exit, 1)
+
     # hooks ---------------------------------------------------------------
 
     def http_connect(self, flow: http.HTTPFlow) -> None:
@@ -611,6 +702,10 @@ class Gateway:
         host, port = norm_host(flow.request.host), flow.request.port
         base = {"event": "connect", "host": host, "port": port,
                 "client": flow.client_conn.peername[0] if flow.client_conn.peername else None}
+        if self.locked:
+            self.record({**base, "action": "deny", "why": "locked"})
+            deny(flow, 403, LOCKED)
+            return
         if self.policy.mode != "log" and port not in self.policy.connect_ports:
             self.record({**base, "action": "deny", "why": "port"})
             deny(flow, 403, f"port {port} is not allowed (HTTPS on 443 only)")
@@ -636,6 +731,12 @@ class Gateway:
         path_only = req.path.split("?", 1)[0]
         base = {"event": "request", "method": req.method, "host": host,
                 "port": req.port, "path": path_only, "scheme": req.scheme}
+
+        if self.locked:
+            # The path could hold what got it locked.
+            self.record({**base, "path": "(hidden)", "action": "deny", "why": "locked"})
+            deny(flow, 403, LOCKED)
+            return
 
         if host == AGENT_HOST:
             # Answered here in every mode, never forwarded.
@@ -670,8 +771,36 @@ class Gateway:
             deny(flow, 421, "Host header does not match the connection")
             return
         body = None if req.stream else req.raw_content
+        if github_guard.is_github(host):
+            # First, so that a credential in the path isn't logged below.
+            kind = leak_check.check(req.path, req.headers, body)
+            if kind:
+                self.record({**base, "path": "(hidden)", "action": "deny",
+                             "why": "credential-leak", "kind": kind})
+                deny(flow, 403, f"this request seems to contain a credential ({kind}), so it was "
+                                "not sent. Remove the value, and don't send it in another form. "
+                                "Repeated attempts lock this workbench")
+                self.strike("leak")
+                return
+            why = github_guard.check(req.method, host, req.path, req.headers, body)
+            if why:
+                self.record({**base, "action": "deny", "why": "github-write", "reason": why[:300]})
+                deny(flow, 403, why)
+                self.strike("refused")
+                return
         if body is not None and req.headers.get("content-encoding"):
             body = req.get_content(strict=False)
+        model_api = any(s.model_api for s in bound)
+        if model_api:
+            for h in ("authorization", "x-api-key"):
+                if h in req.headers and not any(
+                        s.header == h and contains_placeholder(req.headers[h], s.placeholder)
+                        for s in bound):
+                    self.record({**base, "action": "deny", "why": "other-credential"})
+                    deny(flow, 403, f"only this workbench's own credentials may be used on {host}")
+                    return
+            # So that the reply can be scrubbed while it streams.
+            req.headers["accept-encoding"] = "identity"
         # Every bound credential's rules apply on its hosts, used or not.
         for s in bound:
             for rule in s.deny:
@@ -679,6 +808,8 @@ class Gateway:
                     self.record({**base, "action": "deny", "why": "rule", "rule": rule})
                     deny(flow, 403, rule.get("why") or
                          f"{req.method} {path_only} is blocked for {s.name}")
+                    if github_guard.is_github(host):
+                        self.strike("refused")
                     return
 
         secret = next((s for s in bound
@@ -716,6 +847,7 @@ class Gateway:
         assert new_value is not None
         req.headers[secret.header] = new_value
         flow.metadata["wb_secret"] = (secret.placeholder, real)
+        flow.metadata["wb_stream"] = model_api
         self.record({**base, "action": "inject", "secret": secret.name,
                      **({"repo": repo} if repo else {})})
 
@@ -752,15 +884,34 @@ class Gateway:
                               "send one request per repository")
         return sorted(repos)[0] if repos else None
 
+    @staticmethod
+    def _scrub_headers(flow: http.HTTPFlow, placeholder: str, real: str) -> None:
+        assert flow.response is not None
+        for k, v in list(flow.response.headers.items(multi=True)):
+            if real in v:
+                flow.response.headers[k] = v.replace(real, placeholder)
+
+    def responseheaders(self, flow: http.HTTPFlow) -> None:
+        """Stream the model API's events instead of waiting for the whole reply."""
+        pair = flow.metadata.get("wb_secret")
+        if not pair or not flow.metadata.get("wb_stream") or flow.response is None:
+            return
+        h = flow.response.headers
+        # Anything else is buffered, then decoded and scrubbed in response().
+        if (not h.get("content-type", "").lower().startswith("text/event-stream")
+                or "content-encoding" in h or "content-length" in h):
+            return
+        placeholder, real = pair
+        self._scrub_headers(flow, placeholder, real)  # sent before response()
+        flow.response.stream = stream_scrubber(real, placeholder)
+
     def response(self, flow: http.HTTPFlow) -> None:
         """Never let a real credential flow back into the workbench."""
         pair = flow.metadata.get("wb_secret")
         if not pair or flow.response is None:
             return
         placeholder, real = pair
-        for k, v in list(flow.response.headers.items(multi=True)):
-            if real in v:
-                flow.response.headers[k] = v.replace(real, placeholder)
+        self._scrub_headers(flow, placeholder, real)
         if flow.response.raw_content is not None and not flow.response.stream:
             try:
                 body = flow.response.get_content(strict=False)

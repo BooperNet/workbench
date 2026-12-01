@@ -172,7 +172,7 @@ function Overview({ w, runs, current }: { w: Workbench; runs: Run[]; current?: R
             {w.credentials.map((c) => <span key={c.name}>{c.envVar} ← {c.name}</span>)}
             {(w.variables ?? []).map((v) => <span key={v.name}>{v.name}={v.value}</span>)}
           </span>],
-          ["Claude", w.mode === "interactive" ? (w.loggedIn ? "claude.ai login (home volume)" : "Not logged in") : "setup-token (model requests only)"],
+          ["Claude", w.mode === "interactive" ? (w.loggedIn ? "claude.ai login (home volume)" : "Not logged in") : "setup-token, added by the gateway (model requests only)"],
           ["Never allowed", "merge, settings, secrets, workflow runs, deployments, DELETE, push to main"],
         ]} />
       </Section>

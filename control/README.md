@@ -78,6 +78,8 @@ won't start: without it, issues could run again.
 - **Done** means you closed the issue as completed or merged its PR. Closed by
   an agent, or as not planned, doesn't count. The Project's Status isn't used:
   GitHub sets it to Done for any closed issue.
+  A PR merged by the [merge bot](#automatic-merges) also counts, but only from
+  the control plane's own record.
 - **The scheduler** runs one issue at a time across all plans, with the
   approved title and body on stdin. It reads the plan again just before each
   start, and saves the attempt first, so a crash can't run it twice. Only you
@@ -107,6 +109,106 @@ won't start: without it, issues could run again.
 The GitHub App needs the organization permission **Projects: read and write**.
 After changing it, approve it for the installation and reconnect GitHub in the
 control panel.
+
+## Approving pull requests
+
+The page refreshes by itself, so a PR can get new commits while you're reading
+it. An approval or merge only covers the commit whose diff you opened:
+
+- **Diff** compares two fixed commits, so it can't change while you read it.
+  Approve and merge are off until you open it, and again after a new push.
+- The page sends that commit. The server refuses if the PR has changed, is
+  closed, or isn't for `main`. In a PR for another branch, the diff can leave out
+  code, and the PR could be pointed at `main` later without a new commit.
+- GitHub is told the exact commit to approve and merge. Right after approving,
+  the server checks the PR again. If it has changed, or can't be checked, the
+  approval is withdrawn and nothing is merged. If it can't be withdrawn, you're
+  told to dismiss your review on GitHub.
+- For PRs that the merge bot handles, **Approve** is enough. **Merge it
+  myself…** is there in case the bot gets stuck. That merge isn't in the bot's
+  records, so dependent issues wait until you've closed the issue as completed.
+
+Opening the diff doesn't show that it was read. Approvals made on GitHub don't
+get these extra checks.
+
+**Remove from plan…** (on the issue's page) takes an issue out of a plan. It
+clears its approval first, then removes it from the Project and unlinks it from
+the plan's parent issue. If GitHub fails partway, the issue can't run, and you
+can try again. It's refused while its run is active or its PR is being merged.
+The issue itself doesn't change, and its last attempt is remembered, so it won't
+run again by itself.
+
+## Automatic merges
+
+The merge bot merges the PRs of approved plan issues, so that issues depending
+on them can start. **It's off unless `config.json` lists the repository**, with
+the check that must pass:
+
+```json
+"automerge": {
+  "app_id": "6011346",
+  "installation_id": "187927895",
+  "login": "boopernet-merge[bot]",
+  "repos": { "BooperNet/hello": "ci / result" }
+}
+```
+
+It uses its own GitHub App, with its key in the Podman secret `merge_bot_key`
+(`MERGE_APP_KEY_FILE`). The secret must exist even if automatic merges are off.
+Each repository needs the three rulesets in the
+[delivery plan](https://github.com/BooperNet/docs/blob/main/autonomous-delivery-plan.md#github-rules).
+The App may only bypass "who can update `main`", and only for pull requests.
+**Never let it bypass the other rulesets.** Without that bypass, GitHub refuses
+its merges.
+
+**To stop it:** take the repository out of `config.json`, or pause the plan. Both
+are checked again before each change, so no restart is needed. A request that
+has already been sent can still go through.
+
+A PR is merged only if:
+
+- its run was started from a plan, and used the version of the issue that's
+  approved now. The issue is still open and unchanged.
+- an agent opened it after the run started, from a `wb/` branch in the
+  repository itself, to `main`. The agent's message only says where to look. One
+  PR can't finish two issues.
+- its commit is the one found after the run's last round ended, or GitHub's
+  signed update of it with `main`, made for the merge bot. Any other push stops
+  it, also if you approve the issue again.
+- the check passed on that commit, in GitHub Actions. It includes the latest
+  `main`, and the merge names the exact commit.
+- the same check passes on `main`, the repository has an approved release in
+  `deploy`, and fewer than 5 commits are waiting to be released.
+
+What else it does:
+
+- **Out of date:** it updates the PR with `main`, and CI runs again.
+- **Failed CI or conflicts:** it sends the PR back to its agent, at most twice
+  per attempt.
+- **Needs you:** for example, a protected file waiting for your review. Approve
+  its PR, and the bot merges it, usually within about 20 seconds. It looks for
+  your approval of its saved commit in each round, and tries once per approval.
+  The issue says why it's waiting. You get one notification when it starts to need you, if
+  notifications are on. If GitHub refuses a change, it tries again after 5
+  minutes.
+- **Records:** each merge is saved in `plans.json` with its PR and commits. Only
+  that record makes an automatically merged issue done. `Closes #n` and issues
+  closed by bots don't count. If the answer to a merge is lost, it's only
+  recorded if GitHub says that the bot merged the saved commit. Running the
+  issue again removes the record.
+
+**Limits:**
+
+- **Issues stay open on GitHub** after an automatic merge, also with
+  `Closes #n`. In tests, GitHub didn't close them. The App has no access to
+  issues, which is probably why. Don't give it access just to close them: that
+  could let agents close any issue with `Closes #n`. Close them yourself.
+- The commit is read shortly after a round ends, so another agent that can push
+  to the repository could change it before then.
+- If `main` fails its check, nothing is merged there, so you need to merge the
+  fix yourself.
+- Passing checks doesn't make `main` trusted. Only approved releases go live
+  through the deployer.
 
 ## Deploy
 
@@ -142,7 +244,8 @@ This removes only untagged images with that label, never tagged ones, images a
 container uses, or other stacks' images. It is not hooked into compose.
 
 Secrets used: `workbench_access_aud`, `phone_remote_allowed_emails` (the same
-Access email list), `wb_github_app_key`, `wb_github_client_secret`.
+Access email list), `wb_github_app_key`, `wb_github_client_secret`,
+`merge_bot_key`.
 
 | Path | Auth | What |
 | --- | --- | --- |

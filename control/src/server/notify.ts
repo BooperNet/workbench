@@ -11,7 +11,7 @@ import type { NotifyInfo } from "../shared/types.ts";
 import { CommandError } from "./exec.ts";
 import { readJson } from "./state.ts";
 
-export type NotifyEvent = "egress" | "secret" | "repo" | "variable" | "question" | "blocked" | "test";
+export type NotifyEvent = "egress" | "secret" | "repo" | "variable" | "question" | "blocked" | "locked" | "merge" | "test";
 
 const TEXT: Record<NotifyEvent, string> = {
   egress: "network access request",
@@ -20,6 +20,8 @@ const TEXT: Record<NotifyEvent, string> = {
   variable: "variable request",
   question: "question for you",
   blocked: "run is blocked",
+  locked: "locked by the kill switch",
+  merge: "pull request needs you",
   test: "test notification",
 };
 const MAX_TRIES = 10;

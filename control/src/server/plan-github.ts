@@ -4,7 +4,7 @@
 // Reads use an App token that can only read. Writes use the user's own token,
 // so they are the user's. Agents' tokens have no Projects permission.
 import { CommandError } from "./exec.ts";
-import type { GitHub } from "./github.ts";
+import { notTrusted, type GitHub } from "./github.ts";
 import type { OpenIssueData } from "./plan-ops.ts";
 import type { Closed, Dependency, IssueRef, QueueIssue } from "./schedule.ts";
 
@@ -149,12 +149,13 @@ export class PlanGitHub {
   async issue(repo: string, number: number): Promise<{ issue: OpenIssueData; open: boolean }> {
     const i = await this.gh.call<RestIssue>(`/repos/${repo}/issues/${number}`, await this.gh.planToken());
     if (i.pull_request) throw new CommandError(`${repo}#${number} is a pull request`);
+    if (!this.gh.trusts(i.user?.login)) throw notTrusted(repo, number);
     return { issue: fromRest(repo, i), open: i.state === "open" };
   }
 
   async openIssues(repo: string): Promise<OpenIssueData[]> {
-    const list = await this.gh.call<RestIssue[]>(`/repos/${repo}/issues?state=open&per_page=100`, await this.gh.planToken());
-    return list.filter((i) => !i.pull_request).map((i) => fromRest(repo, i));
+    const list = await this.gh.list<RestIssue>(`/repos/${repo}/issues?state=open`, await this.gh.planToken());
+    return list.filter((i) => !i.pull_request && this.gh.trusts(i.user?.login)).map((i) => fromRest(repo, i));
   }
 
   // --- writes (the user's token) ------------------------------------------------
@@ -178,6 +179,11 @@ export class PlanGitHub {
 
   async closeNotPlanned(email: string, repo: string, number: number): Promise<void> {
     await this.rest(email, "PATCH", `/repos/${repo}/issues/${number}`, { state: "closed", state_reason: "not_planned" });
+  }
+
+  /** The issue itself doesn't change. */
+  async removeSubIssue(email: string, parent: { repo: string; number: number }, databaseId: number): Promise<void> {
+    await this.rest(email, "DELETE", `/repos/${parent.repo}/issues/${parent.number}/sub_issue`, { sub_issue_id: databaseId });
   }
 
   /** `move` takes it from its current parent. Without it, GitHub refuses an issue that has another parent. */
@@ -269,6 +275,11 @@ export class PlanGitHub {
     const d = await this.user<{ addProjectV2ItemById: { item: { id: string } } }>(email,
       `mutation($p: ID!, $c: ID!) { addProjectV2ItemById(input: {projectId: $p, contentId: $c}) { item { id } } }`, { p: projectId, c: issueId });
     return d.addProjectV2ItemById.item.id;
+  }
+
+  async deleteItem(email: string, projectId: string, itemId: string): Promise<void> {
+    await this.user(email, `mutation($p: ID!, $i: ID!) {
+      deleteProjectV2Item(input: {projectId: $p, itemId: $i}) { clientMutationId } }`, { p: projectId, i: itemId });
   }
 
   async setFields(email: string, projectId: string, itemId: string, fields: ProjectFields, v: { priority?: Priority; estimate?: number }): Promise<void> {

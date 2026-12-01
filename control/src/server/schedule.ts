@@ -47,7 +47,12 @@ export interface IssueRecord {
    * can't start it twice. Only the user can start another attempt.
    */
   attempt?: { at: string; outcome: RunOutcome };
+  /** Where its PR's automatic merge stands. */
+  merge?: { why?: string };
 }
+
+/** Whether our own records say that an issue's PR was merged automatically. */
+export type Merged = (ref: IssueRef) => boolean;
 
 export function contentOf(i: QueueIssue): Content {
   return { title: i.title, body: i.body, blockedBy: i.blockedBy.map((d) => d.ref), estimate: i.estimate };
@@ -72,6 +77,8 @@ export function approvalOf(i: QueueIssue, r: IssueRecord | undefined): Approval 
 /**
  * Done means the user closed it as completed, directly or by merging its PR.
  * Agents can close issues, and GitHub also counts "not planned" as closed.
+ * Automatic merges also count, but only from our own records (`Merged`): an
+ * agent can write "Closes #n" for any issue, so being closed proves nothing.
  */
 export function isDone(closed: Closed | undefined, userLogin: string): boolean {
   return !!closed && !!userLogin && closed.reason === "COMPLETED" && closed.by?.toLowerCase() === userLogin.toLowerCase();
@@ -85,14 +92,14 @@ export interface Status {
 }
 
 /** Where an issue stands, before looking at usage. Only "ready" can start. */
-export function statusOf(i: QueueIssue, r: IssueRecord | undefined, userLogin: string): Status {
-  if (isDone(i.closed, userLogin)) return { state: "done" };
+export function statusOf(i: QueueIssue, r: IssueRecord | undefined, userLogin: string, merged: Merged = () => false): Status {
+  if (merged(i.ref) || isDone(i.closed, userLogin)) return { state: "done" };
   if (i.closed) return { state: "closed", why: closedWhy("It", i.closed) };
   switch (r?.attempt?.outcome) {
     case "starting": return { state: "failed", why: "Starting its run was interrupted. Check the workbench, then run it again." };
     case "running": return { state: "running" };
     case "blocked": return { state: "blocked", why: "Its run is waiting for you." };
-    case "review": return { state: "review", why: "Its run has finished. Merge its PR or close the issue." };
+    case "review": return { state: "review", why: r.merge?.why ?? "Its run has finished. Merge its PR or close the issue." };
     case "failed": return { state: "failed", why: "Its run failed. Run it again when you're ready." };
   }
   if (!i.complete) return { state: "unapproved", why: "GitHub returned only part of this issue." };
@@ -101,9 +108,9 @@ export function statusOf(i: QueueIssue, r: IssueRecord | undefined, userLogin: s
     return { state: "unapproved", why: approval === "draft" ? "Not approved yet." : "Changed since you approved it." };
   }
   if (!(i.estimate > 0)) return { state: "unapproved", why: "It has no estimate." };
-  const open = i.blockedBy.filter((d) => !d.closed).map((d) => d.ref);
+  const open = i.blockedBy.filter((d) => !d.closed && !merged(d.ref)).map((d) => d.ref);
   if (open.length) return { state: "waiting", why: `Waiting for ${open.join(", ")}.` };
-  const odd = i.blockedBy.find((d) => !isDone(d.closed, userLogin));
+  const odd = i.blockedBy.find((d) => !merged(d.ref) && !isDone(d.closed, userLogin));
   if (odd) return { state: "waiting", why: `${closedWhy(odd.ref, odd.closed!)} Close it as completed yourself, or remove the dependency.` };
   return { state: "ready" };
 }
@@ -139,11 +146,13 @@ export interface PlanQueue {
  * nothing else starts instead, or small issues could hold up a big one forever.
  * `skip` is for issues that could never start, so waiting for them is no use.
  */
-export function pickNext(plans: PlanQueue[], userLogin: string, skip: (i: QueueIssue) => boolean = () => false): { plan: string; issue: QueueIssue } | undefined {
+export function pickNext(
+  plans: PlanQueue[], userLogin: string, skip: (i: QueueIssue) => boolean = () => false, merged: Merged = () => false,
+): { plan: string; issue: QueueIssue } | undefined {
   const active = plans.some((p) => Object.values(p.records).some((r) => r.attempt?.outcome === "starting" || r.attempt?.outcome === "running"));
   if (active || !userLogin) return undefined;
   const ready = plans.flatMap((p, order) => (!p.running || !p.available ? [] : p.issues
-    .filter((i) => statusOf(i, p.records[i.ref], userLogin).state === "ready" && !skip(i))
+    .filter((i) => statusOf(i, p.records[i.ref], userLogin, merged).state === "ready" && !skip(i))
     .map((issue) => ({ plan: p.id, order, issue }))));
   ready.sort((a, b) => a.issue.priority.localeCompare(b.issue.priority) || a.order - b.order
     || a.issue.position - b.issue.position || a.issue.ref.localeCompare(b.issue.ref));

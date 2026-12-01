@@ -30,6 +30,7 @@ function setup() {
       if (gh.failAfter === "createIssue") { gh.failAfter = ""; throw new CommandError("lost the answer", 504); }
       return { id: `I_${number}`, databaseId: 1000 + number, repo, number };
     },
+    deleteItem: async () => undefined, removeSubIssue: async () => undefined,
     updateIssue: async () => undefined,
     closeNotPlanned: async () => undefined,
     addSubIssue: async (_e, p, db) => { write("addSubIssue"); byDb(db).parent = `${p.repo}#${p.number}`; gh.subs.push(byDb(db).number); },

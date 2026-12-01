@@ -24,10 +24,39 @@ export interface Attempt {
   /** Output tokens, once it has ended. */
   actual?: number;
   error?: string;
+  /** Hash of the approved version it ran. Older attempts don't have it. */
+  content?: string;
 }
+
+/** Automatic merging of one attempt's PR (see merger.ts). */
+export interface MergeState {
+  /** The attempt this is about: a new one starts over. */
+  attempt: string;
+  pr?: number;
+  /** The round of the run whose result is in `head`. */
+  round?: number;
+  /** The only commit that may be merged. */
+  head?: string;
+  /** We asked GitHub to update this head with main, at this time (ms). */
+  updating?: { head: string; at: number };
+  /** We asked GitHub to merge this head. It may have worked. */
+  merging?: string;
+  sentBack?: { round: number; times: number };
+  retryAt?: number;
+  /** GitHub wants the user's review of this commit. */
+  reviewFor?: string;
+  /** The user's review that already made us try again early. */
+  approvalTried?: number;
+  why?: string;
+  needsUser?: boolean;
+}
+
+/** An automatic merge. This is what makes an issue done, not GitHub. */
+export interface MergeDone { at: string; attempt: string; pr: number; head: string; commit: string }
 
 export interface StoredRecord extends IssueRecord {
   attempt?: Attempt;
+  merge?: MergeState;
 }
 
 export interface StoredPlan {
@@ -82,6 +111,8 @@ interface Saved {
   history: { estimate: number; actual: number }[];
   /** Attempts from removed plans, so their issues aren't run again unasked. */
   past?: Record<IssueRef, Attempt>;
+  /** Automatic merges by issue (lower case). Kept when a plan is removed. */
+  merged?: Record<string, MergeDone>;
 }
 
 /** A run as recorded by wb: the thread's newest status and total output. */
@@ -93,6 +124,10 @@ export interface RunInfo {
   started: string;
   status: "queued" | "running" | "pr-opened" | "blocked" | "failed" | "done" | "stopped";
   outputTokens: number;
+  /** How many rounds it has had: each resume adds one. */
+  rounds: number;
+  /** As the agent named it, so it can be any PR. */
+  pr?: string;
 }
 
 export interface StartInput {
@@ -254,12 +289,35 @@ export class Plans {
     this.updatePlan(id, (p, s) => {
       // An issue that comes from another plan brings its last attempt along.
       const attempt = p.records[ref]?.attempt ?? lastAttempt(s, ref);
-      p.records[ref] = { ...(attempt ? { attempt: structuredClone(attempt) } : {}), approved: { content: structuredClone(content), at: this.iso() } };
+      // The pinned commit stays too: otherwise approving again would accept
+      // whatever has been pushed since the run.
+      const merge = p.records[ref]?.merge;
+      p.records[ref] = { ...(attempt ? { attempt: structuredClone(attempt) } : {}), ...(merge ? { merge } : {}), approved: { content: structuredClone(content), at: this.iso() } };
     });
   }
 
   setSetup(id: string, setup: WorkbenchSpec): void {
     this.updatePlan(id, (p) => { p.setup = structuredClone(setup); });
+  }
+
+  /**
+   * Forget an issue's approval in this plan. Its last attempt is kept, so it
+   * isn't run again by itself if it's added to a plan later.
+   */
+  forget(id: string, ref: IssueRef): void {
+    this.sync();
+    const r = this.get(id).records[ref];
+    if (this.starting.has(`${id} ${ref}`) || ["starting", "running", "blocked"].includes(r?.attempt?.outcome ?? "")) {
+      throw new CommandError("its run hasn't ended; finish or stop it first", 409);
+    }
+    // Forgetting it now could lose the record of the merge.
+    if (r?.merge?.merging) throw new CommandError("its pull request is being merged; try again in a minute", 409);
+    if (!r) return;
+    this.update((s) => {
+      const old = s.past?.[ref];
+      if (r.attempt && !(old && old.at > r.attempt.at)) s.past = { ...s.past, [ref]: structuredClone(r.attempt) };
+      delete s.plans.find((p) => p.id === id)!.records[ref];
+    });
   }
 
   /** Forget a plan. Nothing changes on GitHub, and its attempts are kept. */
@@ -322,6 +380,46 @@ export class Plans {
     if (active === "blocked") throw new CommandError("its run is waiting for you: answer it, or stop it first", 409);
     if (!(await this.deps.available(plan.workbench))) throw new CommandError(`${plan.workbench} is stopped or busy`, 409);
     return this.startRun(id, ref, "user");
+  }
+
+  // --- automatic merging (see merger.ts) ----------------------------------------------
+
+  isMerged(ref: IssueRef): boolean { return Object.hasOwn(this.saved.merged ?? {}, ref.toLowerCase()); }
+
+  /** A plan run is starting or in progress. */
+  active(): boolean { return this.busy(); }
+
+  runOf(a: Attempt): RunInfo | undefined {
+    return a.runId ? this.deps.runs(a.workbench).find((r) => r.id === a.runId) : undefined;
+  }
+
+  /** This PR is another issue's. One PR can only finish one issue. */
+  prTaken(repo: string, pr: number, ref: IssueRef): boolean {
+    const inRepo = (r: string) => r.slice(0, r.lastIndexOf("#")).toLowerCase() === repo.toLowerCase();
+    return Object.entries(this.saved.merged ?? {}).some(([r, m]) => inRepo(r) && m.pr === pr && r !== ref.toLowerCase())
+      || this.saved.plans.some((p) => Object.entries(p.records).some(([r, x]) =>
+        r.toLowerCase() !== ref.toLowerCase() && inRepo(r) && x.merge?.pr === pr));
+  }
+
+  /** Refused if the attempt isn't the current one any more. */
+  setMerge(id: string, ref: IssueRef, attempt: string, patch: Partial<MergeState>): MergeState {
+    return this.updatePlan(id, (p) => {
+      const r = p.records[ref];
+      if (r?.attempt?.at !== attempt) throw new CommandError("the issue has been run again", 409);
+      // Every save clears an old retry time, unless it sets a new one.
+      const { retryAt: _, ...old } = r.merge?.attempt === attempt ? r.merge : { attempt };
+      r.merge = { ...old, ...patch, attempt };
+      return structuredClone(r.merge);
+    });
+  }
+
+  recordMerged(id: string, ref: IssueRef, attempt: string, done: Pick<MergeDone, "pr" | "head" | "commit">): void {
+    this.updatePlan(id, (p, s) => {
+      const r = p.records[ref];
+      if (r?.attempt?.at !== attempt) throw new CommandError("the issue has been run again", 409);
+      s.merged = { ...s.merged, [ref.toLowerCase()]: { at: this.iso(), attempt, ...done } };
+      delete r.merge;
+    });
   }
 
   // --- the scheduler -----------------------------------------------------------------
@@ -395,8 +493,14 @@ export class Plans {
     this.starting.add(key);
     try {
       // Saved first: after a crash, a run that may have started isn't repeated.
-      this.updatePlan(id, (p) => {
-        p.records[ref]!.attempt = { at: this.iso(), outcome: "starting", workbench: p.workbench, estimate: approved.estimate, startedBy };
+      this.updatePlan(id, (p, s) => {
+        const r = p.records[ref]!;
+        r.attempt = {
+          at: this.iso(), outcome: "starting", workbench: p.workbench, estimate: approved.estimate, startedBy, content: contentHash(approved),
+        };
+        // Run again by the user: it isn't done until its new PR is merged.
+        delete r.merge;
+        if (s.merged) delete s.merged[ref.toLowerCase()];
       });
       try {
         const run = await this.deps.start({
@@ -440,7 +544,8 @@ export class Plans {
       const c = this.cache.get(p.id);
       return this.queue(p, c?.error ? undefined : c?.data); // never schedule from old data
     }));
-    const next = pickNext(queues, this.deps.userLogin, (i) => !!this.tooBig(i.estimate));
+    const merged = (r: IssueRef) => this.isMerged(r);
+    const next = pickNext(queues, this.deps.userLogin, (i) => !!this.tooBig(i.estimate), merged);
     if (!next) return;
     const { ref } = next.issue;
 
@@ -457,7 +562,7 @@ export class Plans {
     const queue = await this.queue(plan, fresh);
     const issue = fresh.issues.find((i) => i.ref === ref);
     if (!issue || !queue.running || !queue.available || this.busy()
-      || statusOf(issue, plan.records[ref], this.deps.userLogin).state !== "ready"
+      || statusOf(issue, plan.records[ref], this.deps.userLogin, merged).state !== "ready"
       || issue.estimate !== next.issue.estimate) return; // picked again next round
     const again = quotaCheck(this.deps.reading(), issue.estimate, this.saved.quota, this.factor(), this.deps.now());
     if (!again.ok) {
@@ -532,6 +637,7 @@ function parseSaved(text: string): Saved {
   if (s?.version !== 1 || !Array.isArray(s.plans) || !Array.isArray(s.history) || !s.quota
     || s.plans.some((p) => !p.id || !p.parent?.id || typeof p.records !== "object" || p.records === null)
     || (s.past !== undefined && (typeof s.past !== "object" || s.past === null))
+    || (s.merged !== undefined && (typeof s.merged !== "object" || s.merged === null))
     || (s.proposals !== undefined && (typeof s.proposals !== "object" || s.proposals === null))) {
     throw new Error("plans.json can't be read. Fix or restore it: starting without it could run issues again.");
   }

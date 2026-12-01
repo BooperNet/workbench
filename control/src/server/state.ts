@@ -327,6 +327,20 @@ export class StateReader {
   }
 
   /** Agents' requests (written by the gateway) with the user's decisions (wb). */
+  /**
+   * When the gateway's kill switch locked the workbench, or undefined. The
+   * file existing is the lock, so one that can't be read still counts.
+   */
+  lockedAt(name: string): string | undefined {
+    const path = join(this.wbDir(name), "logs", "lockdown.json");
+    if (!existsSync(path)) return undefined;
+    try {
+      return String((JSON.parse(readFileSync(path, "utf8")) as { at?: unknown }).at ?? "unknown");
+    } catch {
+      return "unknown";
+    }
+  }
+
   requests(name: string): TrackedRequest[] {
     const path = join(this.wbDir(name), "logs", "requests.jsonl");
     if (!existsSync(path)) return [];

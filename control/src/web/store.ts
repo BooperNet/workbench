@@ -252,7 +252,8 @@ export const actions = {
   /** Push notification settings (live only). */
   setNotify(_action: "on" | "off" | "new-topic" | "test") {},
 
-  reviewPr(repo: string, number: number, kind: "approve" | "merge" | "send-back", comment?: string) {
+  /** `_head` is the commit whose diff the user opened. Not needed to send it back. */
+  reviewPr(repo: string, number: number, kind: "approve" | "merge" | "send-back", _head?: string, comment?: string) {
     const pr = state.pulls.find((p) => p.repo === repo && p.number === number);
     if (!pr) return;
     const reviewState = kind === "merge" ? "merged" : kind === "approve" ? "approved" : "changes-requested";
@@ -589,7 +590,7 @@ export const actions = {
         pulls: [{
           repo: run.repo, number: 17, title: run.issueTitle, branch: "wb/issue-14-latency",
           author: "booper-workbench[bot]", workbench: run.workbench, runId: run.id, created: e.t,
-          checks: "pending", checkSummary: "3 checks running", additions: 142, deletions: 9, files: 5,
+          checks: "pending", head: "f".repeat(40), base: "main", baseSha: "0".repeat(40), checkSummary: "3 checks running", additions: 142, deletions: 9, files: 5,
           reviewState: "review-needed", closesIssue: run.issue,
         }, ...next.pulls],
         plans: next.plans.map((p) => ({
@@ -610,6 +611,14 @@ export const actions = {
     const i = issueOf(next, planId, ref);
     next = withAudit(next, "you", "approved issue", shortRef(ref), i?.lastEdit && i.lastEdit.by !== "you" ? `incl. changes by ${i.lastEdit.by}` : undefined);
     set(toast(next, `${shortRef(ref)} approved`));
+  },
+
+  /** Take an issue out of a plan. Resolves to false if that failed. */
+  removeIssue(planId: string, ref: string): Maybe<boolean> {
+    let next: State = { ...state, plans: state.plans.map((p) => (p.id === planId ? { ...p, issues: p.issues.filter((i) => i.ref !== ref) } : p)) };
+    next = withAudit(next, "you", "removed issue from plan", shortRef(ref));
+    set(toast(next, `${shortRef(ref)} removed from the plan`));
+    return true;
   },
 
   /** Write the approved version back to GitHub (as you). */

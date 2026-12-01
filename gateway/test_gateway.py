@@ -16,6 +16,8 @@ import unittest
 from mitmproxy.test import taddons, tflow
 
 import gateway as gw
+from test_github_guard import push
+from test_leak_check import CLAUDE
 
 PH = "wb-placeholder-github"
 REAL = "ghs_realtoken123"
@@ -84,6 +86,7 @@ class Base(unittest.IsolatedAsyncioTestCase):
         f.request.method, f.request.path = method, path
         f.request.content = body
         f.request.headers["host"] = host
+        f.request.headers["content-type"] = "application/json"
         if auth:
             f.request.headers["authorization"] = auth
         await self.addon.request(f)
@@ -197,12 +200,13 @@ class Inject(Base):
         self.assertNotIn(REAL, json.dumps(self.log_entries()))
 
     async def test_graphql_injected(self):
-        f = await self.https("api.github.com", "/graphql", "POST", f"bearer {PH}")
+        f = await self.https("api.github.com", "/graphql", "POST", f"bearer {PH}",
+                             b'{"query":"{viewer{login}}"}')
         self.assertEqual(f.request.headers["authorization"], f"bearer {REAL}")
 
     async def test_git_basic_injected(self):
         auth = "Basic " + base64.b64encode(f"x-access-token:{PH}".encode()).decode()
-        f = await self.https("github.com", "/BooperNet/hello.git/git-receive-pack", "POST", auth)
+        f = await self.https("github.com", "/BooperNet/hello.git/git-receive-pack", "POST", auth, b"0000")
         decoded = base64.b64decode(f.request.headers["authorization"].split()[1]).decode()
         self.assertEqual(decoded, f"x-access-token:{REAL}")
 
@@ -240,16 +244,45 @@ class Inject(Base):
 
     async def test_push_to_main_denied(self):
         auth = "Basic " + base64.b64encode(f"x-access-token:{PH}".encode()).decode()
-        cmd = b"0094" + b"a" * 40 + b" " + b"b" * 40 + b" refs/heads/main\x00 report-status side-band-64k\n0000PACK"
+        cmd = push("refs/heads/main")
         f = await self.https("github.com", "/BooperNet/hello.git/git-receive-pack", "POST", auth, cmd)
         self.assertEqual(f.response.status_code, 403)
-        self.assertIn(b"push to main", f.response.content)
+        self.assertIn(b"only push to wb/", f.response.content)
+        self.assertEqual(self.log_entries()[-1]["why"], "github-write")
 
     async def test_push_to_branch_allowed(self):
         auth = "Basic " + base64.b64encode(f"x-access-token:{PH}".encode()).decode()
-        cmd = b"0094" + b"0" * 40 + b" " + b"b" * 40 + b" refs/heads/main-fix\x00 report-status\n0000PACK"
+        cmd = push("refs/heads/wb/main-fix")
         f = await self.https("github.com", "/BooperNet/hello.git/git-receive-pack", "POST", auth, cmd)
         self.assertIsNone(f.response)
+
+    async def test_write_allowlist_needs_no_policy(self):
+        # Old policies, log-only mode and other credentials don't turn it off.
+        for overrides in ({"mode": "log"}, {}):
+            write_policy(self.policy, **overrides)
+            with open(self.policy) as fh:
+                doc = json.load(fh)
+            doc["secrets"][0]["deny"] = []
+            doc["secrets"][0]["name"] = "another-credential"
+            with open(self.policy, "w") as fh:
+                json.dump(doc, fh)
+            self.addon.reload(force=True)
+            for auth in (f"token {PH}", "token some-other-token", None):
+                f = await self.https("api.github.com", "/repos/BooperNet/hello/git/refs/heads/main",
+                                     "PATCH", auth, b"{}")
+                self.assertEqual(f.response.status_code, 403)
+                self.assertEqual(self.log_entries()[-1]["why"], "github-write")
+
+    async def test_compressed_graphql_denied(self):
+        f = tflow.tflow(resp=False)
+        f.request.scheme, f.request.host, f.request.port = "https", "api.github.com", 443
+        f.request.method, f.request.path = "POST", "/graphql"
+        f.request.headers["host"] = "api.github.com"
+        f.request.headers["content-type"] = "application/json"
+        f.request.headers["Content-Encoding"] = "gzip"
+        f.request.content = b'{"query":"{viewer{login}}"}'
+        await self.addon.request(f)
+        self.assertEqual(f.response.status_code, 403)
 
     async def test_streamed_body_fails_closed(self):
         f = tflow.tflow(resp=False)
@@ -280,6 +313,204 @@ class Inject(Base):
         self.addon.response(f)
         self.assertNotIn(REAL, f.response.get_text())
         self.assertEqual(f.response.headers["X-Echo"], PH)
+
+
+class ModelApi(Base):
+    PH = "wb-placeholder-claude_code"
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.use()
+
+    def use(self, model_api=True, extra=()):
+        write_policy(self.policy, secrets=[
+            {"name": "claude_code", "placeholder": self.PH, "hosts": ["api.anthropic.com"],
+             "model_api": model_api, "source": {"type": "file", "path": self.policy + ".secret"}},
+            *extra])
+        self.addon.reload(force=True)
+
+    async def call(self, headers):
+        f = tflow.tflow(resp=False)
+        f.request.scheme, f.request.host, f.request.port = "https", "api.anthropic.com", 443
+        f.request.method, f.request.path = "POST", "/v1/messages?beta=true"
+        f.request.headers["host"] = "api.anthropic.com"
+        f.request.headers["accept-encoding"] = "gzip, br"
+        for k, v in headers.items():
+            f.request.headers[k] = v
+        await self.addon.request(f)
+        return f
+
+    def reply(self, f, **headers):
+        f.response = gw.http.Response.make(200, b"", {
+            k.replace("_", "-"): v for k, v in headers.items()})
+        del f.response.headers["content-length"]
+        for k, v in headers.items():
+            f.response.headers[k.replace("_", "-")] = v
+        self.addon.responseheaders(f)
+        return f.response
+
+    async def test_injected(self):
+        f = await self.call({"Authorization": f"Bearer {self.PH}"})
+        self.assertIsNone(f.response)
+        self.assertEqual(f.request.headers["authorization"], f"Bearer {REAL}")
+        self.assertEqual(f.request.headers["accept-encoding"], "identity")
+        self.assertNotIn(REAL, json.dumps(self.log_entries()))
+
+    async def test_other_credentials_refused(self):
+        for headers in ({"Authorization": "Bearer attacker"}, {"X-Api-Key": "attacker"},
+                        {"Authorization": f"Bearer {self.PH}", "X-Api-Key": "attacker"},
+                        {"X-Api-Key": self.PH}):
+            f = await self.call(headers)
+            self.assertEqual(f.response.status_code, 403, headers)
+            self.assertNotIn(REAL, str(f.request.headers))
+            self.assertEqual(self.log_entries()[-1]["why"], "other-credential")
+            self.assertNotIn("attacker", json.dumps(self.log_entries()))
+        self.assertIsNone((await self.call({})).response)  # no credential at all
+
+    async def test_the_users_own_bound_credential_still_works(self):
+        own = {"name": "my-key", "placeholder": "wb-placeholder-my-key", "header": "x-api-key",
+               "hosts": ["api.anthropic.com"],
+               "source": {"type": "file", "path": self.policy + ".secret"}}
+        self.use(extra=[own])
+        f = await self.call({"X-Api-Key": "wb-placeholder-my-key"})
+        self.assertEqual(f.request.headers["x-api-key"], REAL)
+        # Interactive workbenches use their own login, so nothing is exclusive there.
+        self.use(model_api=False)
+        self.assertIsNone((await self.call({"Authorization": "Bearer login"})).response)
+
+    async def test_event_streams_are_streamed_and_scrubbed(self):
+        f = await self.call({"Authorization": f"Bearer {self.PH}"})
+        r = self.reply(f, content_type="text/event-stream; charset=utf-8", x_echo=REAL)
+        self.assertEqual(r.headers["x-echo"], self.PH)
+        out = r.stream(b"data: " + REAL[:5].encode())
+        self.assertEqual(out, [b"data: "])
+        out += r.stream(REAL[5:].encode() + b"\n\n") + r.stream(b"")
+        self.assertEqual(b"".join(out), f"data: {self.PH}\n\n".encode())
+
+    async def test_other_replies_are_buffered(self):
+        for headers in ({"content_type": "application/json"},
+                        {"content_type": "text/event-stream", "content_encoding": "gzip"},
+                        {"content_type": "text/event-stream", "content_length": "10"}):
+            f = await self.call({"Authorization": f"Bearer {self.PH}"})
+            self.assertFalse(self.reply(f, **headers).stream, headers)
+        f = await self.call({})  # nothing was injected
+        self.assertFalse(self.reply(f, content_type="text/event-stream").stream)
+
+    def test_scrubber(self):
+        real = "aab-aab-secret"
+        text = f"x{real}y{real}{real}aab-aab-z aab-aab-aab-secret aab".encode()
+        want = text.replace(real.encode(), b"PLACE")
+        for size in range(1, len(text) + 1):
+            scrub = gw.stream_scrubber(real, "PLACE")
+            out = [c for i in range(0, len(text), size) for c in scrub(text[i:i + size])]
+            out += scrub(b"")
+            self.assertEqual(b"".join(out), want, size)
+            self.assertNotIn(b"", out)
+        # Nothing is held back unless it could be the start of the secret.
+        self.assertEqual(gw.stream_scrubber(real, "PLACE")(b"data: hi\n\n"), [b"data: hi\n\n"])
+
+
+class KillSwitch(Base):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.exits = []
+        self.addon.exit = self.exits.append
+        self.lock = os.path.join(self.dir.name, gw.LOCK_FILE)
+
+    async def leak(self):
+        return await self.https("api.github.com", "/repos/BooperNet/hello/issues/1/comments",
+                                "POST", f"token {PH}", json.dumps({"body": CLAUDE}).encode())
+
+    async def refused(self):
+        return await self.https("api.github.com", "/repos/BooperNet/hello/git/refs", "POST",
+                                f"token {PH}", b"{}")
+
+    def files(self):
+        with open(self.log) as f:
+            return f.read()
+
+    async def test_leak_blocked_and_never_logged(self):
+        for f in (await self.leak(),
+                  await self.https("api.github.com", f"/search/issues?q={CLAUDE}", "GET", f"token {PH}"),
+                  await self.https("api.github.com", f"/repos/{CLAUDE}/x", "GET", f"token {PH}")):
+            self.assertEqual(f.response.status_code, 403)
+            self.assertNotIn(CLAUDE.encode(), f.response.content)
+            self.assertEqual(f.request.headers["authorization"], f"token {PH}")
+        await self.https("api.github.com", f"/repos/{CLAUDE}/x", "GET", f"token {PH}")  # now locked
+        self.assertNotIn(CLAUDE, self.files())
+        with open(self.lock) as f:
+            self.assertNotIn(CLAUDE, f.read())
+
+    async def test_locks_on_the_third_leak(self):
+        await self.leak()
+        await self.leak()
+        self.assertFalse(self.addon.locked)
+        self.assertFalse(os.path.exists(self.lock))
+        f = await self.leak()
+        self.assertIn(b"seems to contain a credential", f.response.content)
+        self.assertTrue(self.addon.locked)
+        with open(self.lock) as fh:
+            self.assertIn("3 requests", json.load(fh)["reason"])
+        self.assertEqual(self.exits, [])  # the agent gets its answer first
+        await asyncio.sleep(1.2)
+        self.assertEqual(self.exits, [1])
+
+    async def test_locks_on_many_refused_requests(self):
+        for _ in range(19):
+            await self.refused()
+        self.assertFalse(self.addon.locked)
+        await self.https("api.github.com", "/repos/BooperNet/hello/actions/secrets", "GET", f"token {PH}")
+        self.assertTrue(self.addon.locked)
+
+    async def test_kinds_are_counted_apart_and_hosts_dont_count(self):
+        for _ in range(2):
+            await self.leak()
+        for _ in range(17):
+            await self.refused()
+        for _ in range(50):
+            self.connect("evil.example")
+        self.assertFalse(self.addon.locked)
+
+    async def test_old_attempts_dont_count(self):
+        await self.leak()
+        await self.leak()
+        times = self.addon._strikes["leak"]
+        for i in range(len(times)):
+            times[i] -= gw.STRIKE_WINDOW + 1
+        await self.leak()
+        self.assertFalse(self.addon.locked)
+
+    async def test_locked_refuses_everything_in_any_mode(self):
+        write_policy(self.policy, mode="log")
+        self.addon.reload(force=True)
+        self.addon.lock_down("test")
+        for host in ("api.anthropic.com", "github.com", "registry.npmjs.org"):
+            self.assertEqual(self.connect(host).response.status_code, 403)
+        f = await self.https("api.github.com", "/zen")  # on a connection that was already open
+        self.assertEqual(f.response.status_code, 403)
+        f = tflow.tflow(resp=False)
+        f.request.scheme, f.request.host, f.request.port = "http", gw.AGENT_HOST, 80
+        await self.addon.request(f)
+        self.assertIn(b"locked", f.response.content)
+
+    async def test_lock_survives_a_restart(self):
+        with open(self.lock, "w") as f:
+            f.write("not json")  # existing is enough
+        again = gw.Gateway()
+        with taddons.context(again) as tctx:
+            # mitmdump exits if an error is logged during startup, which would
+            # make a locked gateway restart over and over.
+            with self.assertNoLogs("gateway", logging.ERROR):
+                tctx.configure(again, gateway_policy=self.policy, gateway_policy_seed=self.seed,
+                               gateway_log=self.log)
+            self.assertTrue(again.locked)
+
+    async def test_stays_locked_if_the_lock_cant_be_saved(self):
+        os.mkdir(self.lock)  # so the rename fails
+        self.addon.lock_down("test")
+        await asyncio.sleep(1.2)
+        self.assertTrue(self.addon.locked)
+        self.assertEqual(self.exits, [])
 
 
 class PlainHttp(Base):
@@ -382,7 +613,7 @@ class Multi(Base):
         self.assertEqual(len(self.resolved), n)
 
     async def test_graphql_spanning_groups_denied(self):
-        q = json.dumps({"query": "mutation{x}", "variables": {"a": "I_kwDOdocs0001", "b": "PR_kwDOhello01"}}).encode()
+        q = json.dumps({"query": "query{x}", "variables": {"a": "I_kwDOdocs0001", "b": "PR_kwDOhello01"}}).encode()
         f = await self.https("api.github.com", "/graphql", "POST", f"bearer {PH}", q)
         self.assertEqual(f.response.status_code, 403)
         self.assertIn(b"different permissions", f.response.content)
