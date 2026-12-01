@@ -353,7 +353,7 @@ class RunArgs(unittest.TestCase):
     def test_issue_only(self):
         cmd, meta, env = self.run_wb("--issue", "#4")
         self.assertEqual(cmd, ["run-issue.sh", "issue", "BooperNet/hello", "4"])
-        self.assertEqual(env, {})
+        self.assertEqual(env, {"WB_TRUSTED_AUTHORS": "[]"})
 
     def test_prompt_only(self):
         cmd, meta, env = self.run_wb("--prompt-stdin", stdin="Open a roadmap issue\nwith ideas")
@@ -950,6 +950,30 @@ def limits(five=0.83, seven=0.23, **info):
         **info}})
 
 
+class TrustedAuthors(unittest.TestCase):
+    def test_list(self):
+        def of(**gh):
+            return wb.trusted_authors({"github": {**CFG["github"], **gh}})
+
+        self.assertEqual(of(), [])  # nobody until it's set up
+        self.assertEqual(of(git_name="App[bot]", trusted_authors=[" Me ", "ME", ""]), ["app[bot]", "me"])
+        self.assertEqual(of(git_name="a person", trusted_authors=None), [])
+
+    def test_passed_to_issue_runs_that_read_github(self):
+        cfg = {**CFG, "github": {**CFG["github"], "trusted_authors": ["Me"]}}
+        base = {"name": "t", "approved_stdin": False, "prompt_stdin": False, "prompt": None, "brief": None,
+                "plan": None, "estimate": None, "title": None, "by": None, "json": True, "issue": "#3"}
+        for over, want in (({}, '["me"]'), ({"issue": None, "prompt": "x"}, None),
+                           ({"approved_stdin": True}, None)):
+            with mock.patch.object(wb, "load_config", lambda: cfg), \
+                    mock.patch.object(wb, "load_wb", lambda n: dict(WB)), \
+                    mock.patch.object(wb, "read_approved", lambda: {"title": "T", "body": "B"}), \
+                    mock.patch.object(wb, "start_run", return_value={"id": "x"}) as start, \
+                    redirect_stdout(io.StringIO()):
+                wb.cmd_run(SimpleNamespace(**{**base, **over}))
+            self.assertEqual(start.call_args.args[5].get("WB_TRUSTED_AUTHORS"), want, over)
+
+
 class ClaudeToken(unittest.TestCase):
     def podman(self, calls=None, secret_id="id1"):
         def run(*args, **kw):
@@ -1144,6 +1168,8 @@ class Usage(unittest.TestCase):
 
 
 SCRIPT = (ROOT / "image" / "scripts" / "run-issue.sh").read_text()
+PROMPT_FILE = '"$(cat "/usr/local/share/workbench/$prompt_file")"'  # only in the image
+assert PROMPT_FILE in SCRIPT, "update PROMPT_FILE: run-issue.sh changed"
 
 
 def have(*tools):
@@ -1173,7 +1199,7 @@ class Checkouts(unittest.TestCase):
         # The functions only: everything up to the command dispatch.
         head = SCRIPT.split("\ncase $cmd in\n")[0]
         head = head.replace("runs=/workspace/runs", f"runs={self.runs}")
-        head = head.replace('"$(cat /usr/local/share/workbench/run-system-prompt.md)"', '""')
+        head = head.replace(PROMPT_FILE, '""')
         return subprocess.run(
             ["bash", "-c", head + "\n" + code, "run-issue.sh", "resume", "O/a"],
             text=True, capture_output=True,
@@ -1205,28 +1231,38 @@ class Checkouts(unittest.TestCase):
         self.assertIn("O/b was cloned", r.stdout)
         self.assertTrue((self.runs / "cur" / "a" / "wip").exists())
 
-    def issue_prompt(self, **env):
+    def issue_prompt(self, issue=None, comments=None, **env):
         """The whole `issue` command, with stand-ins for gh and claude."""
         shutil.rmtree(self.runs / "cur", ignore_errors=True)
         stubs = self.root / "bin"
         stubs.mkdir(exist_ok=True)
-        gh = {"number": 7, "title": "GH TITLE", "body": "GH BODY", "url": "u",
-              "comments": [{"author": {"login": "x"}, "body": "GH COMMENT"}]}
-        (self.root / "gh.json").write_text(json.dumps(gh))
-        (stubs / "gh").write_text(f"#!/bin/sh\ntouch {self.root}/gh-called\ncat {self.root}/gh.json\n")
+        issue = {"number": 7, "title": "GH TITLE", "body": "GH BODY", "html_url": "u",
+                 "user": {"login": "Me"}, **(issue or {})}
+        if comments is None:
+            comments = [[{"user": {"login": "me"}, "body": "GH COMMENT"}]]
+        (self.root / "issue.json").write_text(json.dumps(issue))
+        # What `gh api --paginate --slurp` prints: a list of pages.
+        (self.root / "comments.json").write_text(
+            comments if isinstance(comments, str) else json.dumps(comments))
+        (stubs / "gh").write_text(
+            f"#!/bin/sh\ntouch {self.root}/gh-called\n"
+            f'case "$*" in *--slurp*/comments*) cat {self.root}/comments.json;;\n'
+            f'"api repos/O/a/issues/7") cat {self.root}/issue.json;; *) exit 1;; esac\n')
+        (self.root / "prompt").unlink(missing_ok=True)
         (stubs / "claude").write_text(
             f'#!/bin/sh\nfor a; do :; done\nprintf %s "$a" > {self.root}/prompt\n')
         for f in stubs.iterdir():
             f.chmod(0o755)
         script = SCRIPT.replace("runs=/workspace/runs", f"runs={self.runs}").replace(
-            '"$(cat /usr/local/share/workbench/run-system-prompt.md)"', '""')
+            PROMPT_FILE, '""')
         r = subprocess.run(
             ["bash", "-c", script, "run-issue.sh", "issue", "O/a", "7"],
             text=True, capture_output=True,
             env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}", "WB_RUN_ID": "cur",
                  "WB_RUNS_KEEP": "2", "WB_REPOS": "O/a", "GIT_CONFIG_COUNT": "1",
                  "GIT_CONFIG_KEY_0": f"url.{self.root}/remote/.insteadOf",
-                 "GIT_CONFIG_VALUE_0": "https://github.com/", **env})
+                 "GIT_CONFIG_VALUE_0": "https://github.com/",
+                 "WB_TRUSTED_AUTHORS": '["me","helper[bot]"]', **env})
         prompt = self.root / "prompt"
         return r, prompt.read_text() if prompt.exists() else None
 
@@ -1254,8 +1290,42 @@ class Checkouts(unittest.TestCase):
         r, prompt = self.issue_prompt()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("GH TITLE", prompt)
-        self.assertIn("x: GH COMMENT", prompt)
+        self.assertIn("me: GH COMMENT", prompt)
         self.assertNotIn("version the user approved", prompt)
+        self.assertNotIn("left out", r.stdout)
+
+    def test_issues_by_others_are_refused(self):
+        for issue, env in (({"user": {"login": "stranger"}}, {}), ({"user": None}, {}),
+                           ({"user": {"login": "helper"}}, {}),  # the bot's name, as a person
+                           ({"user": {"login": "stranger"}, "trusted": True, "approved": True}, {}),
+                           ({}, {"WB_TRUSTED_AUTHORS": "[]"}), ({}, {"WB_TRUSTED_AUTHORS": '[""]'})):
+            r, prompt = self.issue_prompt(issue=issue, **env)
+            self.assertEqual((r.returncode, prompt), (1, None), (issue, env))
+            self.assertIn("isn't a trusted author", r.stdout)
+            self.assertNotIn("GH BODY", r.stdout)
+
+    def test_only_trusted_comments_reach_the_prompt(self):
+        def by(login, body):
+            return {"user": login and {"login": login}, "body": body}
+
+        r, prompt = self.issue_prompt(comments=[
+            [by("ME", "KEEP 1"), by("stranger", "EVIL 1"), by("helper", "EVIL 2")],
+            [by(None, "EVIL 3"), by("helper[bot]", "KEEP 2"), by("me", None)]])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("KEEP 1", prompt)
+        self.assertIn("KEEP 2", prompt)
+        self.assertNotIn("EVIL", prompt + r.stdout)
+        self.assertIn("left out 3 comment(s)", r.stdout)
+        r, prompt = self.issue_prompt(comments=[[by("stranger", "EVIL")]])
+        self.assertNotIn("<comments>", prompt)
+
+    def test_incomplete_answers_stop_the_run(self):
+        for kw in ({"comments": ""}, {"comments": "{}"}, {"comments": "not json"},
+                   {"issue": {"title": None}}, {"issue": {"pull_request": {}}},
+                   {"WB_TRUSTED_AUTHORS": "not json"}):
+            r, prompt = self.issue_prompt(**kw)
+            self.assertEqual((r.returncode, prompt), (1, None), kw)
+            self.assertIn("could not load issue", r.stdout)
 
     def test_clear_failures(self):
         r = self.sh(f'repo=O/gone; dir={self.runs}/cur/gone; restore')

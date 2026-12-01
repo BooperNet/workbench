@@ -246,14 +246,14 @@ describe("GitHub App JWT", () => {
 });
 
 describe("PR review", () => {
-  function withGithub(author: string, me = "me") {
+  function withGithub(author: string, me = "me", fork = false) {
     const ctx = setup();
     const calls: string[] = [];
     const gh = {
       canRead: true, canConnect: true,
       repos: async () => [{ repo: "O/hello", private: true, description: "" }],
       connected: () => me,
-      pullAuthor: async () => author,
+      pullInfo: async () => ({ author, fork }),
       review: async (_e: string, _r: string, _n: number, ev: string) => { calls.push(`review ${ev}`); },
       merge: async () => { calls.push("merge"); },
     } as unknown as GitHub;
@@ -272,6 +272,16 @@ describe("PR review", () => {
     expect(await control.reviewPr("me@x", "O/hello", 4, "merge")).toBe("Merged hello#4");
     expect(calls).toEqual(["merge"]);
     await expect(control.reviewPr("me@x", "O/hello", 4, "approve")).rejects.toThrow(/own pull request/);
+  });
+
+  it("never approves, merges or answers a PR from a fork", async () => {
+    for (const author of ["stranger", "me"]) {
+      const { control, calls } = withGithub(author, "me", true);
+      for (const kind of ["approve", "merge", "send-back"] as const) {
+        await expect(control.reviewPr("me@x", "O/hello", 6, kind, "text")).rejects.toThrow(/fork/);
+      }
+      expect(calls).toEqual([]);
+    }
   });
 
   it("never answers 502/504 for GitHub failures (Cloudflare would hide the message)", () => {

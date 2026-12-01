@@ -104,6 +104,11 @@ DEFAULT_CONFIG = {
         # Commits are authored as this identity. For an App, use
         # "<slug>[bot]" and "<bot user id>+<slug>[bot]@users.noreply.github.com".
         "git_name": "workbench",
+        # GitHub logins whose issues and comments may reach agents and queues,
+        # besides the App's bot (git_name). Nobody else's do, so add your own.
+        # Not GitHub's author_association: it can be CONTRIBUTOR for the owner,
+        # and also for anyone who had a PR merged.
+        "trusted_authors": [],
         "git_email": "workbench@localhost",
         # Installation-token permissions. No workflows, administration,
         # secrets, or environments.
@@ -221,6 +226,13 @@ def load_config() -> dict:
         cfg.update(user)
         cfg["github"] = gh
     return cfg
+
+
+def trusted_authors(cfg: dict) -> list[str]:
+    gh = cfg["github"]
+    # Only Apps can have "[bot]" in their login, so a person can't take it.
+    bot = [gh["git_name"]] if str(gh.get("git_name", "")).endswith("[bot]") else []
+    return sorted({str(a).strip().lower() for a in [*(gh.get("trusted_authors") or []), *bot]} - {""})
 
 
 def wb_dir(name: str) -> Path:
@@ -1851,6 +1863,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         extra["prompt"] = prompt
     if args.issue:
         repo, number = parse_issue(args.issue, wb)
+        if not approved:
+            env["WB_TRUSTED_AUTHORS"] = json.dumps(trusted_authors(cfg))
         meta = start_run(cfg, wb, run_id, ["run-issue.sh", "issue", repo, str(number)],
                          {"kind": "issue", "repo": repo, "issue": number, **extra}, env)
         what = f"{repo}#{number}"

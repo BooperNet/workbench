@@ -71,6 +71,21 @@ run approved issues in order, within your Claude usage limits (Phase 5).
 
   If the leak check blocked a real credential, rotate it: it may also have been
   sent somewhere the check can't see.
+- **Outside content.** Once a repo is public, anyone can open issues and PRs
+  and comment.
+  - A run started on an issue only works if a **trusted author** opened it, and
+    only their comments go into the prompt. The control panel only shows and
+    uses their issues. Scheduled runs use the version you approved, and never
+    read comments.
+  - Trusted authors are the App's bot (`github.git_name`) and the logins in
+    `github.trusted_authors` in `config.json`. **Add your own GitHub login**,
+    or runs on issues you opened will be refused. The control plane also trusts
+    `GITHUB_ALLOWED_LOGIN`. Restart it after changing the list.
+  - The control panel hides PRs from forks, and won't approve, merge or send
+    them back. Dependabot's PRs come from the repo itself, so they're shown.
+  - Agents can still find outside text on GitHub themselves. Their prompt says
+    to treat it as information, but that can't be enforced, so limit who can
+    post in public repos.
 - GitHub credentials are either **GitHub App** installation tokens minted by
   the gateway or a fine-grained PAT (fallback). Permissions are set per repo;
   the gateway mints one token per distinct permission set and picks it by
@@ -288,8 +303,8 @@ work should use `bin/wb create --mode rc` instead.
 ## Tests
 
 ```sh
-make test     # gateway addon + wb CLI, both inside the gateway image
-python3 -m unittest discover -s tests   # also runs the checkout tests (bash, git, jq)
+make test     # gateway addon, wb CLI and run script, all in containers
+python3 -m unittest discover -s tests   # wb CLI and run script, without containers
 bin/wb test <name>   # live leak/policy checks against a running workbench
 ```
 

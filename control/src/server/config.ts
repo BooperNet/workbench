@@ -12,6 +12,11 @@ export interface GithubConfig {
   clientSecret?: string;
   /** The one GitHub login allowed to connect (the user). */
   allowedLogin?: string;
+  /**
+   * Lower-case logins whose issues are shown and used: the user, the App's bot,
+   * and github.trusted_authors in config.json. Nobody else's are.
+   */
+  trustedAuthors?: string[];
   /** Dev only: a token used in place of App and user tokens. */
   devToken?: string;
 }
@@ -39,6 +44,14 @@ export interface Config {
   ntfyServer: string;
   /** The planner workbench's name (default "planner"). */
   plannerWorkbench?: string;
+}
+
+/** Like trusted_authors in bin/wb, plus the login that may connect. */
+export function trustedAuthors(gh: { git_name?: unknown; trusted_authors?: unknown }, allowedLogin?: string): string[] {
+  const listed = Array.isArray(gh.trusted_authors) ? gh.trusted_authors : [];
+  // Only Apps can have "[bot]" in their login, so a person can't take it.
+  const bot = String(gh.git_name ?? "").endsWith("[bot]") ? [gh.git_name] : [];
+  return [...new Set([allowedLogin ?? "", ...listed, ...bot].map((a) => String(a).trim().toLowerCase()).filter(Boolean))];
 }
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
@@ -93,6 +106,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const ntfyServer = env.NTFY_SERVER?.trim() || "https://ntfy.sh";
   if (new URL(ntfyServer).protocol !== "https:") throw new Error("NTFY_SERVER must be https");
 
+  const allowedLogin = env.GITHUB_ALLOWED_LOGIN?.trim().toLowerCase() || undefined;
   const here = new URL(".", import.meta.url).pathname;
   return {
     host,
@@ -113,7 +127,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       appKeyFile: env.GITHUB_APP_KEY_FILE?.trim() || undefined,
       clientId: env.GITHUB_CLIENT_ID?.trim() || undefined,
       clientSecret: fromEnvOrFile(env, "GITHUB_CLIENT_SECRET", true),
-      allowedLogin: env.GITHUB_ALLOWED_LOGIN?.trim().toLowerCase() || undefined,
+      allowedLogin,
+      trustedAuthors: trustedAuthors(gh, allowedLogin),
       devToken,
     },
   };
