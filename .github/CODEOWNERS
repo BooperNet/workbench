@@ -1,6 +1,6 @@
 # Changes to these files need the owner's review, also in automatic merges.
-# This repository contains the limits that agents work under, so almost
-# everything is listed. What's left is mostly docs, tests and some of the UI.
+# This repository contains the limits that agents work under, so every file is
+# listed. The merge bot still saves the merge step after the owner approves.
 /.github/                      @bjornarfl
 Containerfile                  @bjornarfl
 .containerignore               @bjornarfl
@@ -31,3 +31,7 @@ AGENTS.md                      @bjornarfl
 /control/src/web/*             @bjornarfl
 /control/src/web/components/   @bjornarfl
 /control/src/web/screens/      @bjornarfl
+# Agents read the READMEs, so they're instructions too. .gitignore decides
+# what can be left out of a commit.
+README.md                      @bjornarfl
+.gitignore                     @bjornarfl
