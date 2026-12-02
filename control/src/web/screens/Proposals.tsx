@@ -6,7 +6,7 @@ import { Markdown, MarkdownEditor } from "../components/Markdown";
 import { SetupEditor } from "../components/SetupEditor";
 import { RunPill } from "../components/status";
 import { Card, Empty, Icon, Pill, Section, Segmented, Sheet, Untrusted } from "../components/ui";
-import { narrowings, relTime, shortRepo, showHidden, tokens } from "../format";
+import { narrowings, relTime, shortRepo, showHidden } from "../format";
 import {
   addIssue, buildAccept, changedFields, checklist, diffRevisions, draftFromProposal, dropIssue, FIELD_LABEL, groupByPhase, mergeIssue,
   PRIORITIES, previousRevision, problems, resetField, setNeededHost, proposedSetup, slug, specOfProposal, type Draft, type DraftIssue,
@@ -257,7 +257,7 @@ function Review({ p }: { p: ProposalView }) {
             </div>
           ))}
           {d.issues.length === 0 && <Empty>No issues left. Add one, or reject the proposal.</Empty>}
-          <p className="fine">Dropping an issue removes the dependencies on it. Merging adds its text and estimate to the other issue and moves what depended on it there.</p>
+          <p className="fine">Dropping an issue removes the dependencies on it. Merging adds its text to the other issue and moves what depended on it there.</p>
         </Section>
 
         <Section title="Workbench">
@@ -363,9 +363,6 @@ function IssueEditor({ issue: i, all, repos, onChange, onDrop, onMerge }: {
           <Segmented<Priority> label="Priority" value={i.priority} onChange={(priority) => onChange({ ...i, priority })}
             options={PRIORITIES.map((x) => ({ value: x, label: x }))} /></div>
         <div className="row gap-s wrap">
-          <label className="field grow"><span>Estimate (output tokens)</span>
-            <input inputMode="numeric" value={i.estimate || ""} onChange={(e) => onChange({ ...i, estimate: Number(e.target.value.replace(/[^0-9]/g, "")) })} />
-            <small className="muted">{tokens(i.estimate)}</small></label>
           <label className="field grow"><span>Repository</span>
             <select value={i.repo} onChange={(e) => onChange({ ...i, repo: e.target.value })}>
               {!repos.includes(i.repo) && <option>{i.repo}</option>}

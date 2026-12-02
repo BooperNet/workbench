@@ -1,5 +1,6 @@
 // Plans on GitHub: a parent issue, its sub-issues and their dependencies, and
-// a Project with Priority, Estimate and the queue order.
+// a Project with Priority and the queue order. Standalone issues are read on
+// their own.
 //
 // Reads use an App token that can only read. Writes use the user's own token,
 // so they are the user's. Agents' tokens have no Projects permission.
@@ -28,7 +29,8 @@ export interface PlanIssueData extends QueueIssue {
 
 export interface ProjectFields {
   priority: { id: string; options: Record<Priority, string> };
-  estimate: { id: string };
+  /** Saved by older versions. Never read or written any more. */
+  estimate?: { id: string };
 }
 
 export interface ProjectInfo { id: string; number: number; title: string; url: string }
@@ -64,26 +66,28 @@ interface ItemNode {
   id: string;
   content: { id?: string } | null;
   priority: { name?: string } | null;
-  estimate: { number?: number } | null;
 }
 
 const CLOSED = `state stateReason timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) { nodes { ... on ClosedEvent { actor { login __typename } } } }`;
 const PAGE = `pageInfo { hasNextPage endCursor }`;
 
+const ISSUE_FIELDS = `id fullDatabaseId number title body createdAt lastEditedAt ${CLOSED}
+    author { login __typename } editor { login __typename } repository { nameWithOwner }
+    blockedBy(first: ${MAX_DEPENDENCIES}) { totalCount nodes { number repository { nameWithOwner } ${CLOSED} } }`;
+
 const ISSUES = `query($id: ID!, $after: String) { node(id: $id) { ... on Issue {
   id number title body state repository { nameWithOwner }
   subIssues(first: 50, after: $after) { ${PAGE} nodes {
-    id fullDatabaseId number title body createdAt lastEditedAt ${CLOSED}
-    author { login __typename } editor { login __typename } repository { nameWithOwner }
-    blockedBy(first: ${MAX_DEPENDENCIES}) { totalCount nodes { number repository { nameWithOwner } ${CLOSED} } }
+    ${ISSUE_FIELDS}
   } } } } }`;
+
+const ONE_ISSUE = `query($id: ID!) { node(id: $id) { ... on Issue { ${ISSUE_FIELDS} } } }`;
 
 const ITEMS = `query($id: ID!, $after: String) { node(id: $id) { ... on ProjectV2 {
   id number title url
   items(first: 100, after: $after) { ${PAGE} nodes {
     id content { ... on Issue { id } }
     priority: fieldValueByName(name: "Priority") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
-    estimate: fieldValueByName(name: "Estimate") { ... on ProjectV2ItemFieldNumberValue { number } }
   } } } } }`;
 
 // Listed, not looked up with field(name:): that is an error, not null, when
@@ -146,6 +150,13 @@ export class PlanGitHub {
     };
   }
 
+  /** One issue, as a standalone issue: the same fields as a plan's sub-issues. */
+  async readIssue(nodeId: string, priority: Priority): Promise<PlanIssueData> {
+    const d = await this.gh.graphql<{ node: IssueNode | null }>(await this.gh.planToken(), ONE_ISSUE, { id: nodeId });
+    if (!d.node?.id) throw new CommandError("GitHub can't find the issue", 404);
+    return { ...toIssue(d.node, undefined), priority, position: 0 };
+  }
+
   async issue(repo: string, number: number): Promise<{ issue: OpenIssueData; open: boolean }> {
     const i = await this.gh.call<RestIssue>(`/repos/${repo}/issues/${number}`, await this.gh.planToken());
     if (i.pull_request) throw new CommandError(`${repo}#${number} is a pull request`);
@@ -178,7 +189,12 @@ export class PlanGitHub {
   }
 
   async closeNotPlanned(email: string, repo: string, number: number): Promise<void> {
-    await this.rest(email, "PATCH", `/repos/${repo}/issues/${number}`, { state: "closed", state_reason: "not_planned" });
+    await this.closeIssue(email, repo, number, "not_planned");
+  }
+
+  /** As the user: only their "completed" makes an issue done (see isDone). */
+  async closeIssue(email: string, repo: string, number: number, reason: "completed" | "not_planned"): Promise<void> {
+    await this.rest(email, "PATCH", `/repos/${repo}/issues/${number}`, { state: "closed", state_reason: reason });
   }
 
   /** The issue itself doesn't change. */
@@ -236,9 +252,8 @@ export class PlanGitHub {
   }
 
   /**
-   * The Project's Priority and Estimate fields, created if missing. A field
-   * that has the name but doesn't fit is an error: it's the user's, so it is
-   * never changed.
+   * The Project's Priority field, created if missing. A field that has the
+   * name but doesn't fit is an error: it's the user's, so it is never changed.
    */
   async ensureFields(email: string, projectId: string): Promise<ProjectFields> {
     type Field = { name?: string; id?: string; dataType?: string; options?: { id: string; name: string }[] };
@@ -248,26 +263,19 @@ export class PlanGitHub {
       const { nodes, pageInfo } = d.node.fields;
       // Otherwise a field we can't see would look missing.
       if (pageInfo.hasNextPage || nodes.includes(null)) throw new CommandError("GitHub hid some of the Project's fields", 424);
-      const named = (name: string) => nodes.find((f) => f?.name === name) ?? undefined;
-      return { priority: named("Priority"), estimate: named("Estimate") };
+      return nodes.find((f) => f?.name === "Priority") ?? undefined;
     };
-    let f = await read();
-    if (!f.priority || !f.estimate) {
-      if (!f.priority) {
-        await this.user(email, `mutation($p: ID!) { createProjectV2Field(input: {projectId: $p, dataType: SINGLE_SELECT, name: "Priority", singleSelectOptions: [
-          {name: "P0", color: RED, description: ""}, {name: "P1", color: ORANGE, description: ""}, {name: "P2", color: GRAY, description: ""}]}) { clientMutationId } }`, { p: projectId });
-      }
-      if (!f.estimate) {
-        await this.user(email, `mutation($p: ID!) { createProjectV2Field(input: {projectId: $p, dataType: NUMBER, name: "Estimate"}) { clientMutationId } }`, { p: projectId });
-      }
-      f = await read();
+    let priority = await read();
+    if (!priority) {
+      await this.user(email, `mutation($p: ID!) { createProjectV2Field(input: {projectId: $p, dataType: SINGLE_SELECT, name: "Priority", singleSelectOptions: [
+        {name: "P0", color: RED, description: ""}, {name: "P1", color: ORANGE, description: ""}, {name: "P2", color: GRAY, description: ""}]}) { clientMutationId } }`, { p: projectId });
+      priority = await read();
     }
-    const options = Object.fromEntries((f.priority?.options ?? []).map((o) => [o.name, o.id]));
-    if (!f.priority?.id || PRIORITIES.some((p) => !options[p])) {
+    const options = Object.fromEntries((priority?.options ?? []).map((o) => [o.name, o.id]));
+    if (!priority?.id || PRIORITIES.some((p) => !options[p])) {
       throw new CommandError("the Project's Priority field must be a single select with the options P0, P1 and P2");
     }
-    if (!f.estimate?.id || f.estimate.dataType !== "NUMBER") throw new CommandError("the Project's Estimate field must be a number");
-    return { priority: { id: f.priority.id, options: options as Record<Priority, string> }, estimate: { id: f.estimate.id } };
+    return { priority: { id: priority.id, options: options as Record<Priority, string> } };
   }
 
   /** Adding an issue that is already there returns its existing item. */
@@ -282,13 +290,12 @@ export class PlanGitHub {
       deleteProjectV2Item(input: {projectId: $p, itemId: $i}) { clientMutationId } }`, { p: projectId, i: itemId });
   }
 
-  async setFields(email: string, projectId: string, itemId: string, fields: ProjectFields, v: { priority?: Priority; estimate?: number }): Promise<void> {
+  async setFields(email: string, projectId: string, itemId: string, fields: ProjectFields, v: { priority?: Priority }): Promise<void> {
     const set = (field: string, value: object) => this.user(email,
       `mutation($p: ID!, $i: ID!, $f: ID!, $v: ProjectV2FieldValue!) {
         updateProjectV2ItemFieldValue(input: {projectId: $p, itemId: $i, fieldId: $f, value: $v}) { clientMutationId } }`,
       { p: projectId, i: itemId, f: field, v: value });
     if (v.priority) await set(fields.priority.id, { singleSelectOptionId: fields.priority.options[v.priority] });
-    if (v.estimate !== undefined) await set(fields.estimate.id, { number: v.estimate });
   }
 
   /** Move an item right after another one, or to the top. */
@@ -320,7 +327,6 @@ function toIssue(n: IssueNode, found: { item: ItemNode; position: number } | und
   const deps = n.blockedBy.nodes.filter((d) => d !== null);
   const blockedBy: Dependency[] = deps.map((d) => ({ ref: refOf(d.repository.nameWithOwner, d.number), closed: closedOf(d) }));
   const priority = PRIORITIES.find((p) => p === found?.item.priority?.name);
-  const estimate = found?.item.estimate?.number;
   const repo = n.repository.nameWithOwner;
   return {
     ref: refOf(repo, n.number), id: n.id, databaseId: Number(n.fullDatabaseId), repo, number: n.number,
@@ -328,7 +334,6 @@ function toIssue(n: IssueNode, found: { item: ItemNode; position: number } | und
     // Dependencies in repositories the App can't see are counted but not listed.
     complete: deps.length === n.blockedBy.totalCount,
     priority: priority ?? "P2",
-    estimate: typeof estimate === "number" && estimate > 0 ? estimate : 0,
     position: found?.position ?? Number.MAX_SAFE_INTEGER,
     itemId: found?.item.id,
     author: loginOf(n.author) ?? "ghost", created: n.createdAt,

@@ -17,7 +17,7 @@ AGENT = {"run": "r1", "credentials": [{"name": "npm", "description": "d"}],
 
 def issue(key, deps=(), **kw):
     return {"key": key, "title": f"Issue {key}", "body": "Do it.", "repo": "o/r",
-            "priority": "P1", "estimateTokens": 50000, "dependsOn": list(deps),
+            "priority": "P1", "dependsOn": list(deps),
             "phase": "one", **kw}
 
 
@@ -119,9 +119,9 @@ class ProposePlan(unittest.TestCase):
         self.propose(summary="Commit " + "a" * 40 + " and ordinary words")  # plain hex is fine
 
     def test_field_checks(self):
-        for bad in (issue("a", priority="P3"), issue("a", estimateTokens=0),
-                    issue("a", estimateTokens=True), issue("a", repo="nope"),
-                    issue("a b")):
+        # Estimates were removed: an old-style issue is refused, so the agent sees it.
+        for bad in (issue("a", priority="P3"), issue("a", estimateTokens=50000),
+                    issue("a", repo="nope"), issue("a b")):
             self.rejected(issues=[bad])
         self.rejected(issues=[issue("a"), issue("a")])
         wb = copy.deepcopy(proposal()["workbench"])

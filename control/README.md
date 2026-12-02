@@ -63,9 +63,15 @@ The topic is stored in `$WB_HOME/control/notify.json` (mode 0600).
 ## Plans and the scheduler
 
 A plan is a parent issue with sub-issues, plus a GitHub Project with
-**Priority** (P0, P1, P2), **Estimate** (output tokens) and the queue order.
-Missing fields are created; a field that doesn't fit is an error and is never
-changed. The server reads plans with an App token that can only read, and
+**Priority** (P0, P1, P2) and the queue order. A missing Priority field is
+created; a field that doesn't fit is an error and is never changed. An
+**Estimate** field left by older versions is ignored, not removed.
+
+A **standalone issue** is one issue outside any plan, queued to run in a
+headless workbench you pick (one that can reach its repository, plan-linked
+ones too). Add one from **Unplanned → Run on its own…**, or move a plan issue
+there. It is approved, scheduled, merged and finished like a plan issue, with
+its own priority, and can be put on hold. The server reads plans with an App token that can only read, and
 writes with your own token. Agents' tokens have no Projects permission.
 
 Approved versions, attempts, setups and usage settings are in
@@ -80,20 +86,39 @@ won't start: without it, issues could run again.
   GitHub sets it to Done for any closed issue.
   A PR merged by the [merge bot](#automatic-merges) also counts, but only from
   the control plane's own record.
-- **The scheduler** runs one issue at a time across all plans, with the
-  approved title and body on stdin. It reads the plan again just before each
-  start, and saves the attempt first, so a crash can't run it twice. Only you
-  can run an issue again. **Run now** skips the usage and dependency checks,
-  and still runs the approved version.
-- **Usage:** a run starts only with a reading less than 10 minutes old and
-  enough left above your reserve in both windows (30% and 20% by default). An
+- **The scheduler** starts the first ready issue across plans and standalone
+  issues (priority, then plan order, then place), with the approved title and
+  body on stdin. A workbench runs one issue at a time, so a plan's issues run
+  one after the other; runs in different workbenches go at the same time, up
+  to **Scheduled runs at once** (2 by default). Interactive sessions don't
+  count, and a run waiting for you doesn't either. It reads the issue again
+  just before each start, and saves the attempt first, so a crash can't run
+  it twice. Only you can run an issue again. **Run now** skips the usage,
+  limit and dependency checks, and still runs the approved version.
+- **Usage:** a new run starts only with a reading less than 10 minutes old,
+  and while every window is below the share kept for you (30% of the 5-hour
+  window and 20% of the weekly one by default). A run that's going may use
+  some of the reserve; only new starts wait. There are no estimates. An
   outdated reading is refreshed when an issue is ready, at most every 10
-  minutes, or less often while waiting for quota. The token settings are
-  cautious guesses; change them under **Plans → Usage settings**.
-- **A plan pauses** when a finished run went over its estimate, a run couldn't
-  be started, or its workbench is unlinked or destroyed.
-- **An issue that can never fit** above your reserve is skipped, and the plan
-  shows why, so it doesn't hold up the ones behind it.
+  minutes, or less often while waiting for quota. Change these under
+  **Plans → Usage settings**.
+- **A plan or standalone issue pauses** when a run couldn't be started, or
+  its workbench is unlinked or destroyed.
+- **Finishing an issue that has no PR.** An agent never closes its own
+  issue: a run that ends with `DONE` leaves it open, and only your close
+  counts as done. Such a run shows up in the Inbox under **Finished without
+  a PR**, with the agent's result as untrusted text, and you get a
+  notification. Check the result, then **Mark as done** (closes it as
+  completed, as you; issues that only waited for it can start) or **Run
+  again**. A run that opened a PR is finished by merging the PR.
+- **Delete** closes an issue as not planned, as you, and takes it out of its
+  plan or the standalone queue. It can be reopened on GitHub. Issues that
+  depend on it keep waiting until you remove the dependency. Neither Mark as
+  done nor Delete works while its run is starting, going or waiting for you,
+  and both are refused if the issue changed since you opened it.
+- **Move** takes an issue to another plan whose setup has its repository, or
+  to the standalone queue. It stays approved only if the version on GitHub is
+  the approved one, and keeps its dependencies.
 - **Removing a plan** (plan settings) changes nothing on GitHub. Past runs are
   remembered, so its issues don't run again by themselves in another plan.
   Remove a plan before or after deleting its Project: until then, it shows an
@@ -286,13 +311,13 @@ Access email list), `wb_github_app_key`, `wb_github_client_secret`,
 | `#/workbenches` | Workbench list: mode (headless or interactive) and plan link (or standalone) |
 | `#/workbenches/new` | Create form: mode, then a plan or standalone. Linked: the plan's setup (headless becomes the scheduler's workbench; a plan has at most one). Standalone: own setup (repos with per-repo permissions, credentials, hosts); a standalone headless one can start on an issue |
 | `#/workbenches/<name>[/runs\|/settings]` | Overview, runs; settings: linked workbenches show the plan's setup plus additions from approved requests and can unlink; standalone ones edit their host and credential checklists and can link to a plan. Gateway mode, stop/start/destroy |
-| `#/runs/<id>` | Live run log (agent text, tool calls, gateway decisions), outcome, usage against the estimate, resume |
+| `#/runs/<id>` | Live run log (agent text, tool calls, gateway decisions), outcome, usage, resume |
 | `#/plans/ask[/<run>]` | Ask the planner: brief (Markdown), repos it may read, then the live run log; its questions arrive in the Inbox |
 | `#/plans/proposals/<id>` | Review a planner proposal (phone-first): summary, risks and questions as untrusted text; issues by phase (edit, drop, merge, add); the workbench setup with "Changed from plan" and reset per field; what it needs (write-only credential values or "I'll add it later", hosts you can narrow, checklists to tick); diff against the previous revision this page saw; Create plan, Ask for changes, Reject. A new proposal also shows in the Inbox and the Plans list |
-| `#/plans`, `#/plans/new` | Plans, the Unplanned list, usage; new plan: parent issue (Markdown), GitHub Project, workbench (new or existing) and its setup |
-| `#/plans/<id>`, `#/plans/<id>/settings` | Queue (priority, then position, ↑↓), new issue, description; settings: title, description, Project, setup (applied to the plan's workbench), scheduler |
-| `#/plans/<id>/issues/<owner%2Frepo%23n>` | Issue: Markdown description, approval state, diff since your last approval (title, description source, dependencies, estimate) with who changed it; approve / revert / edit; run now |
-| `#/plans/unplanned` | Issues created by agents or on GitHub that aren't in a plan: add to a plan (approves it) or close as not planned |
+| `#/plans`, `#/plans/new` | Plans, standalone issues, the Unplanned list, usage (runs going, reserve, settings); new plan: parent issue (Markdown), GitHub Project, workbench (new or existing) and its setup |
+| `#/plans/<id>`, `#/plans/<id>/settings` | Queue (priority, then position, ↑↓, links to GitHub), new issue, description; settings: title, description, Project, setup (applied to the plan's workbench), scheduler |
+| `#/plans/<id>/issues/<owner%2Frepo%23n>` | Issue in a plan, or a standalone issue (`<id>` is `si-…`): link to GitHub, Markdown description, approval state, diff since your last approval (title, description source, dependencies) with who changed it; approve / revert / edit; run now; mark as done, move, remove, delete; hold (standalone) |
+| `#/plans/unplanned` | Issues created by agents or on GitHub that aren't in a plan: add to a plan or run on its own in a workbench (both approve it), or close as not planned |
 | `#/activity/audit`, `#/activity/egress` | Append-only audit log; egress across workbenches (denied, credential used) |
 | `#/access/network` | Network rules: the base hosts every workbench gets, and the opt-in library. Add, edit (host, note, tier), delete; renames and deletes apply to every workbench using the rule |
 | `#/access/credentials[/<name>]` | Stored credentials: who uses them under which variable; edit hosts, header, scope, delivery and default variable; replace the value (write-only); detach; delete |
@@ -331,8 +356,8 @@ Below 900 px there's a bottom tab bar; above it, a sidebar.
   reset.
 - **Mirror GitHub.** A plan is a parent issue with sub-issues plus a GitHub
   Project. Issue text is the GitHub title and Markdown body, nothing parsed
-  out of it. Dependencies are GitHub "blocked by" links; priority, estimate
-  and order are Project fields. The editor is GitHub-style Markdown (toolbar,
+  out of it. Dependencies are GitHub "blocked by" links; priority and
+  order are Project fields. The editor is GitHub-style Markdown (toolbar,
   Write/Preview); the renderer never passes HTML through and shows link
   hosts, since agents write issue text.
 - **Approved versions.** Agents can create, edit and comment on issues. The
@@ -345,9 +370,9 @@ Below 900 px there's a bottom tab bar; above it, a sidebar.
   standalone.** Setup is control-plane data, never read from issues (agents
   can edit them). A plan's setup applies to every workbench linked to it;
   approved requests are kept as additions. Unlinking keeps the setup.
-- **Quota applies only to scheduled work.** The usage panel shows the
-  interactive reserve, the next issue's estimate, and whether the reading is
-  reported or estimated.
+- **Quota applies only to scheduled work.** The usage panel shows each
+  window's use against the share kept for you, how many runs are going out
+  of how many may, and whether the reading is current.
 
 ## Structure
 

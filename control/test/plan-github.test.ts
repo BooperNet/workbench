@@ -33,28 +33,44 @@ const node = (number: number, over: object = {}) => ({
 });
 const parent = (nodes: unknown[], pageInfo: object = last) => ({ data: { node: {
   id: "I_p", number: 1, title: "Plan", body: "Why", state: "OPEN", repository: { nameWithOwner: "O/hello" }, subIssues: { pageInfo, nodes } } } });
-const item = (id: string, issue?: string, priority?: string, estimate?: number) => ({
-  id, content: issue ? { id: issue } : {}, priority: priority ? { name: priority } : null, estimate: estimate === undefined ? null : { number: estimate } });
+const item = (id: string, issue?: string, priority?: string) => ({ id, content: issue ? { id: issue } : {}, priority: priority ? { name: priority } : null });
 const project = (nodes: unknown[], pageInfo: object = last) => ({ data: { node: { id: "PVT", number: 3, title: "Board", url: "https://x", items: { pageInfo, nodes } } } });
 const isProject = (c: Call) => String(c.body?.query).includes("on ProjectV2 {");
 
 beforeEach(() => { vi.spyOn(console, "error").mockImplementation(() => undefined); });
 afterEach(() => { vi.restoreAllMocks(); });
 
+describe("reading one issue", () => {
+  it("reads a standalone issue like a plan's sub-issue, with our priority", async () => {
+    const { plans, calls } = setup(() => ({ data: { node: node(5, { blockedBy: { totalCount: 2, nodes: [{ number: 6, repository: { nameWithOwner: "O/hello" }, ...closed("COMPLETED", "bjornarfl") }] } }) } }));
+    const i = await plans.readIssue("I_5", "P0");
+    expect(i).toMatchObject({ ref: "O/hello#5", priority: "P0", position: 0, complete: false, blockedBy: [{ ref: "O/hello#6", closed: { reason: "COMPLETED", by: "bjornarfl" } }] });
+    expect(calls[0]!.body!.variables).toEqual({ id: "I_5" });
+  });
+
+  it("refuses an ID that isn't an issue", async () => {
+    for (const answer of [{ data: { node: null } }, { data: { node: {} } }]) {
+      await expect(setup(() => answer).plans.readIssue("PVT_x", "P1")).rejects.toThrow("can't find the issue");
+    }
+  });
+});
+
 describe("reading a plan", () => {
   it("joins issues with their Project items, across pages", async () => {
     const { plans, calls } = setup((c) => {
       const after = c.body!.variables.after;
-      if (isProject(c)) return after ? project([item("PI_2", "I_2", "P0", 50_000)]) : project([item("draft"), item("PI_3", "I_3", "Urgent", -5)], { hasNextPage: true, endCursor: "x" });
+      if (isProject(c)) return after ? project([item("PI_2", "I_2", "P0")]) : project([item("draft"), item("PI_3", "I_3", "Urgent")], { hasNextPage: true, endCursor: "x" });
       return after ? parent([node(3), node(4)]) : parent([node(2)], { hasNextPage: true, endCursor: "y" });
     });
     const p = await plans.readPlan("I_p", "PVT");
     expect(p.parent).toMatchObject({ repo: "O/hello", number: 1, open: true });
-    expect(p.issues.map((i) => [i.ref, i.priority, i.estimate, i.position, i.itemId])).toEqual([
-      ["O/hello#2", "P0", 50_000, 2, "PI_2"],
-      ["O/hello#3", "P2", 0, 1, "PI_3"],
-      ["O/hello#4", "P2", 0, Number.MAX_SAFE_INTEGER, undefined],
+    expect(p.issues.map((i) => [i.ref, i.priority, i.position, i.itemId])).toEqual([
+      ["O/hello#2", "P0", 2, "PI_2"],
+      ["O/hello#3", "P2", 1, "PI_3"],
+      ["O/hello#4", "P2", Number.MAX_SAFE_INTEGER, undefined],
     ]);
+    expect(p.issues[0]).not.toHaveProperty("estimate");
+    expect(calls.every((c) => !String(c.body?.query).includes("Estimate"))).toBe(true);
     expect(p.issues[0]!.databaseId).toBe(4_000_000_002);
     expect(calls).toHaveLength(4);
   });
@@ -168,7 +184,9 @@ describe("writing", () => {
   });
 
   const options = ["P0", "P1", "P2", "Later"].map((name) => ({ id: `opt-${name}`, name }));
-  const good = { priority: { name: "Priority", id: "F_p", options }, estimate: { name: "Estimate", id: "F_e", dataType: "NUMBER" } };
+  const good = { priority: { name: "Priority", id: "F_p", options } };
+  // An Estimate field left from before is the user's: it is neither used nor removed.
+  const oldEstimate = { name: "Estimate", id: "F_e", dataType: "NUMBER" };
   const title = { name: "Title", id: "F_t", dataType: "TITLE" };
   const fieldList = (...nodes: unknown[]) => ({ data: { node: { id: "PVT", fields: { pageInfo: last, nodes: [title, ...nodes] } } } });
   /** As GitHub does: looking up a field that doesn't exist is an error. */
@@ -179,22 +197,21 @@ describe("writing", () => {
     let made = 0;
     const { plans } = setup((c) => {
       if (String(c.body!.query).startsWith("mutation")) { made++; return { data: { createProjectV2Field: {} } }; }
-      return lookup(c) ?? (made ? fieldList(good.priority, good.estimate) : fieldList());
+      return lookup(c) ?? (made ? fieldList(good.priority, oldEstimate) : fieldList());
     });
     const f = await plans.ensureFields("me", "PVT");
-    expect(f).toMatchObject({ priority: { id: "F_p", options: { P0: "opt-P0", P2: "opt-P2" } }, estimate: { id: "F_e" } });
-    expect(made).toBe(2);
+    expect(f).toEqual({ priority: { id: "F_p", options: { P0: "opt-P0", P1: "opt-P1", P2: "opt-P2", Later: "opt-Later" } } });
+    expect(made).toBe(1);
     await plans.ensureFields("me", "PVT");
-    expect(made).toBe(2);
+    expect(made).toBe(1);
   });
 
   it("never changes a field that doesn't fit", async () => {
     for (const bad of [
       { ...good, priority: { ...good.priority, options: options.slice(1) } },
       { ...good, priority: { name: "Priority", id: "F_p", dataType: "TEXT" } },
-      { ...good, estimate: { ...good.estimate, dataType: "TEXT" } },
     ]) {
-      const { plans, calls } = setup((c) => lookup(c) ?? fieldList(bad.priority, bad.estimate));
+      const { plans, calls } = setup((c) => lookup(c) ?? fieldList(bad.priority, { ...oldEstimate, dataType: "TEXT" }));
       await expect(plans.ensureFields("me", "PVT")).rejects.toThrow("field must be");
       expect(calls.some((c) => String(c.body!.query).startsWith("mutation"))).toBe(false);
     }
@@ -210,14 +227,24 @@ describe("writing", () => {
 
   it("sends only the fields that change, and moves to the top without afterId", async () => {
     const { plans, calls } = setup(() => ({ data: {} }));
+    // Saved by an older version: the estimate field is ignored.
     const fields = { priority: { id: "F_p", options: { P0: "a", P1: "b", P2: "c" } }, estimate: { id: "F_e" } };
     await plans.setFields("me", "PVT", "PI", fields, { priority: "P1" });
-    await plans.setFields("me", "PVT", "PI", fields, { estimate: 0 });
+    await plans.setFields("me", "PVT", "PI", fields, {});
     await plans.moveItem("me", "PVT", "PI");
     expect(calls.map((c) => c.body!.variables)).toEqual([
       { p: "PVT", i: "PI", f: "F_p", v: { singleSelectOptionId: "b" } },
-      { p: "PVT", i: "PI", f: "F_e", v: { number: 0 } },
       { p: "PVT", i: "PI", a: null },
+    ]);
+  });
+
+  it("closes issues as the user, with the reason that decides whether it's done", async () => {
+    const { plans, calls } = setup(() => ({}));
+    await plans.closeIssue("me", "O/hello", 7, "completed");
+    await plans.closeIssue("me", "O/hello", 8, "not_planned");
+    expect(calls).toEqual([
+      { method: "PATCH", path: "/repos/O/hello/issues/7", body: { state: "closed", state_reason: "completed" } },
+      { method: "PATCH", path: "/repos/O/hello/issues/8", body: { state: "closed", state_reason: "not_planned" } },
     ]);
   });
 });

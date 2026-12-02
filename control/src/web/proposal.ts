@@ -10,7 +10,7 @@ export type Priority = "P0" | "P1" | "P2";
 export const PRIORITIES: Priority[] = ["P0", "P1", "P2"];
 
 export interface DraftIssue {
-  key: string; title: string; body: string; repo: string; priority: Priority; estimate: number; dependsOn: string[];
+  key: string; title: string; body: string; repo: string; priority: Priority; dependsOn: string[];
   /** Empty: not in a phase. */
   phase: string;
 }
@@ -80,7 +80,7 @@ export function draftFromProposal(p: ProposalView, ctx: DraftContext): Draft {
     title: c.title, body: c.summary, repo: c.issues.map((i) => i.repo).find((r) => ctx.repos.includes(r)) ?? ctx.repos[0] ?? "",
     project: { mode: "new", title: "", id: "" },
     issues: c.issues.map((i) => ({
-      key: i.key, title: i.title, body: i.body, repo: i.repo, priority: i.priority, estimate: i.estimateTokens,
+      key: i.key, title: i.title, body: i.body, repo: i.repo, priority: i.priority,
       dependsOn: [...i.dependsOn], phase: i.phase ?? "",
     })),
     spec, workbench: { name: slug(c.title), create: true }, hosts: hostsNeeded, credentials, ticked: [],
@@ -106,7 +106,7 @@ export function dropIssue(issues: DraftIssue[], key: string): DraftIssue[] {
 }
 
 /**
- * Merge `from` into `into`: the text and estimate are added, `from`'s
+ * Merge `from` into `into`: the text is added, `from`'s
  * dependencies (other than `into`) carry over, and whatever depended on `from`
  * depends on `into`. The result has no loop through `into` on itself.
  */
@@ -116,7 +116,7 @@ export function mergeIssue(issues: DraftIssue[], from: string, into: string): Dr
   return issues.filter((i) => i.key !== from).map((i) => {
     if (i.key === into) {
       const deps = [...new Set([...i.dependsOn, ...a.dependsOn])].filter((d) => d !== from && d !== into);
-      return { ...i, body: `${i.body.replace(/\s+$/, "")}\n\n${a.title}\n\n${a.body}`.trim(), estimate: i.estimate + a.estimate, dependsOn: deps };
+      return { ...i, body: `${i.body.replace(/\s+$/, "")}\n\n${a.title}\n\n${a.body}`.trim(), dependsOn: deps };
     }
     if (!i.dependsOn.includes(from)) return i;
     return { ...i, dependsOn: [...new Set(i.dependsOn.map((d) => (d === from ? into : d)))].filter((d) => d !== i.key) };
@@ -129,7 +129,7 @@ export function newKey(issues: Pick<DraftIssue, "key">[]): string {
 }
 
 export function addIssue(issues: DraftIssue[], repo: string, phase = ""): DraftIssue[] {
-  return [...issues, { key: newKey(issues), title: "", body: "", repo, priority: "P1", estimate: 20_000, dependsOn: [], phase }];
+  return [...issues, { key: newKey(issues), title: "", body: "", repo, priority: "P1", dependsOn: [], phase }];
 }
 
 /** The first loop among the dependencies, as keys, or undefined. */
@@ -219,7 +219,7 @@ export function setNeededHost(d: Draft, index: number, patch: Partial<Pick<Draft
 
 export interface RevisionChange { label: string; kind: "added" | "removed" | "changed"; before?: string; after?: string }
 
-const ISSUE_FIELDS = ["title", "body", "repo", "priority", "estimateTokens", "phase"] as const;
+const ISSUE_FIELDS = ["title", "body", "repo", "priority", "phase"] as const;
 
 /** What the newer revision changed in the older one. Empty: the same. */
 export function diffRevisions(prev: ProposalContent, next: ProposalContent): RevisionChange[] {
@@ -231,7 +231,7 @@ export function diffRevisions(prev: ProposalContent, next: ProposalContent): Rev
   for (const [k, i] of ni) {
     const old = pi.get(k);
     if (!old) { out.push({ label: `Issue ${k}: ${i.title}`, kind: "added", after: i.body }); continue; }
-    for (const f of ISSUE_FIELDS) text(`Issue ${k}: ${f === "estimateTokens" ? "estimate" : f}`, String(old[f] ?? ""), String(i[f] ?? ""));
+    for (const f of ISSUE_FIELDS) text(`Issue ${k}: ${f}`, String(old[f] ?? ""), String(i[f] ?? ""));
     text(`Issue ${k}: depends on`, [...old.dependsOn].sort().join(", "), [...i.dependsOn].sort().join(", "));
   }
   for (const [k, i] of pi) if (!ni.has(k)) out.push({ label: `Issue ${k}: ${i.title}`, kind: "removed", before: i.body });
@@ -278,7 +278,6 @@ export function problems(p: ProposalView, d: Draft, ctx: ReviewContext): string[
     if (keys.has(i.key)) out.push(`Issue key ${i.key} is used twice`);
     keys.add(i.key);
     if (!i.title.trim()) out.push(`Give issue ${i.key} a title`);
-    if (!Number.isInteger(i.estimate) || i.estimate < 1) out.push(`Give “${name}” an estimate`);
     if (!ctx.repos.includes(i.repo)) out.push(`“${name}”: ${i.repo || "no repository"} can't be used`);
     else if (!d.spec.grants.some((g) => g.repo === i.repo)) out.push(`“${name}” is in ${i.repo}, which the workbench can't reach: add it to the setup`);
   }
@@ -331,7 +330,7 @@ export function buildAccept(p: ProposalView, d: Draft): AcceptInput {
     revision: p.revision, hash: p.hash, title: d.title.trim(), body: d.body, repo: d.repo,
     project: d.project.mode === "existing" ? { id: d.project.id } : { title: d.project.title.trim() || d.title.trim() },
     issues: d.issues.map((i) => ({
-      key: i.key, title: i.title.trim(), body: i.body, repo: i.repo, priority: i.priority, estimate: i.estimate, dependsOn: i.dependsOn,
+      key: i.key, title: i.title.trim(), body: i.body, repo: i.repo, priority: i.priority, dependsOn: i.dependsOn,
     })),
     setup, workbench: { name: d.workbench.name, create: d.workbench.create },
     hosts: d.hosts.filter((h) => h.on).map((h) => h.host), credentials,

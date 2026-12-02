@@ -12,7 +12,6 @@ export interface Content {
   title: string;
   body: string;
   blockedBy: IssueRef[];
-  estimate: number; // output tokens; 0 = none set
 }
 
 export interface Closed {
@@ -38,6 +37,8 @@ export interface QueueIssue extends Omit<Content, "blockedBy"> {
 }
 
 export type RunOutcome = "starting" | "running" | "blocked" | "review" | "failed";
+/** How a run in review ended: with a PR, or done without one (the user checks it and closes the issue). */
+export type RunResult = "pr" | "done";
 
 /** What the control plane keeps per issue. Never read from GitHub. */
 export interface IssueRecord {
@@ -46,7 +47,7 @@ export interface IssueRecord {
    * The newest attempt. Saved before the run starts, so a crash in between
    * can't start it twice. Only the user can start another attempt.
    */
-  attempt?: { at: string; outcome: RunOutcome };
+  attempt?: { at: string; outcome: RunOutcome; result?: RunResult };
   /** Where its PR's automatic merge stands. */
   merge?: { why?: string };
 }
@@ -55,7 +56,7 @@ export interface IssueRecord {
 export type Merged = (ref: IssueRef) => boolean;
 
 export function contentOf(i: QueueIssue): Content {
-  return { title: i.title, body: i.body, blockedBy: i.blockedBy.map((d) => d.ref), estimate: i.estimate };
+  return { title: i.title, body: i.body, blockedBy: i.blockedBy.map((d) => d.ref) };
 }
 
 /**
@@ -64,7 +65,17 @@ export function contentOf(i: QueueIssue): Content {
  */
 export function contentHash(c: Content): string {
   const blockedBy = [...new Set(c.blockedBy.map((r) => r.toLowerCase()))].sort();
-  return createHash("sha256").update(JSON.stringify([c.title, c.body, blockedBy, c.estimate])).digest("hex");
+  return createHash("sha256").update(JSON.stringify([c.title, c.body, blockedBy])).digest("hex");
+}
+
+/**
+ * The hashes an attempt may have saved for this approved version: runs
+ * started before estimates were removed hashed the estimate too.
+ */
+export function attemptHashes(c: Content & { estimate?: number }): string[] {
+  const blockedBy = [...new Set(c.blockedBy.map((r) => r.toLowerCase()))].sort();
+  const old = typeof c.estimate === "number" ? [createHash("sha256").update(JSON.stringify([c.title, c.body, blockedBy, c.estimate])).digest("hex")] : [];
+  return [contentHash(c), ...old];
 }
 
 export type Approval = "draft" | "approved" | "changed";
@@ -99,7 +110,12 @@ export function statusOf(i: QueueIssue, r: IssueRecord | undefined, userLogin: s
     case "starting": return { state: "failed", why: "Starting its run was interrupted. Check the workbench, then run it again." };
     case "running": return { state: "running" };
     case "blocked": return { state: "blocked", why: "Its run is waiting for you." };
-    case "review": return { state: "review", why: r.merge?.why ?? "Its run has finished. Merge its PR or close the issue." };
+    case "review": return {
+      state: "review",
+      why: r.merge?.why ?? (r.attempt.result === "done"
+        ? "Finished without a PR. Check the result, then mark it as done."
+        : "Its run opened a pull request. Merge it, and the issue is done."),
+    };
     case "failed": return { state: "failed", why: "Its run failed. Run it again when you're ready." };
   }
   if (!i.complete) return { state: "unapproved", why: "GitHub returned only part of this issue." };
@@ -107,7 +123,6 @@ export function statusOf(i: QueueIssue, r: IssueRecord | undefined, userLogin: s
   if (approval !== "approved") {
     return { state: "unapproved", why: approval === "draft" ? "Not approved yet." : "Changed since you approved it." };
   }
-  if (!(i.estimate > 0)) return { state: "unapproved", why: "It has no estimate." };
   const open = i.blockedBy.filter((d) => !d.closed && !merged(d.ref)).map((d) => d.ref);
   if (open.length) return { state: "waiting", why: `Waiting for ${open.join(", ")}.` };
   const odd = i.blockedBy.find((d) => !merged(d.ref) && !isDone(d.closed, userLogin));
@@ -141,18 +156,14 @@ export interface PlanQueue {
 }
 
 /**
- * The one issue to start next, or undefined. There is one scheduled run at a
- * time across all plans. Whether it fits is checked afterwards; if it doesn't,
- * nothing else starts instead, or small issues could hold up a big one forever.
- * `skip` is for issues that could never start, so waiting for them is no use.
+ * The issue to start next, or undefined: the first ready one, by priority,
+ * then queue order, then place. Queues are plans and standalone issues. How
+ * many runs may be going at once is checked by the caller.
  */
-export function pickNext(
-  plans: PlanQueue[], userLogin: string, skip: (i: QueueIssue) => boolean = () => false, merged: Merged = () => false,
-): { plan: string; issue: QueueIssue } | undefined {
-  const active = plans.some((p) => Object.values(p.records).some((r) => r.attempt?.outcome === "starting" || r.attempt?.outcome === "running"));
-  if (active || !userLogin) return undefined;
+export function pickNext(plans: PlanQueue[], userLogin: string, merged: Merged = () => false): { plan: string; issue: QueueIssue } | undefined {
+  if (!userLogin) return undefined;
   const ready = plans.flatMap((p, order) => (!p.running || !p.available ? [] : p.issues
-    .filter((i) => statusOf(i, p.records[i.ref], userLogin, merged).state === "ready" && !skip(i))
+    .filter((i) => statusOf(i, p.records[i.ref], userLogin, merged).state === "ready")
     .map((issue) => ({ plan: p.id, order, issue }))));
   ready.sort((a, b) => a.issue.priority.localeCompare(b.issue.priority) || a.order - b.order
     || a.issue.position - b.issue.position || a.issue.ref.localeCompare(b.issue.ref));

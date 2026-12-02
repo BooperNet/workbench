@@ -10,7 +10,7 @@ import { ACTIONS_APP_ID, checkResult, MergeGitHub, type CheckResult, type MergeC
 import { MAX_UNRELEASED, Merger, type MergeConfig } from "../src/server/merger.ts";
 import type { PlanData, PlanIssueData } from "../src/server/plan-github.ts";
 import { Plans, type PlanDeps, type RunInfo } from "../src/server/plans.ts";
-import { contentHash, contentOf, statusOf, type Closed } from "../src/server/schedule.ts";
+import { attemptHashes, contentHash, contentOf, statusOf, type Closed } from "../src/server/schedule.ts";
 
 const T0 = Date.parse("2026-12-01T12:00:00Z");
 const ME = "bjornarfl", BOT = "merge[bot]", AGENT = "agent[bot]", A = "O/r#1", B = "O/r#2";
@@ -19,7 +19,7 @@ const HEAD = sha("a"), MAIN = sha("b"), UPDATED = sha("c"), EVIL = sha("e"), DON
 
 const issue = (n: number, over: Partial<PlanIssueData> = {}): PlanIssueData => ({
   ref: `O/r#${n}`, id: `I_${n}`, databaseId: n, repo: "O/r", number: n, title: `T${n}`, body: "B", blockedBy: [], complete: true,
-  priority: "P1", estimate: 5000, position: n, author: ME, created: "", ...over,
+  priority: "P1", position: n, author: ME, created: "", ...over,
 });
 
 function world() {
@@ -40,7 +40,7 @@ function world() {
     audit: () => undefined, reading: () => ({ at: new Date(w.now).toISOString(), status: "allowed", windows: { five_hour: win, seven_day: win } }),
     github: { readPlan: async (id): Promise<PlanData> => structuredClone({
       parent: { id, repo: "O/r", number: 100, title: "Plan", body: "", open: true }, project: { id: "P", number: 1, title: "", url: "" }, issues: w.issues, itemOrder: [],
-    }) },
+    }), readIssue: async () => { throw new Error("no standalone issues here"); } },
     start: async (i) => {
       const id = `run-${w.runs.length + 1}`;
       w.runs.push({ id, plan: i.plan, repo: i.repo, issue: i.number, started: new Date(w.now).toISOString(), status: "running", outputTokens: 0, rounds: 1 });
@@ -93,7 +93,7 @@ async function review() {
   let { plans, merger } = make();
   const id = plans.add({
     parent: { id: "I_100", repo: "O/r", number: 100 }, projectId: "P", workbench: "wb", setup: { grants: [], hosts: [], credentials: [] },
-    fields: { priority: { id: "p", options: { P0: "a", P1: "b", P2: "c" } }, estimate: { id: "e" } },
+    fields: { priority: { id: "p", options: { P0: "a", P1: "b", P2: "c" } } },
   }).id;
   for (const i of w.issues) await plans.approve(id, i.ref, contentHash(contentOf(i)));
   plans.setScheduler(id, "running");
@@ -340,6 +340,34 @@ describe("sending back", () => {
     expect(s.w.sent).toHaveLength(2);
     expect(s.state()).toMatchObject({ needsUser: true, why: expect.stringContaining("after 2 tries") });
     expect(s.w.merges).toEqual([]);
+  });
+
+  it("sends back only while fewer runs than allowed are going", async () => {
+    const s = await review();
+    s.w.checks[HEAD] = "failure";
+    s.plans.setQuota({ ...s.plans.quota(), maxRuns: 1 });
+    const other = s.plans.add({
+      parent: { id: "I_200", repo: "O/r", number: 200 }, projectId: "P", workbench: "wb2", setup: { grants: [], hosts: [], credentials: [] },
+      fields: { priority: { id: "p", options: { P0: "a", P1: "b", P2: "c" } } },
+    }).id;
+    await s.plans.approve(other, B, contentHash(contentOf(s.w.issues[1]!)));
+    await s.plans.runNow(other, B);
+    await s.round();
+    expect(s.w.sent).toEqual([]);
+    expect(s.state()?.why).toContain("fewer runs");
+    s.w.runs[1]!.status = "failed";
+    await s.round();
+    expect(s.w.sent).toHaveLength(1);
+  });
+
+  it("merges a run that started before estimates were removed", async () => {
+    const s = await review();
+    const c = { ...contentOf(s.w.issues[0]!), estimate: 5000 };
+    const [, old] = attemptHashes(c);
+    (s.plans as unknown as { update(f: (x: { plans: { records: Record<string, { approved: { content: object }; attempt: { content: string } }> }[] }) => void): void })
+      .update((x) => { const r = x.plans[0]!.records[A]!; r.approved.content = c; r.attempt.content = old!; });
+    await s.round();
+    expect(s.w.merges).toEqual([`7 ${HEAD}`]);
   });
 
   it("merges after the agent fixes it", async () => {

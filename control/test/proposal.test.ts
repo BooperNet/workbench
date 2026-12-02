@@ -19,7 +19,7 @@ const ready = (p = view()) => {
 };
 
 const issue = (key: string, dependsOn: string[] = [], extra: Partial<DraftIssue> = {}): DraftIssue =>
-  ({ key, title: key, body: `body ${key}`, repo: "r/x", priority: "P1", estimate: 10, dependsOn, phase: "", ...extra });
+  ({ key, title: key, body: `body ${key}`, repo: "r/x", priority: "P1", dependsOn, phase: "", ...extra });
 
 describe("issues", () => {
   it("groups by phase in order, issues without one last", () => {
@@ -32,11 +32,10 @@ describe("issues", () => {
     expect(out.map((i) => [i.key, i.dependsOn])).toEqual([["b", []], ["c", ["b"]]]);
   });
 
-  it("merging adds text and estimate and moves dependents", () => {
-    const out = mergeIssue([issue("a", [], { estimate: 5 }), issue("b", ["a"], { estimate: 7 }), issue("c", ["a"]), issue("d", ["c", "b"])], "a", "b");
+  it("merging adds text and moves dependents", () => {
+    const out = mergeIssue([issue("a"), issue("b", ["a"]), issue("c", ["a"]), issue("d", ["c", "b"])], "a", "b");
     expect(out.map((i) => i.key)).toEqual(["b", "c", "d"]);
     const b = out[0]!;
-    expect(b.estimate).toBe(12);
     expect(b.body).toContain("body b");
     expect(b.body).toContain("body a");
     expect(b.dependsOn).toEqual([]);
@@ -123,7 +122,7 @@ describe("revisions", () => {
     b.title = "Settings page with themes";
     b.issues[0]!.body += " Also high contrast.";
     b.issues.pop();
-    b.issues.push({ key: "e", title: "Docs", body: "Write docs", repo: "BooperNet/docs", priority: "P2", estimateTokens: 5000, dependsOn: [], phase: "Page" });
+    b.issues.push({ key: "e", title: "Docs", body: "Write docs", repo: "BooperNet/docs", priority: "P2", dependsOn: [], phase: "Page" });
     b.workbench = { ...b.workbench, logOnly: true };
     b.needs.hosts = [];
     const labels = diffRevisions(a, b).map((c) => `${c.kind}: ${c.label}`);
@@ -168,15 +167,14 @@ describe("before Create", () => {
     expect(problems(p, d, ctx).some((x) => x.includes("sentry-write"))).toBe(false);
   });
 
-  it("checks titles, estimates, repos, dependencies and loops", () => {
+  it("checks titles, repos, dependencies and loops, but asks for no estimate", () => {
     const { p, d } = ready();
     d.issues[0]!.title = " ";
-    d.issues[1]!.estimate = 0;
     d.issues[2]!.dependsOn = ["zzz"];
     d.issues[0]!.dependsOn = ["b"];
     const out = problems(p, d, ctx).join("\n");
     expect(out).toContain("Give issue a a title");
-    expect(out).toContain("an estimate");
+    expect(out).not.toContain("estimate");
     expect(out).toContain("zzz, which isn't in the plan");
     expect(out).toContain("loop");
   });

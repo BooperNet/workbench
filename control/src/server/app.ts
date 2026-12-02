@@ -5,6 +5,7 @@ import { z } from "zod";
 import type { BrowserAuthenticator } from "./auth.ts";
 import type { Config } from "./config.ts";
 import { PRIORITIES } from "./plan-github.ts";
+import { MAX_RUNS_LIMIT } from "./schedule.ts";
 import { Control, CRED_RE, NAME_RE, REPO_RE } from "./control.ts";
 import { CommandError } from "./exec.ts";
 
@@ -43,7 +44,9 @@ const ref = z.string().max(160).regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+#[1-9][0-9
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
 const title = z.string().min(1).max(256);
 const text = z.string().max(65_536); // GitHub's limit
-const queue = { blockedBy: z.array(ref).max(50), estimate: z.number().int().min(1).max(10_000_000), priority: z.enum(PRIORITIES) };
+const queue = { blockedBy: z.array(ref).max(50), priority: z.enum(PRIORITIES) };
+/** A plan (pl-…) or a standalone issue (si-…). */
+const queueId = z.string().regex(/^(pl|si)-[0-9a-f]{8}$/);
 const windows = z.object({ five_hour: z.number(), seven_day: z.number() }).strict();
 
 const PlanBodies = {
@@ -55,7 +58,7 @@ const PlanBodies = {
   edit: z.object({ title, body: text, hash }).strict(),
   link: z.object({ workbench: z.string().regex(NAME_RE) }).strict(),
   scheduler: z.object({ scheduler: z.enum(["running", "paused"]) }).strict(),
-  quota: z.object({ reservePct: windows, tokensPerPct: windows }).strict(),
+  quota: z.object({ reservePct: windows, maxRuns: z.number().int().min(1).max(MAX_RUNS_LIMIT) }).strict(),
   newIssue: z.object({ repo: z.string().regex(REPO_RE), title, body: text, ...queue }).strict(),
   editIssue: z.object({ ref, hash, title, body: text, ...queue }).strict(),
   version: z.object({ ref, hash }).strict(),
@@ -63,6 +66,15 @@ const PlanBodies = {
   move: z.object({ ref, dir: z.enum(["up", "down"]) }).strict(),
   run: z.object({ ref }).strict(),
   add: z.object({ ref, hash, plan: z.string().max(20), ...queue }).strict(),
+  close: z.object({ ref, hash, reason: z.enum(["completed", "not_planned"]) }).strict(),
+  transfer: z.object({
+    ref, hash,
+    to: z.union([
+      z.object({ plan: queueId, priority: z.enum(PRIORITIES) }).strict(),
+      z.object({ workbench: z.string().regex(NAME_RE), priority: z.enum(PRIORITIES) }).strict(),
+    ]),
+  }).strict(),
+  standalone: z.object({ ref, hash, workbench: z.string().regex(NAME_RE), priority: z.enum(PRIORITIES) }).strict(),
 };
 
 const pid = z.string().regex(/^pp-[0-9a-f]{8}$/);
@@ -75,7 +87,7 @@ const PlannerBodies = {
     project: z.union([z.object({ id: z.string().min(1).max(100) }).strict(), z.object({ title: z.string().max(256) }).strict()]),
     issues: z.array(z.object({
       key: z.string().min(1).max(40), title, body: text, repo: z.string().regex(REPO_RE),
-      priority: z.enum(PRIORITIES), estimate: z.number().int().min(1).max(10 ** 10), dependsOn: z.array(z.string().max(40)).max(40),
+      priority: z.enum(PRIORITIES), dependsOn: z.array(z.string().max(40)).max(40),
     }).strict()).min(1).max(40),
     setup: spec.extend({ variables: z.array(variable).max(30).default([]), logOnly: z.boolean().default(false) }),
     workbench: z.object({ name: z.string().regex(NAME_RE), create: z.boolean() }).strict(),
@@ -322,6 +334,22 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
     return { ok: true };
   });
   app.post("/api/plans/:id/issues/run", async (req) => ops.runNow(params(req).id!, p(PlanBodies.run, req.body).ref));
+  app.post("/api/plans/:id/issues/close", async (req) => {
+    const b = p(PlanBodies.close, req.body);
+    await ops.closeIssue(req.userEmail, params(req).id!, b.ref, b.hash, b.reason);
+    void control.schedule();
+    return { ok: true };
+  });
+  app.post("/api/plans/:id/issues/transfer", async (req) => {
+    const b = p(PlanBodies.transfer, req.body);
+    return { id: await ops.moveIssue(req.userEmail, params(req).id!, b.ref, b.hash, b.to) };
+  });
+  app.post("/api/standalone", async (req) => {
+    const b = p(PlanBodies.standalone, req.body);
+    const id = await ops.addStandalone(b.ref, b.hash, b.workbench, b.priority);
+    void control.schedule();
+    return { id };
+  });
   app.post("/api/unplanned/add", async (req) => {
     const b = p(PlanBodies.add, req.body);
     await ops.triageAdd(req.userEmail, b.ref, b.plan, b.hash, b);

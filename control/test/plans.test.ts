@@ -12,15 +12,19 @@ const A = "O/r#1", B = "O/r#2";
 
 const issue = (n: number, over: Partial<PlanIssueData> = {}): PlanIssueData => ({
   ref: `O/r#${n}`, id: `I_${n}`, databaseId: n, repo: "O/r", number: n, title: `T${n}`, body: "B", blockedBy: [], complete: true,
-  priority: "P1", estimate: 5000, position: n, author: ME, created: "", ...over,
+  priority: "P1", position: n, author: ME, created: "", ...over,
 });
 
 function setup(dir = mkdtempSync(join(tmpdir(), "wbs-"))) {
   const w = {
-    dir, now: T0, issues: [issue(1), issue(2)], open: true, readError: "", reads: 0,
+    dir, now: T0, issues: [issue(1), issue(2)], single: issue(5), open: true, readError: "", reads: 0,
+    /** Workbench of each run, by run ID. */
+    benches: {} as Record<string, string>,
     runs: [] as RunInfo[], available: true, started: [] as StartInput[], startError: "", audit: [] as string[],
     used: 0.1, readAt: T0 as number | undefined, checks: 0, checkError: "",
     onRead: undefined as (() => void) | undefined, onStart: undefined as (() => void) | undefined,
+    /** Issues of other plans, by parent ID. */
+    other: {} as Record<string, PlanIssueData[]>,
   };
   const deps: PlanDeps = {
     userLogin: ME,
@@ -29,19 +33,26 @@ function setup(dir = mkdtempSync(join(tmpdir(), "wbs-"))) {
         w.reads++;
         w.onRead?.();
         if (w.readError) throw new Error(w.readError);
+        const parent = id === "I_100" ? 100 : Number(id.slice(2));
         return structuredClone({
-          parent: { id, repo: "O/r", number: 100, title: "Plan", body: "", open: w.open },
-          project: { id: "PVT", number: 1, title: "Board", url: "" }, issues: w.issues, itemOrder: [],
+          parent: { id, repo: "O/r", number: parent, title: `Plan ${parent}`, body: "", open: w.open },
+          project: { id: "PVT", number: 1, title: "Board", url: "" }, issues: w.other[id] ?? w.issues, itemOrder: [],
         });
+      },
+      readIssue: async (_id, priority) => {
+        if (w.readError) throw new Error(w.readError);
+        return structuredClone({ ...w.single, priority, position: 0 });
       },
     },
     runs: () => w.runs,
-    available: async () => w.available,
+    // Like the control plane's: a workbench with a run going takes no other.
+    available: async (name) => w.available && !w.runs.some((r) => w.benches[r.id] === name && (r.status === "running" || r.status === "queued")),
     start: async (input) => {
       w.started.push(input);
       w.onStart?.();
       if (w.startError) throw new Error(w.startError);
       const id = `run-${w.started.length}`;
+      w.benches[id] = input.workbench;
       w.runs.push({ id, plan: input.plan, repo: input.repo, issue: input.number, started: new Date(w.now).toISOString(), status: "running", outputTokens: 0, rounds: 1 });
       return { id };
     },
@@ -63,7 +74,7 @@ function setup(dir = mkdtempSync(join(tmpdir(), "wbs-"))) {
 
 const NEW = {
   parent: { id: "I_100", repo: "O/r", number: 100 }, projectId: "PVT", workbench: "wb",
-  fields: { priority: { id: "p", options: { P0: "a", P1: "b", P2: "c" } }, estimate: { id: "e" } },
+  fields: { priority: { id: "p", options: { P0: "a", P1: "b", P2: "c" } } },
   setup: { grants: [], hosts: [], credentials: [] },
 };
 const hash = (i: PlanIssueData) => contentHash(contentOf(i));
@@ -88,7 +99,7 @@ describe("approving", () => {
     await expect(plans.approve(id, A, seen)).rejects.toMatchObject({ status: 409 });
     w.issues[0]!.complete = false;
     await expect(plans.approve(id, A, hash(w.issues[0]!))).rejects.toThrow("only part");
-    await expect(plans.approve(id, "O/r#99", seen)).rejects.toThrow("isn't in this plan");
+    await expect(plans.approve(id, "O/r#99", seen)).rejects.toThrow("isn't in this queue");
     expect(plans.get(id).records).toEqual({});
   });
 });
@@ -120,14 +131,17 @@ describe("scheduling", () => {
     const { w, plans, id, outcome, end } = await ready(A, B);
     await plans.schedule();
     await plans.schedule();
-    expect(w.started).toEqual([{ plan: id, workbench: "wb", repo: "O/r", number: 1, estimate: 5000, startedBy: "scheduler",
-      content: { title: "T1", body: "B", blockedBy: [], estimate: 5000 } }]);
+    expect(w.started).toEqual([{ plan: id, workbench: "wb", repo: "O/r", number: 1, startedBy: "scheduler",
+      content: { title: "T1", body: "B", blockedBy: [] } }]);
     expect(outcome(A)).toBe("running");
     end("pr-opened");
     await plans.schedule();
     expect(outcome(A)).toBe("review");
+    expect(plans.get(id).records[A]!.attempt!.result).toBe("pr");
     expect(w.started.map((s) => s.number)).toEqual([1, 2]);
     end("done");
+    plans.sync();
+    expect(plans.get(id).records[B]!.attempt).toMatchObject({ outcome: "review", result: "done" });
     for (let i = 0; i < 3; i++) await plans.schedule();
     expect(w.started).toHaveLength(2); // never again by itself
   });
@@ -160,7 +174,7 @@ describe("scheduling", () => {
   });
 
   it("reads the plan again just before starting, and stops if anything changed", async () => {
-    for (const change of [{ body: "Edited" }, { closed: { reason: "COMPLETED", by: ME } }, { estimate: 9000 }, { blockedBy: [{ ref: "O/r#9" }] }]) {
+    for (const change of [{ body: "Edited" }, { closed: { reason: "COMPLETED", by: ME } }, { blockedBy: [{ ref: "O/r#9" }] }]) {
       const { w, plans, id, outcome } = await ready(A);
       await plans.read(id); // what it picks from
       w.onRead = () => Object.assign(w.issues[0]!, change);
@@ -264,7 +278,8 @@ describe("crashes", () => {
     plans.add(NEW);
     const file = join(w.dir, "plans.json");
     expect(statSync(file).mode & 0o777).toBe(0o600);
-    for (const bad of ["{broken", "{}", "null", '{"version":2,"plans":[],"history":[],"quota":{}}']) {
+    for (const bad of ["{broken", "{}", "null", '{"version":2,"plans":[],"history":[],"quota":{}}',
+      '{"version":1,"plans":[],"quota":{},"standalone":[{"id":"pl-00000000","issue":{"id":"I"},"records":{}}]}']) {
       writeFileSync(file, bad);
       expect(() => new Plans(w.dir, deps), bad).toThrow("can't be read");
       expect(readFileSync(file, "utf8")).toBe(bad);
@@ -299,58 +314,22 @@ describe("usage", () => {
     expect(w.checks).toBe(2);
   });
 
-  it("stops when there isn't enough left, and checks at most hourly until the reset", async () => {
+  it("stops once usage is into the reserve, and checks at most hourly until the reset", async () => {
     const { w, plans } = await ready(A, B);
-    w.used = 0.69;
+    w.used = 0.7;
     for (let t = 0; t < 180; t++) { await plans.schedule(); w.now += 60_000; }
     expect(w.started).toEqual([]);
     expect(w.checks).toBeLessThanOrEqual(3);
     expect(w.checks).toBeGreaterThan(0);
   });
 
-  it("lets a run go over its estimate, then pauses the plan", async () => {
-    const { w, plans, id, outcome, end } = await ready(A, B);
+  it("lets a run go on into the reserve: only new starts wait", async () => {
+    const { w, plans, id, outcome } = await ready(A);
     await plans.schedule();
-    end("pr-opened", 5001);
-    await plans.schedule();
-    expect(outcome(A)).toBe("review");
-    expect(plans.get(id)).toMatchObject({ scheduler: "paused", note: expect.stringContaining("5001") });
-    expect(w.started).toHaveLength(1);
-    expect(w.audit).toContain("scheduler: paused plan Plan");
-    // Turning it back on is the user's decision; the same run doesn't pause it again.
-    plans.setScheduler(id, "running");
-    await plans.schedule();
-    expect(w.started).toHaveLength(2);
-  });
-
-  it("counts a run that was sent back once, and pauses for it once", async () => {
-    const { w, plans, id, end } = await ready(A);
-    const history = () => JSON.parse(readFileSync(join(w.dir, "plans.json"), "utf8")).history;
-    await plans.schedule();
-    end("pr-opened", 6000);
-    await plans.schedule();
-    expect(plans.get(id).scheduler).toBe("paused");
-    plans.setScheduler(id, "running");
-    end("running", 6000);
-    await plans.schedule();
-    end("pr-opened", 7000);
-    await plans.schedule();
-    expect(history()).toEqual([{ estimate: 5000, actual: 6000 }]);
-    expect(plans.get(id)).toMatchObject({ scheduler: "running", records: { [A]: { attempt: { actual: 7000 } } } });
-  });
-
-  it("isn't held up, or made to check usage, by an issue that can never fit", async () => {
-    const s = setup();
-    s.w.issues[0]!.estimate = 150_000;
-    const { id } = s.plans.add(NEW);
-    await s.plans.approve(id, A, hash(s.w.issues[0]!));
-    s.plans.setScheduler(id, "running");
-    s.w.readAt = undefined;
-    await s.plans.schedule();
-    expect([s.w.checks, s.w.started.length]).toEqual([0, 0]);
-    await s.plans.approve(id, B, hash(s.w.issues[1]!));
-    await s.plans.schedule();
-    expect(s.w.started.map((x) => x.number)).toEqual([2]);
+    w.used = 0.95;
+    plans.sync();
+    expect(outcome(A)).toBe("running");
+    expect(plans.get(id).scheduler).toBe("running");
   });
 
   it("validates settings", () => {
@@ -358,8 +337,25 @@ describe("usage", () => {
     for (const bad of [-1, 101, Number.NaN]) {
       expect(() => plans.setQuota({ ...DEFAULT_QUOTA, reservePct: { five_hour: bad, seven_day: 20 } })).toThrow("reserve");
     }
-    expect(() => plans.setQuota({ ...DEFAULT_QUOTA, tokensPerPct: { five_hour: 0, seven_day: 1 } })).toThrow("tokens");
+    for (const maxRuns of [0, 11, 1.5, Number.NaN]) expect(() => plans.setQuota({ ...DEFAULT_QUOTA, maxRuns })).toThrow("runs at once");
     expect(plans.quota()).toEqual(DEFAULT_QUOTA);
+    plans.setQuota({ reservePct: { five_hour: 10, seven_day: 5 }, maxRuns: 3 });
+    expect(plans.quota()).toEqual({ reservePct: { five_hour: 10, seven_day: 5 }, maxRuns: 3 });
+  });
+
+  it("reads a plans.json saved with estimates, and drops what it no longer uses", () => {
+    const { w, deps } = setup();
+    const file = join(w.dir, "plans.json");
+    writeFileSync(file, JSON.stringify({
+      version: 1, quota: { reservePct: { five_hour: 40, seven_day: 10 }, tokensPerPct: { five_hour: 2000, seven_day: 10_000 } },
+      plans: [], history: [{ estimate: 1, actual: 2 }],
+    }));
+    const plans = new Plans(w.dir, deps);
+    expect(plans.quota()).toEqual({ reservePct: { five_hour: 40, seven_day: 10 }, maxRuns: 2 });
+    plans.add(NEW);
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+    expect(saved.history).toBeUndefined();
+    expect(saved.quota).toEqual({ reservePct: { five_hour: 40, seven_day: 10 }, maxRuns: 2 });
   });
 });
 
@@ -380,7 +376,7 @@ describe("run now", () => {
     w.issues[0]!.body = "Edited since";
     await plans.runNow(id, A);
     expect(w.started[0]).toMatchObject({ startedBy: "user", content: { body: "B" } });
-    await expect(plans.runNow(id, A)).rejects.toThrow("already in progress");
+    await expect(plans.runNow(id, A)).rejects.toThrow("already running");
     end("blocked");
     await expect(plans.runNow(id, A)).rejects.toThrow("waiting for you");
     end("failed");
@@ -418,7 +414,7 @@ describe("removing and moving", () => {
       // Also after a restart, with the issue's name in other letter case.
       const again = new Plans(w.dir, deps);
       const third = again.add({ ...second, parent: { ...NEW.parent, id: "I_300" }, workbench: "" }).id;
-      again.saveApproved(third, "o/R#1", { title: "", body: "", blockedBy: [], estimate: 1 });
+      again.saveApproved(third, "o/R#1", { title: "", body: "", blockedBy: [] });
       expect(again.get(third).records["o/R#1"]!.attempt!.outcome).toBe("review");
     }
   });
@@ -437,10 +433,10 @@ describe("removing and moving", () => {
 
   it("lets an issue that left its plan be run on its own", async () => {
     const { w, plans, id } = await ready(A);
-    expect(plans.planOf("o/R", 1)?.id).toBe(id);
+    expect(plans.queueOf("o/R", 1)?.id).toBe(id);
     w.issues.shift();
     await plans.read(id);
-    expect(plans.planOf("O/r", 1)).toBeUndefined();
+    expect(plans.queueOf("O/r", 1)).toBeUndefined();
   });
 });
 
@@ -456,5 +452,137 @@ describe("links", () => {
     expect(() => plans.setScheduler(b.id, "running")).toThrow("link a headless workbench");
     plans.link(a.id, "wb");
     expect(a.id).toMatch(/^pl-[0-9a-f]{8}$/);
+  });
+});
+
+describe("several runs at once", () => {
+  /** Plans with their own workbenches and one approved issue each. */
+  async function many(n: number) {
+    const s = setup();
+    const ids: string[] = [];
+    for (let k = 0; k < n; k++) {
+      const parent = `I_${200 + k}`;
+      s.w.other[parent] = [issue(10 + k)];
+      const id = s.plans.add({ ...NEW, parent: { ...NEW.parent, id: parent, number: 200 + k }, workbench: `wb${k}` }).id;
+      await s.plans.approve(id, `O/r#${10 + k}`, hash(issue(10 + k)));
+      s.plans.setScheduler(id, "running");
+      ids.push(id);
+    }
+    return { ...s, ids };
+  }
+
+  it("starts up to the limit across plans, one per round, then waits for one to end", async () => {
+    const { w, plans } = await many(3);
+    for (let i = 0; i < 5; i++) await plans.schedule();
+    expect(w.started.map((x) => x.workbench)).toEqual(["wb0", "wb1"]);
+    expect(plans.inProgress()).toBe(2);
+    expect(plans.atCapacity()).toBe(true);
+    expect(plans.holding).toContain("2 of 2 runs are going");
+    w.runs[0]!.status = "blocked"; // waiting for the user: it doesn't count
+    await plans.schedule();
+    expect(w.started.map((x) => x.workbench)).toEqual(["wb0", "wb1", "wb2"]);
+  });
+
+  it("follows the setting", async () => {
+    const { w, plans } = await many(3);
+    plans.setQuota({ ...DEFAULT_QUOTA, maxRuns: 1 });
+    for (let i = 0; i < 3; i++) await plans.schedule();
+    expect(w.started).toHaveLength(1);
+    plans.setQuota({ ...DEFAULT_QUOTA, maxRuns: 3 });
+    for (let i = 0; i < 3; i++) await plans.schedule();
+    expect(w.started).toHaveLength(3);
+  });
+
+  it("runs one issue at a time in a workbench, also with Run now", async () => {
+    const { w, plans, id } = await ready(A, B);
+    await plans.schedule();
+    await expect(plans.runNow(id, B)).rejects.toThrow("busy");
+    expect(w.started).toHaveLength(1);
+  });
+
+  it("lets Run now go over the limit: only the scheduler waits", async () => {
+    const { w, plans, ids } = await many(3);
+    plans.setQuota({ ...DEFAULT_QUOTA, maxRuns: 1 });
+    await plans.schedule();
+    await plans.runNow(ids[2]!, "O/r#12");
+    expect(w.started.map((x) => x.startedBy)).toEqual(["scheduler", "user"]);
+  });
+});
+
+describe("standalone issues", () => {
+  const S = "O/r#5";
+  const single = (s: ReturnType<typeof setup>, workbench = "solo") =>
+    s.plans.addSingle({ issue: { id: "I_5", repo: "O/r", number: 5 }, workbench, priority: "P1" }, contentOf(s.w.single));
+
+  it("run in the workbench the user picked, with the approved text, as their own queue", async () => {
+    const s = setup();
+    const q = single(s);
+    expect(q.id).toMatch(/^si-[0-9a-f]{8}$/);
+    await s.plans.schedule();
+    expect(s.w.started).toEqual([{ plan: q.id, workbench: "solo", repo: "O/r", number: 5, startedBy: "scheduler", content: { title: "T5", body: "B", blockedBy: [] } }]);
+    s.w.runs[0]!.status = "done";
+    s.plans.sync();
+    expect(s.plans.single(q.id).records[S]!.attempt).toMatchObject({ outcome: "review", result: "done" });
+    for (let i = 0; i < 3; i++) await s.plans.schedule();
+    expect(s.w.started).toHaveLength(1); // never again by itself
+  });
+
+  it("wait for their dependencies, an edit to be approved, or the hold to end", async () => {
+    for (const [change, hold] of [[{ blockedBy: [{ ref: "O/r#9" }] }, false], [{ body: "Edited" }, false], [{}, true]] as const) {
+      const s = setup();
+      const q = single(s);
+      Object.assign(s.w.single, change);
+      if (hold) s.plans.setScheduler(q.id, "paused");
+      await s.plans.schedule();
+      expect(s.w.started, JSON.stringify(change)).toEqual([]);
+    }
+  });
+
+  it("share a plan's workbench, one run at a time", async () => {
+    const { w, plans } = await ready(A);
+    const q = single({ w, plans } as ReturnType<typeof setup>, "wb");
+    await plans.schedule();
+    await plans.schedule();
+    expect(w.started.map((x) => x.plan)).toHaveLength(1);
+    w.runs[0]!.status = "pr-opened";
+    await plans.schedule();
+    expect(w.started.map((x) => x.number)).toEqual([1, 5]);
+    expect(w.started[1]!.plan).toBe(q.id);
+  });
+
+  it("can't be in a plan or queued twice, and keep their last attempt when taken out", async () => {
+    const s = setup();
+    const id = s.plans.add(NEW).id;
+    await s.plans.read(id);
+    expect(() => s.plans.addSingle({ issue: { id: "I_1", repo: "O/r", number: 1 }, workbench: "solo", priority: "P1" })).toThrow("in a plan");
+    const q = single(s);
+    expect(() => single(s)).toThrow("already a standalone issue");
+    await s.plans.schedule();
+    expect(() => s.plans.removeSingle(q.id)).toThrow("hasn't ended");
+    s.w.runs[0]!.status = "pr-opened";
+    s.plans.removeSingle(q.id);
+    expect(s.plans.singles()).toEqual([]);
+    // Queued again later: it isn't run again unasked.
+    const again = single(s);
+    expect(again.records[S]!.attempt).toMatchObject({ outcome: "review", runId: "run-1" });
+    await s.plans.schedule();
+    expect(s.w.started).toHaveLength(1);
+  });
+
+  it("go on hold when their workbench is destroyed", () => {
+    const s = setup();
+    const q = single(s);
+    s.plans.workbenchGone("solo");
+    expect(s.plans.single(q.id)).toMatchObject({ scheduler: "paused", note: expect.stringContaining("solo no longer exists") });
+  });
+
+  it("start unapproved when moved without an approval", async () => {
+    const s = setup();
+    const q = s.plans.addSingle({ issue: { id: "I_5", repo: "O/r", number: 5 }, workbench: "solo", priority: "P2" });
+    await s.plans.schedule();
+    expect(s.w.started).toEqual([]);
+    await s.plans.approve(q.id, S, hash(s.w.single));
+    await s.plans.schedule();
+    expect(s.w.started).toHaveLength(1);
   });
 });

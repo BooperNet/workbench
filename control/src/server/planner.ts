@@ -32,7 +32,7 @@ export interface ProposalView {
 }
 
 export interface AcceptIssue {
-  key: string; title: string; body: string; repo: string; priority: Priority; estimate: number; dependsOn: string[];
+  key: string; title: string; body: string; repo: string; priority: Priority; dependsOn: string[];
 }
 
 export interface AcceptCredential {
@@ -221,7 +221,7 @@ export class Planner {
       }
       if (!rec.itemId) { rec.itemId = await github.addItem(email, project.id, issue.id); save(); }
       if (!rec.fields) {
-        await github.setFields(email, project.id, rec.itemId, project.fields, { priority: want.priority, estimate: want.estimate });
+        await github.setFields(email, project.id, rec.itemId, project.fields, { priority: want.priority });
         rec.fields = true; save();
       }
       if (!rec.sub) { await github.addSubIssue(email, parent, issue.databaseId); rec.sub = true; save(); }
@@ -245,7 +245,7 @@ export class Planner {
       const ref = (m: MadeIssue) => `${m.repo}#${m.number}`;
       plans.saveApproved(planId, ref(rec.issue!), {
         title: want.title.trim(), body: withMarker(want.body, pid, key),
-        blockedBy: want.dependsOn.map((k) => ref(st!.issues[k]!.issue!)), estimate: want.estimate,
+        blockedBy: want.dependsOn.map((k) => ref(st!.issues[k]!.issue!)),
       });
       rec.approved = true; save();
     }
@@ -316,7 +316,6 @@ export class Planner {
       if (keys.has(i.key)) throw new CommandError(`issue key ${i.key} is used twice`);
       keys.add(i.key);
       if (!i.title.trim()) throw new CommandError(`give issue ${i.key} a title`);
-      if (!Number.isInteger(i.estimate) || i.estimate < 1) throw new CommandError(`give issue ${i.key} an estimate`);
       if (!PRIORITIES.includes(i.priority)) throw new CommandError(`issue ${i.key}: priority must be P0, P1 or P2`);
       if (!managed.includes(i.repo.toLowerCase())) throw new CommandError(`${i.repo} is not a managed repository`, 403);
       if (!granted.has(i.repo.toLowerCase())) throw new CommandError(`${i.repo} isn't in the plan's setup`);

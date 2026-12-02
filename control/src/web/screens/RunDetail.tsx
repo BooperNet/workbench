@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Run, RunEvent } from "../../shared/types";
 import { RunPill } from "../components/status";
-import { Card, Empty, Icon, KeyVal, Meter, Section, Untrusted } from "../components/ui";
+import { Card, Empty, Icon, KeyVal, Section, Untrusted } from "../components/ui";
 import { clock, duration, relTime, runName, shortRepo, tokens } from "../format";
 import { href } from "../router";
 import { actions, isLive, useStore } from "../store";
@@ -61,8 +61,6 @@ export function RunDetail({ id }: { id: string }) {
   const events = useStore((s) => s.runEvents[id] ?? []);
   const [answer, setAnswer] = useState("");
   if (!run) return <div className="screen"><Empty>Run {id} not found.</Empty></div>;
-  const out = run.usage?.outputTokens ?? 0;
-  const est = run.estimate;
   const denied = events.filter((e) => e.type === "gateway" && e.action === "deny").length;
 
   return (
@@ -111,14 +109,6 @@ export function RunDetail({ id }: { id: string }) {
       )}
 
       <Section title="Usage">
-        {est ? (
-          <>
-            <Meter label={`${tokens(out)} of ${tokens(est)} estimated output tokens`} segments={[
-              { pct: Math.min(100, (out / est) * 100), tone: out > est ? "warn" : "info", label: "used" },
-            ]} />
-            <p className="small muted">{tokens(out)} of {tokens(est)} estimated output tokens{out > est && " — over the estimate"}</p>
-          </>
-        ) : <p className="small muted">No plan estimate (started by hand).</p>}
         <KeyVal items={[
           ["Turns", String(run.turns ?? "–")],
           ["Input / output", run.usage ? `${tokens(run.usage.inputTokens)} / ${tokens(run.usage.outputTokens)}` : "–"],

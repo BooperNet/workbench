@@ -69,7 +69,8 @@ export interface RawProposal {
 export interface ProposalContent {
   title: string;
   summary: string;
-  issues: { key: string; title: string; body: string; repo: string; priority: "P0" | "P1" | "P2"; estimateTokens: number; dependsOn: string[]; phase?: string }[];
+  /** estimateTokens: only in proposals made before estimates were removed. Never used. */
+  issues: { key: string; title: string; body: string; repo: string; priority: "P0" | "P1" | "P2"; estimateTokens?: number; dependsOn: string[]; phase?: string }[];
   workbench: Partial<WorkbenchSpec>;
   needs: {
     credentials: { name: string; description: string; hosts: string[]; scope: string; delivery: "injected" | "exposed"; reason: string }[];
@@ -142,7 +143,6 @@ interface RawRun {
   detail?: string;
   message?: string;
   plan?: string;
-  estimate?: number;
 }
 
 const RUN_STATUSES: RunStatus[] = ["queued", "running", "pr-opened", "blocked", "failed", "done", "stopped"];
@@ -174,7 +174,6 @@ export function toRun(r: RawRun): Run {
     pr: r.pr,
     detail: status === "pr-opened" ? undefined : r.detail,
     planId: r.plan,
-    estimate: r.estimate,
   };
 }
 

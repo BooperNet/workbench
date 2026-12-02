@@ -107,7 +107,7 @@ run approved issues in order, within your Claude usage limits (Phase 5).
   has no path to the control plane and needs no token: its gateway identifies
   it. Requests are validated and capped (10 pending, 50 a day).
 - **Plan proposals.** A planner agent hands back a structured proposal with
-  `propose_plan`: issues (key, priority, estimate, acyclic `dependsOn`), the
+  `propose_plan`: issues (key, priority, acyclic `dependsOn`), the
   workbench setup (grants, hosts, existing credentials, plain variables) and
   `needs` that don't exist yet (new credentials, hosts, manual steps). It is
   validated (unknown keys, cycles, unknown credential names and anything that

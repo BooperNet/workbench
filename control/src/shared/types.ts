@@ -192,8 +192,6 @@ export interface Run {
   model?: string;
   turns?: number;
   usage?: Usage;
-  /** Plan estimate for this issue, in output-token-equivalents. */
-  estimate?: number;
   pr?: string;
   detail?: string; // BLOCKED / FAILED text
   planId?: string;
@@ -333,13 +331,12 @@ export type PlanIssueState = "done" | "closed" | "running" | "ready" | "waiting"
 /**
  * The parts of an issue that define the work. Snapshotted on approval.
  * Title and body are GitHub's own (Markdown body, nothing parsed out of it);
- * dependencies are GitHub "blocked by" links; the estimate is a Project field.
+ * dependencies are GitHub "blocked by" links.
  */
 export interface IssueContent {
   title: string;
   body: string; // GitHub Markdown, as is
   blockedBy: IssueRef[];
-  estimate: number; // output-token-equivalents
 }
 
 /** Who did something to an issue. Agents are identified by the gateway. */
@@ -369,6 +366,8 @@ export interface PlanIssue extends IssueContent {
   priority: "P0" | "P1" | "P2";
   actual?: number;
   runId?: string;
+  /** How its last run ended, while it is in review: with a PR, or done without one. */
+  result?: "pr" | "done";
   pr?: string;
   origin: IssueActor;
   lastEdit?: IssueActor;
@@ -391,10 +390,26 @@ export interface UnplannedIssue {
   hash?: string;
 }
 
+/** An issue outside any plan, queued to run in a headless workbench you picked. */
+export interface StandaloneIssue {
+  /** "si-…". Used where a plan's ID goes, e.g. in issue links. */
+  id: string;
+  repo: string;
+  number: number;
+  workbench: string;
+  priority: "P0" | "P1" | "P2";
+  scheduler: "running" | "paused";
+  note?: string;
+  /** GitHub couldn't be read (live only). */
+  error?: string;
+  /** Missing until it has been read from GitHub. */
+  issue?: PlanIssue;
+}
+
 /**
  * A plan mirrors GitHub: a parent issue (its Markdown body describes the
  * plan) whose sub-issues are the plan's issues, plus a GitHub Project that
- * holds priority, estimate and order. The setup is control-plane data.
+ * holds priority and order. The setup is control-plane data.
  */
 export interface Plan {
   id: string;
@@ -423,8 +438,10 @@ export interface Plan {
 export interface ProjectInfo { id: string; number: number; title: string; url: string }
 
 export interface UsageSettings {
+  /** No new scheduled run starts once a window is this full. */
   reservePct: { five_hour: number; seven_day: number };
-  tokensPerPct: { five_hour: number; seven_day: number };
+  /** Scheduled runs going at once. Interactive sessions don't count. */
+  maxRuns: number;
 }
 
 export interface UsageWindow {
@@ -433,18 +450,18 @@ export interface UsageWindow {
   resetsAt: Iso;
   /** Share kept free for interactive work. */
   reservePct: number;
-  /** Next scheduled issue's estimate as a share of the window. */
-  nextEstimatePct: number;
 }
 
 export interface UsageReading {
   /** unknown: no usable reading, so nothing scheduled starts. */
-  source: "reported" | "estimated" | "unknown";
+  source: "reported" | "unknown";
   updated: Iso;
   windows: UsageWindow[];
+  /** Runs in plans and standalone issues starting or going now. */
+  running: number;
   /** What the scheduler is waiting for (live only). */
   holding?: string;
-  settings?: UsageSettings;
+  settings: UsageSettings;
 }
 
 // --- Logs ---------------------------------------------------------------------

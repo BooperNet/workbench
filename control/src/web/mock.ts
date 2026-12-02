@@ -3,7 +3,7 @@
 import type { ProposalView } from "../server/planner";
 import type {
   AgentRequest, AuditEntry, Credential, Deployment, EgressEntry, IssueContent, ManagedRepo, NetworkRule, Plan, PlanIssue, PullRequest,
-  RepoGrant, Run, RunEvent, UnplannedIssue, UsageReading, Workbench,
+  RepoGrant, Run, RunEvent, StandaloneIssue, UnplannedIssue, UsageReading, Workbench,
 } from "../shared/types";
 
 const now = Date.now();
@@ -141,14 +141,14 @@ export const runs: Run[] = [
     id: "r-104", workbench: "remote", repo: "BooperNet/phone-remote", issue: 14,
     issueTitle: "Show connection latency in the header", kind: "issue", status: "running",
     startedBy: "scheduler", started: ago(6), sessionId: "6f1c2e0a-…", model: "claude-sonnet-5-5",
-    turns: 11, estimate: 60_000, planId: "pl-1",
+    turns: 11, planId: "pl-1",
     usage: { inputTokens: 18_200, outputTokens: 21_400, cacheReadTokens: 310_000, cacheWriteTokens: 42_000 },
   },
   {
     id: "r-103", workbench: "cp", repo: "BooperNet/workbench", issue: 8,
     issueTitle: "Control plane: Access JWT middleware", kind: "issue", status: "blocked",
     startedBy: "scheduler", started: ago(48), finished: ago(31), sessionId: "a93b77d1-…",
-    model: "claude-sonnet-5-5", turns: 34, estimate: 80_000, planId: "pl-2",
+    model: "claude-sonnet-5-5", turns: 34, planId: "pl-2",
     usage: { inputTokens: 40_100, outputTokens: 52_300, cacheReadTokens: 1_200_000, cacheWriteTokens: 96_000 },
     detail: "Should the JWT audience come from a Podman secret like phone-remote, or from config.auto.tfvars output? I need a decision before wiring config.",
   },
@@ -156,7 +156,7 @@ export const runs: Run[] = [
     id: "r-102", workbench: "remote", repo: "BooperNet/phone-remote", issue: 12,
     issueTitle: "Scroll inertia feels sluggish on iOS 20", kind: "issue", status: "pr-opened",
     startedBy: "scheduler", started: ago(140), finished: ago(112), sessionId: "0c55f9b2-…",
-    model: "claude-sonnet-5-5", turns: 27, estimate: 50_000, planId: "pl-1",
+    model: "claude-sonnet-5-5", turns: 27, planId: "pl-1",
     usage: { inputTokens: 30_800, outputTokens: 38_900, cacheReadTokens: 880_000, cacheWriteTokens: 71_000 },
     pr: "https://github.com/BooperNet/phone-remote/pull/16",
   },
@@ -164,7 +164,7 @@ export const runs: Run[] = [
     id: "r-101", workbench: "cp", repo: "BooperNet/workbench", issue: 7,
     issueTitle: "Control plane: workbench lifecycle API", kind: "issue", status: "pr-opened",
     startedBy: "user", started: ago(60 * 5), finished: ago(60 * 4 + 12), sessionId: "77e0aa41-…",
-    model: "claude-sonnet-5-5", turns: 58, estimate: 120_000, planId: "pl-2",
+    model: "claude-sonnet-5-5", turns: 58, planId: "pl-2",
     usage: { inputTokens: 61_000, outputTokens: 131_500, cacheReadTokens: 2_400_000, cacheWriteTokens: 150_000 },
     pr: "https://github.com/BooperNet/workbench/pull/11",
   },
@@ -337,9 +337,9 @@ const rawPlans: RawPlan[] = [
     recommended: { grants: [g("BooperNet/phone-remote", W)], hosts: ["cdn.jsdelivr.net"],
       credentials: [{ name: "sentry", envVar: "SENTRY_AUTH_TOKEN" }] },
     issues: [
-      { repo: "BooperNet/phone-remote", number: 12, title: "Scroll inertia feels sluggish on iOS 20", state: "done", blockedBy: [], priority: "P1", estimate: 50_000, actual: 38_900, acceptance: ["Fling distance matches native within 10%", "No dropped frames at 120 Hz"], runId: "r-102", pr: "https://github.com/BooperNet/phone-remote/pull/16" },
-      { repo: "BooperNet/phone-remote", number: 14, title: "Show connection latency in the header", state: "running", blockedBy: [], priority: "P1", estimate: 60_000, acceptance: ["Header shows RTT in ms, updated every 5 s", "Unit test for RTT calculation"], runId: "r-104" },
-      { repo: "BooperNet/phone-remote", number: 15, title: "Add a keyboard shortcut bar", state: "waiting", blockedBy: [14], priority: "P2", estimate: 90_000, acceptance: ["Cmd, Opt, Ctrl, Esc, Tab, arrows", "Sticky modifiers"],
+      { repo: "BooperNet/phone-remote", number: 12, title: "Scroll inertia feels sluggish on iOS 20", state: "done", blockedBy: [], priority: "P1", actual: 38_900, acceptance: ["Fling distance matches native within 10%", "No dropped frames at 120 Hz"], runId: "r-102", pr: "https://github.com/BooperNet/phone-remote/pull/16" },
+      { repo: "BooperNet/phone-remote", number: 14, title: "Show connection latency in the header", state: "running", blockedBy: [], priority: "P1", acceptance: ["Header shows RTT in ms, updated every 5 s", "Unit test for RTT calculation"], runId: "r-104" },
+      { repo: "BooperNet/phone-remote", number: 15, title: "Add a keyboard shortcut bar", state: "waiting", blockedBy: [14], priority: "P2", acceptance: ["Cmd, Opt, Ctrl, Esc, Tab, arrows", "Sticky modifiers"],
         recommended: { hosts: ["playwright.azureedge.net"] } },
     ],
   },
@@ -357,20 +357,20 @@ const rawPlans: RawPlan[] = [
       credentials: [],
     },
     issues: [
-      { repo: "BooperNet/workbench", number: 7, title: "Control plane: workbench lifecycle API", state: "done", blockedBy: [], priority: "P0", estimate: 120_000, actual: 131_500, acceptance: ["Create/start/stop/destroy via Podman API", "Same hardening as wb CLI"], runId: "r-101", pr: "https://github.com/BooperNet/workbench/pull/11" },
-      { repo: "BooperNet/workbench", number: 8, title: "Control plane: Access JWT middleware", state: "blocked", blockedBy: [], priority: "P0", estimate: 80_000, actual: 52_300, acceptance: ["Rejects requests without a valid Cf-Access-Jwt-Assertion", "Tests with a local JWKS"], runId: "r-103",
+      { repo: "BooperNet/workbench", number: 7, title: "Control plane: workbench lifecycle API", state: "done", blockedBy: [], priority: "P0", actual: 131_500, acceptance: ["Create/start/stop/destroy via Podman API", "Same hardening as wb CLI"], runId: "r-101", pr: "https://github.com/BooperNet/workbench/pull/11" },
+      { repo: "BooperNet/workbench", number: 8, title: "Control plane: Access JWT middleware", state: "blocked", blockedBy: [], priority: "P0", actual: 52_300, acceptance: ["Rejects requests without a valid Cf-Access-Jwt-Assertion", "Tests with a local JWKS"], runId: "r-103",
         recommended: { hosts: ["boopernet-auth.cloudflareaccess.com"],
           credentials: [{ name: "cloudflare-api", envVar: "CLOUDFLARE_API_TOKEN" }] } },
-      { repo: "BooperNet/workbench", number: 9, title: "Control plane: PR list from GitHub", state: "waiting", blockedBy: [7, 8], priority: "P1", estimate: 70_000, acceptance: ["Lists open PRs across managed repos with checks"],
+      { repo: "BooperNet/workbench", number: 9, title: "Control plane: PR list from GitHub", state: "waiting", blockedBy: [7, 8], priority: "P1", acceptance: ["Lists open PRs across managed repos with checks"],
         recommended: { grants: [g("BooperNet/phone-remote", { contents: "read", pullRequests: "read", issues: "none", actions: "none", checks: "read" })] } },
-      { repo: "BooperNet/workbench", number: 10, title: "Control plane: audit log store", state: "ready", blockedBy: [7], priority: "P1", estimate: 55_000,
+      { repo: "BooperNet/workbench", number: 10, title: "Control plane: audit log store", state: "ready", blockedBy: [7], priority: "P1",
         body: "Store the audit log in SQLite so the UI can filter it. Rows older than the retention window can be deleted to keep the file small. Import existing `egress.jsonl` entries.\n\n### Done when\n\n- [ ] SQLite table; old rows may be deleted for retention\n- [ ] Every state change recorded\n- [ ] Migration script for existing JSONL logs",
         approved: { by: "you", at: ago(60 * 24), content: {
           title: "Control plane: audit log store",
           body: "Store the audit log in SQLite so the UI can filter it. The table is **append-only**: nothing updates or deletes rows.\n\n### Done when\n\n- [ ] Append-only SQLite table\n- [ ] Every state change recorded",
-          blockedBy: [7], estimate: 40_000 } },
+          blockedBy: [7] } },
         lastEdit: { by: "agent:cp", at: ago(14), runId: "r-103" } },
-      { repo: "BooperNet/workbench", number: 3, title: "Rotate egress.jsonl", state: "deferred", blockedBy: [], priority: "P2", estimate: 25_000, acceptance: ["Daily rotation, 14 days kept"] },
+      { repo: "BooperNet/workbench", number: 3, title: "Rotate egress.jsonl", state: "deferred", blockedBy: [], priority: "P2", acceptance: ["Daily rotation, 14 days kept"] },
     ],
   },
 ];
@@ -385,7 +385,7 @@ function finalize(p: RawPlan): Plan {
       const r = { ...raw, blockedBy: refs(blockedBy), approved: approved && { ...approved, content: { ...approved.content, blockedBy: refs(approved.content.blockedBy) } } };
       const done = r.state === "done" ? "x" : " ";
       const body = r.body ?? `${r.title}.${acceptance?.length ? `\n\n### Done when\n\n${acceptance.map((a) => `- [${done}] ${a}`).join("\n")}` : ""}`;
-      const content = { title: r.title, body, blockedBy: r.blockedBy, estimate: r.estimate };
+      const content = { title: r.title, body, blockedBy: r.blockedBy };
       const draft = r.number === 15; // never approved
       return {
         ...rest,
@@ -421,13 +421,31 @@ export const UNPLANNED: UnplannedIssue[] = [
 ];
 
 export const usage: UsageReading = {
-  source: "estimated",
+  source: "reported",
   updated: ago(1),
+  running: 1,
+  settings: { reservePct: { five_hour: 30, seven_day: 20 }, maxRuns: 2 },
   windows: [
-    { label: "5-hour window", usedPct: 46, resetsAt: ahead(130), reservePct: 30, nextEstimatePct: 12 },
-    { label: "Weekly", usedPct: 61, resetsAt: ahead(60 * 24 * 2 + 300), reservePct: 20, nextEstimatePct: 2 },
+    { label: "5-hour window", usedPct: 46, resetsAt: ahead(130), reservePct: 30 },
+    { label: "Weekly", usedPct: 61, resetsAt: ahead(60 * 24 * 2 + 300), reservePct: 20 },
   ],
 };
+
+/** Issues outside any plan, each run in a workbench you picked. */
+export const standalone: StandaloneIssue[] = [{
+  id: "si-0a1b2c3d", repo: "BooperNet/phone-remote", number: 19, workbench: "remote", priority: "P2", scheduler: "running",
+  issue: {
+    ref: "BooperNet/phone-remote#19", repo: "BooperNet/phone-remote", number: 19, title: "Check the README's setup steps",
+    body: "Follow the setup steps in the README on a clean checkout and fix what's out of date. No code changes expected.",
+    blockedBy: [], priority: "P2", state: "review", result: "done", runId: "r-102",
+    why: "Finished without a PR. Check the result, then mark it as done.",
+    origin: { by: "you", at: ago(60 * 5) },
+    approved: { by: "you", at: ago(60 * 5), content: {
+      title: "Check the README's setup steps",
+      body: "Follow the setup steps in the README on a clean checkout and fix what's out of date. No code changes expected.", blockedBy: [],
+    } },
+  },
+}];
 
 export const egress: EgressEntry[] = [
   { ts: ago(0.5), workbench: "remote", action: "passthrough", host: "api.anthropic.com" },
@@ -445,7 +463,7 @@ export const egress: EgressEntry[] = [
 
 export const audit: AuditEntry[] = [
   { ts: ago(2), actor: "agent:remote", action: "requested repo", target: "BooperNet/infra (write)" },
-  { ts: ago(6), actor: "scheduler", action: "started run", target: "remote · phone-remote#14", detail: "5h window 46% used, estimate 12%, reserve 30%" },
+  { ts: ago(6), actor: "scheduler", action: "started run", target: "remote · phone-remote#14", detail: "approved version, run r-104" },
   { ts: ago(8), actor: "agent:cp", action: "requested secret", target: "cloudflare-api" },
   { ts: ago(9), actor: "agent:cp", action: "requested egress", target: "*.cloudflareaccess.com" },
   { ts: ago(31), actor: "scheduler", action: "paused plan", target: "Control plane MVP", detail: "run r-103 blocked" },
@@ -464,13 +482,13 @@ export const proposals: ProposalView[] = [{
     title: "Settings page with dark mode",
     summary: "Add a settings page to the phone remote with a dark-mode switch. The theme is stored on the device and applied before first paint. Sentry gets the theme as a tag so crashes can be grouped.",
     issues: [
-      { key: "a", phase: "Foundation", title: "Store the theme on the device", repo: "BooperNet/phone-remote", priority: "P0", estimateTokens: 30_000, dependsOn: [],
+      { key: "a", phase: "Foundation", title: "Store the theme on the device", repo: "BooperNet/phone-remote", priority: "P0", dependsOn: [],
         body: "Keep the chosen theme (`light`, `dark`, `system`) in localStorage and expose `getTheme()` / `setTheme()` in `src/web/theme.ts`.\n\n- Default is `system`\n- Tests for both functions" },
-      { key: "b", phase: "Foundation", title: "Apply the theme before first paint", repo: "BooperNet/phone-remote", priority: "P1", estimateTokens: 20_000, dependsOn: ["a"],
+      { key: "b", phase: "Foundation", title: "Apply the theme before first paint", repo: "BooperNet/phone-remote", priority: "P1", dependsOn: ["a"],
         body: "Set `data-theme` on `<html>` from an inline script so there is no flash. CSS variables for both themes." },
-      { key: "c", phase: "Page", title: "Settings page with a theme switch", repo: "BooperNet/phone-remote", priority: "P1", estimateTokens: 45_000, dependsOn: ["a", "b"],
+      { key: "c", phase: "Page", title: "Settings page with a theme switch", repo: "BooperNet/phone-remote", priority: "P1", dependsOn: ["a", "b"],
         body: "A `#/settings` route with a three-way switch (Light, Dark, System). Works at 375 px." },
-      { key: "d", phase: "Page", title: "Tag Sentry events with the theme", repo: "BooperNet/phone-remote", priority: "P2", estimateTokens: 15_000, dependsOn: ["a"],
+      { key: "d", phase: "Page", title: "Tag Sentry events with the theme", repo: "BooperNet/phone-remote", priority: "P2", dependsOn: ["a"],
         body: "Call `Sentry.setTag(\"theme\", getTheme())` on start and whenever it changes." },
     ],
     workbench: {

@@ -1,15 +1,15 @@
 import { describe, expect, it } from "vitest";
-import type { IssueView, PlanView, UsageView } from "../src/server/plan-ops.ts";
+import type { IssueView, PlanView, StandaloneView, UsageView } from "../src/server/plan-ops.ts";
 import { DEFAULT_QUOTA, quotaCheck as serverCheck, type Reading } from "../src/server/schedule.ts";
 import { sameSpec } from "../src/web/grants";
-import { toPlan, toUsage } from "../src/web/live";
+import { toPlan, toStandalone, toUsage } from "../src/web/live";
 import { specOf } from "../src/web/screens/PlanEdit";
 import { approvalOf, quotaCheck, schedulable } from "../src/web/store";
 
 const NOW = Date.parse("2026-11-29T12:00:00Z");
 const issue = (ref: string, over: Partial<IssueView> = {}): IssueView => ({
-  ref, repo: ref.split("#")[0]!, number: Number(ref.split("#")[1]), title: "T", body: "B", blockedBy: [], estimate: 10_000, priority: "P1",
-  state: "ready", approval: "approved", approved: { content: { title: "T", body: "B", blockedBy: [], estimate: 10_000 }, at: "" },
+  ref, repo: ref.split("#")[0]!, number: Number(ref.split("#")[1]), title: "T", body: "B", blockedBy: [], priority: "P1",
+  state: "ready", approval: "approved", approved: { content: { title: "T", body: "B", blockedBy: [] }, at: "" },
   hash: "h", origin: { by: "you", at: "" }, ...over,
 });
 const plan = (issues: IssueView[], over: Partial<PlanView> = {}): PlanView => ({
@@ -31,35 +31,56 @@ describe("live plans", () => {
   });
 
   it("keeps issues with the same number apart, and shows why a run failed", () => {
-    const attempt = { at: "", outcome: "failed" as const, workbench: "wb", estimate: 1, startedBy: "scheduler" as const, error: "no gateway", runId: "r", actual: 5 };
+    const attempt = { at: "", outcome: "failed" as const, workbench: "wb", startedBy: "scheduler" as const, error: "no gateway", runId: "r", actual: 5 };
     const p = toPlan(plan([issue("O/r#1"), issue("O/other#1", { state: "failed", why: "Its run failed.", attempt })]));
     expect(p.issues.map((i) => i.ref)).toEqual(["O/r#1", "O/other#1"]);
     expect(p.issues[1]).toMatchObject({ why: "Its run failed. (no gateway)", runId: "r", actual: 5 });
   });
+
+  it("says how a run in review ended, and doesn't guess for old attempts", () => {
+    const attempt = (result?: "pr" | "done") => ({ at: "", outcome: "review" as const, workbench: "wb", startedBy: "user" as const, ...(result ? { result } : {}) });
+    const p = toPlan(plan([
+      issue("O/r#1", { state: "review", attempt: attempt("done") }), issue("O/r#2", { state: "review", attempt: attempt("pr") }),
+      issue("O/r#3", { state: "review", attempt: attempt() }), issue("O/r#4", { state: "done", attempt: attempt("done") }),
+    ]));
+    expect(p.issues.map((i) => i.result)).toEqual(["done", "pr", undefined, undefined]);
+    // Approvals saved with an estimate come through without it.
+    const old = toPlan(plan([issue("O/r#1", { approved: { content: { title: "T", body: "B", blockedBy: [], estimate: 5 } as never, at: "" } })]));
+    expect(old.issues[0]!.approved!.content).toEqual({ title: "T", body: "B", blockedBy: [] });
+  });
+
+  it("shows standalone issues, read or not yet", () => {
+    const q: StandaloneView = { id: "si-01234567", workbench: "wb", scheduler: "running", repo: "O/r", number: 5, priority: "P0" };
+    expect(toStandalone(q)).toEqual({ id: "si-01234567", repo: "O/r", number: 5, workbench: "wb", priority: "P0", scheduler: "running", note: undefined, error: undefined });
+    expect(toStandalone({ ...q, issue: issue("O/r#5") }).issue).toMatchObject({ ref: "O/r#5", approved: { by: "you" } });
+  });
 });
 
 describe("live usage", () => {
-  const usage = (over: Partial<UsageView> = {}): UsageView => ({ settings: DEFAULT_QUOTA, factor: 1, ...over });
-  const plans = [toPlan(plan([issue("O/r#1")]))];
+  const usage = (over: Partial<UsageView> = {}): UsageView => ({ settings: DEFAULT_QUOTA, running: 0, ...over });
 
   it("never shows a missing or old reading as fine", () => {
     for (const r of [undefined, reading(0, NOW - 11 * 60_000)]) {
-      const u = toUsage(usage({ reading: r }), plans, NOW);
+      const u = toUsage(usage({ reading: r }), NOW);
       expect(u.source).toBe("unknown");
       expect(quotaCheck(u).ok).toBe(false);
     }
-    expect(toUsage(usage(), plans, NOW).windows).toEqual([]);
-    expect(quotaCheck(toUsage(usage({ reading: reading(0.1), holding: "O/r#1: wait." }), plans, NOW))).toEqual({ ok: false, reason: "O/r#1: wait" });
+    expect(toUsage(usage(), NOW).windows).toEqual([]);
+    expect(quotaCheck(toUsage(usage({ reading: reading(0.1), holding: "O/r#1: wait." }), NOW))).toEqual({ ok: false, reason: "O/r#1: wait" });
   });
 
-  it("agrees with the scheduler about what fits", () => {
-    for (const used of [0.1, 0.64, 0.65, 0.66, 0.9]) {
-      const u = toUsage(usage({ reading: reading(used) }), plans, NOW);
-      expect(quotaCheck(u).ok, String(used)).toBe(serverCheck(reading(used), 10_000, DEFAULT_QUOTA, 1, NOW).ok);
+  it("agrees with the scheduler about the reserve", () => {
+    for (const used of [0.1, 0.69, 0.7, 0.71, 0.9]) {
+      const u = toUsage(usage({ reading: reading(used) }), NOW);
+      expect(quotaCheck(u).ok, String(used)).toBe(serverCheck(reading(used), DEFAULT_QUOTA, NOW).ok);
     }
-    expect(toUsage(usage({ reading: reading(0.1), factor: 2 }), plans, NOW).windows[0]!.nextEstimatePct).toBe(10);
-    const paused = [toPlan(plan([issue("O/r#1")], { scheduler: "paused" }))];
-    expect(toUsage(usage({ reading: reading(0.1) }), paused, NOW).windows[0]!.nextEstimatePct).toBe(0);
+  });
+
+  it("says when as many runs as allowed are going", () => {
+    const u = toUsage(usage({ reading: reading(0.1), running: 2 }), NOW);
+    expect(u).toMatchObject({ running: 2, settings: { maxRuns: 2 } });
+    expect(quotaCheck(u)).toEqual({ ok: false, reason: "2 of 2 runs are going. The next one starts when one ends" });
+    expect(quotaCheck(toUsage(usage({ reading: reading(0.1), running: 1 }), NOW)).ok).toBe(true);
   });
 });
 

@@ -3,12 +3,12 @@ import type { AgentRequest, Deployment, Expiry, PlanIssue, PullRequest, Run } fr
 import { ChecksPill } from "../components/status";
 import { Card, Empty, Icon, Pill, Section, Segmented, Sheet, Untrusted } from "../components/ui";
 import { envValue, variableError } from "../credentials";
-import { relTime, runRef, shortRef, shortRepo, showHidden, validHost, withinPattern } from "../format";
-import { href } from "../router";
+import { githubIssue, relTime, runRef, shortRef, shortRepo, showHidden, validHost, withinPattern } from "../format";
+import { go, href } from "../router";
 import { diffUrl, reviewGate } from "../review";
-import { actions, changedIssues, EXPIRY_LABEL, openProposals, useStore } from "../store";
+import { actions, changedIssues, EXPIRY_LABEL, finishedIssues, openProposals, queueById, useStore } from "../store";
 import { ProposalCard } from "./Proposals";
-import { actorLabel } from "./Issue";
+import { actorLabel, CloseForm } from "./Issue";
 
 /** Requests that touch something the plan keeps out of scope get a warning. */
 function warnings(r: AgentRequest): string[] {
@@ -362,12 +362,11 @@ function DeploymentCard({ d }: { d: Deployment }) {
 }
 
 function ChangedIssueCard({ plan, issue }: { plan: string; issue: PlanIssue }) {
-  const planTitle = useStore((s) => s.plans.find((p) => p.id === plan)?.title ?? plan);
+  const planTitle = useStore((s) => { const q = queueById(s, plan); return q ? (q.kind === "plan" ? q.title : "Standalone") : plan; });
   const a = issue.approved!.content;
   const changedParts = [
     a.title !== issue.title && "title", a.body !== issue.body && "description",
     JSON.stringify(a.blockedBy) !== JSON.stringify(issue.blockedBy) && "dependencies",
-    a.estimate !== issue.estimate && "estimate",
   ].filter(Boolean).join(", ");
   return (
     <Card className="changed-issue">
@@ -386,17 +385,51 @@ function ChangedIssueCard({ plan, issue }: { plan: string; issue: PlanIssue }) {
   );
 }
 
+/** A run that ended without a PR: the user checks the result and closes the issue. Nothing closes it for them. */
+function FinishedCard({ plan, issue }: { plan: string; issue: PlanIssue }) {
+  const queue = useStore((s) => queueById(s, plan));
+  const run = useStore((s) => s.runs.find((r) => r.id === issue.runId));
+  const [closing, setClosing] = useState(false);
+  const [starting, setStarting] = useState(false);
+  if (!queue) return null;
+  return (
+    <Card className="changed-issue">
+      <div className="row between gap-s">
+        <span className="small muted"><Icon name="plan" size={14} /> {queue.kind === "plan" ? queue.title : `standalone in ${queue.workbench}`} · <a className="mono" href={githubIssue(issue.repo, issue.number)} target="_blank" rel="noreferrer">{shortRef(issue.ref)}</a></span>
+        {run?.finished && <span className="tiny muted">{relTime(run.finished)}</span>}
+      </div>
+      <a className="title issue-link" href={href({ name: "issue", plan, ref: issue.ref })}>{showHidden(issue.title)}</a>
+      <p className="small">Its run finished without a pull request. Check what it did, then mark it as done.</p>
+      {run?.detail && <Untrusted label="The agent's result">{run.detail}</Untrusted>}
+      <div className="actions">
+        {issue.runId && <a className="btn" href={href({ name: "run", id: issue.runId })}>Run {issue.runId}</a>}
+        <button className="btn" disabled={starting} onClick={async () => {
+          setStarting(true);
+          const id = await actions.runIssue(plan, issue.ref);
+          setStarting(false);
+          if (id) go({ name: "run", id });
+        }}>Run again</button>
+        <button className="btn primary" onClick={() => setClosing(true)}><Icon name="check" size={15} /> Mark as done…</button>
+      </div>
+      <Sheet open={closing} title="Mark as done?" onClose={() => setClosing(false)}>
+        {closing && <CloseForm queue={queue} issue={issue} reason="completed" onCancel={() => setClosing(false)} onClosed={() => setClosing(false)} />}
+      </Sheet>
+    </Card>
+  );
+}
+
 export function Inbox() {
   const requests = useStore((s) => s.requests);
   const blocked = useStore((s) => s.runs.filter((r) => r.status === "blocked"));
   const pulls = useStore((s) => s.pulls.filter((p) => p.reviewState === "review-needed"));
   const deployments = useStore((s) => s.deployments.filter((d) => d.state === "waiting"));
   const changed = useStore(changedIssues);
+  const finished = useStore(finishedIssues);
   const unplanned = useStore((s) => s.unplanned);
   const proposals = useStore(openProposals);
   const pending = requests.filter((r) => r.state === "pending");
   const decided = requests.filter((r) => r.state !== "pending");
-  const total = pending.length + blocked.length + pulls.length + deployments.length + changed.length + unplanned.length + proposals.length;
+  const total = pending.length + blocked.length + pulls.length + deployments.length + changed.length + finished.length + unplanned.length + proposals.length;
   const [showHistory, setShowHistory] = useState(false);
   const live = useStore((s) => s.live);
 
@@ -427,6 +460,11 @@ export function Inbox() {
       {blocked.length > 0 && (
         <Section title="Blocked runs" count={blocked.length}>
           {blocked.map((r) => <BlockedCard key={r.id} run={r} />)}
+        </Section>
+      )}
+      {finished.length > 0 && (
+        <Section title="Finished without a PR" count={finished.length}>
+          {finished.map((c) => <FinishedCard key={`${c.plan} ${c.issue.ref}`} plan={c.plan} issue={c.issue} />)}
         </Section>
       )}
       {changed.length > 0 && (

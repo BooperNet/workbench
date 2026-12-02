@@ -55,8 +55,8 @@ function diffTokens(ta: string[], tb: string[]): Piece[] {
   return out;
 }
 
-export function sameContent(a: { title: string; body: string; blockedBy: string[]; estimate: number },
+export function sameContent(a: { title: string; body: string; blockedBy: string[] },
                             b: typeof a): boolean {
-  return a.title === b.title && a.body === b.body && a.estimate === b.estimate
+  return a.title === b.title && a.body === b.body
     && JSON.stringify([...a.blockedBy].sort()) === JSON.stringify([...b.blockedBy].sort());
 }

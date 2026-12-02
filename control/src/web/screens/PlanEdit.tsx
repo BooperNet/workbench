@@ -87,7 +87,7 @@ export function NewPlan() {
             ? <input value={project} onChange={(e) => setProject(e.target.value)} placeholder={title || "Project name"} aria-label="Project name" />
             : <select value={picked?.id ?? ""} onChange={(e) => setProject(e.target.value)} aria-label="Existing project">
                 {projects.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}</select>}
-          <small className="muted">Holds Priority, Estimate and Status fields, and the queue order.</small>
+          <small className="muted">Holds the Priority field and the queue order.</small>
         </div>
 
         <div className="field">

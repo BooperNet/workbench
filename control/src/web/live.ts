@@ -3,12 +3,12 @@
 // below replace the mock ones. Phases that aren't built yet (deployments,
 // interactive workbenches) stay empty in live mode.
 // `?mock` in the URL keeps the mockup.
-import type { AgentRequest, AuditEntry, Credential, EgressEntry, IssueContent, ManagedRepo, NetworkRule, NotifyInfo, Plan, ProjectInfo, PullRequest, UsageReading, Run, RunEvent, Workbench, WorkbenchSpec } from "../shared/types";
-import type { PlanView, UnplannedView, UsageView } from "../server/plan-ops";
+import type { AgentRequest, AuditEntry, Credential, EgressEntry, IssueContent, ManagedRepo, NetworkRule, NotifyInfo, Plan, PlanIssue, ProjectInfo, PullRequest, StandaloneIssue, UsageReading, Run, RunEvent, Workbench, WorkbenchSpec } from "../shared/types";
+import type { IssueView, PlanView, StandaloneView, UnplannedView, UsageView } from "../server/plan-ops";
 import type { AcceptInput, ProposalView } from "../server/planner";
 import { remember } from "./proposal";
-import { quotaNeed, readingProblem, WINDOWS } from "../server/schedule-usage";
-import { actions, queueOrder, getState, setState, toast, type CreateInput, type State } from "./store";
+import { readingProblem, WINDOWS } from "../server/schedule-usage";
+import { actions, getState, setState, toast, type CreateInput, type State } from "./store";
 
 interface Snapshot {
   live: true;
@@ -24,6 +24,7 @@ interface Snapshot {
   egress: EgressEntry[];
   audit: AuditEntry[];
   plans: PlanView[];
+  standalone: StandaloneView[];
   unplanned: UnplannedView[];
   usage: UsageView;
   proposals: ProposalView[];
@@ -53,30 +54,41 @@ async function api<T>(method: string, path: string, body?: unknown): Promise<T> 
   return data as T;
 }
 
+function toIssue({ attempt, approved, ...i }: IssueView): PlanIssue {
+  return {
+    ...i, approved: approved && { content: { title: approved.content.title, body: approved.content.body, blockedBy: approved.content.blockedBy }, at: approved.at, by: "you" as const },
+    runId: attempt?.runId, actual: attempt?.actual,
+    // Attempts from before "done" and "PR" were told apart have no result; the page then doesn't guess.
+    ...(i.state === "review" && attempt?.result ? { result: attempt.result } : {}),
+    why: attempt?.error && i.state === "failed" ? `${i.why ?? ""} (${attempt.error})`.trim() : i.why,
+  };
+}
+
 export function toPlan(p: PlanView): Plan {
   return {
     id: p.id, title: p.title, body: p.body, hash: p.hash, parent: p.parent, project: p.project?.title ?? "", projectUrl: p.project?.url,
     workbench: p.workbench, recommended: p.setup, scheduler: p.scheduler, note: p.note, error: p.error,
-    issues: p.issues.map(({ attempt, approved, ...i }) => ({
-      ...i, approved: approved && { ...approved, by: "you" as const },
-      runId: attempt?.runId, actual: attempt?.actual,
-      why: attempt?.error && i.state === "failed" ? `${i.why ?? ""} (${attempt.error})`.trim() : i.why,
-    })),
+    issues: p.issues.map(toIssue),
   };
 }
 
-export function toUsage(u: UsageView, plans: Plan[], now = Date.now()): UsageReading {
-  const { reading, settings, factor, holding } = u;
-  const next = queueOrder(plans.filter((p) => p.scheduler === "running").flatMap((p) => p.issues)).find((i) => i.state === "ready");
+export function toStandalone(q: StandaloneView): StandaloneIssue {
+  return {
+    id: q.id, repo: q.repo, number: q.number, workbench: q.workbench, priority: q.priority, scheduler: q.scheduler, note: q.note, error: q.error,
+    ...(q.issue ? { issue: toIssue(q.issue) } : {}),
+  };
+}
+
+export function toUsage(u: UsageView, now = Date.now()): UsageReading {
+  const { reading, settings, holding, running } = u;
   const problem = readingProblem(reading, now);
   return {
-    source: problem ? "unknown" : "reported", updated: reading?.at ?? "", holding, settings,
+    source: problem ? "unknown" : "reported", updated: reading?.at ?? "", holding, settings, running,
     // An old reading is still shown, but not used to schedule anything.
     windows: !reading || problem === "missing" ? [] : WINDOWS.map((w) => ({
       label: w === "five_hour" ? "5-hour window" : "Weekly",
       usedPct: Math.round(reading.windows[w].used * 100), resetsAt: reading.windows[w].resetsAt,
       reservePct: settings.reservePct[w],
-      nextEstimatePct: next ? Math.ceil(quotaNeed(next.estimate, factor, settings.tokensPerPct[w])) : 0,
     })),
   };
 }
@@ -88,8 +100,9 @@ function apply(snap: Snapshot): void {
     live: { me: snap.me, errors: snap.errors, at: Date.now(), busy: s.live?.busy ?? 0 },
     workbenches: snap.workbenches.map((w) => ({ ...w, plan: plans.find((p) => p.workbench === w.name)?.id })),
     plans,
+    standalone: snap.standalone.map(toStandalone),
     unplanned: snap.unplanned.map(({ ref: _, ...x }) => x),
-    usage: toUsage(snap.usage, plans),
+    usage: toUsage(snap.usage),
     runs: snap.runs,
     requests: snap.requests,
     notify: snap.notify,
@@ -346,8 +359,9 @@ const liveActions: Partial<typeof actions> = {
     void act("Unlinking…", () => api("POST", `/api/plans/${enc(plan.id)}/unlink`, {}), () => `${workbench} is standalone; the plan is paused`);
   },
   setScheduler(id, scheduler) {
+    const single = id.startsWith("si-");
     void act(undefined, () => api("POST", `/api/plans/${enc(id)}/scheduler`, { scheduler }),
-      () => (scheduler === "running" ? "Scheduler running" : "Scheduler paused"));
+      () => (single ? (scheduler === "running" ? "Queued again" : "On hold") : scheduler === "running" ? "Scheduler running" : "Scheduler paused"));
   },
   setUsageSettings(settings) {
     void act(undefined, () => api("PUT", "/api/scheduler/usage", settings), () => "Usage settings saved");
@@ -372,7 +386,22 @@ const liveActions: Partial<typeof actions> = {
     void act("Reverting…", () => api("POST", `/api/plans/${enc(id)}/issues/revert`, { ref, hash }), () => `${ref} reverted on GitHub`);
   },
   async removeIssue(id, ref) {
-    return !!(await act("Removing…", () => api("POST", `/api/plans/${enc(id)}/issues/remove`, { ref }), () => `${ref} removed from the plan`));
+    return !!(await act("Removing…", () => api("POST", `/api/plans/${enc(id)}/issues/remove`, { ref }),
+      () => (id.startsWith("si-") ? `${ref} is unplanned again` : `${ref} removed from the plan`)));
+  },
+  async closeIssue(id, ref, reason, hash) {
+    return !!(await act(reason === "completed" ? "Marking as done…" : "Deleting…",
+      () => api("POST", `/api/plans/${enc(id)}/issues/close`, { ref, hash, reason }),
+      () => (reason === "completed" ? `${ref} is done` : `${ref} closed as not planned`)));
+  },
+  async moveIssue(id, ref, to, hash) {
+    const r = await act("Moving…", () => api<{ id: string }>("POST", `/api/plans/${enc(id)}/issues/transfer`, { ref, hash, to }), () => `${ref} moved`);
+    return r?.id;
+  },
+  async addStandalone(repo, number, workbench, priority, hash) {
+    const r = await act("Adding…", () => api<{ id: string }>("POST", "/api/standalone", { ref: `${repo}#${number}`, hash, workbench, priority }),
+      () => `Approved and queued in ${workbench}`);
+    return r?.id;
   },
   move(id, ref, dir) {
     void act("Moving…", () => api("POST", `/api/plans/${enc(id)}/issues/move`, { ref, dir: dir < 0 ? "up" : "down" }));
@@ -381,8 +410,8 @@ const liveActions: Partial<typeof actions> = {
     const r = await act(`Starting ${ref}…`, () => api<{ id: string }>("POST", `/api/plans/${enc(id)}/issues/run`, { ref }), () => `Started ${ref}`);
     return r?.id;
   },
-  triageAdd(repo, number, plan, priority, blockedBy, estimate, hash) {
-    void act("Adding…", () => api("POST", "/api/unplanned/add", { ref: `${repo}#${number}`, hash, plan, priority, blockedBy, estimate }),
+  triageAdd(repo, number, plan, priority, blockedBy, hash) {
+    void act("Adding…", () => api("POST", "/api/unplanned/add", { ref: `${repo}#${number}`, hash, plan, priority, blockedBy }),
       () => "Approved and added to the plan");
   },
   triageDismiss(repo, number, hash) {
@@ -411,7 +440,7 @@ const liveActions: Partial<typeof actions> = {
 
 /** Only what the API takes: forms can pass a whole issue. */
 function fields(c: IssueContent): IssueContent {
-  return { title: c.title, body: c.body, blockedBy: c.blockedBy, estimate: Math.round(c.estimate) };
+  return { title: c.title, body: c.body, blockedBy: c.blockedBy };
 }
 
 const loadedIssues = new Set<string>();
