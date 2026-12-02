@@ -18,13 +18,12 @@ import { PlanOps, type Actor, type PlanView, type UnplannedView, type UsageView 
 import { Planner, PROPOSAL_RE, type AcceptInput, type ProposalView } from "./planner.ts";
 import { Plans, type RunInfo, type StartInput } from "./plans.ts";
 import type { Reading } from "./schedule.ts";
-import { LABEL, REQUEST_RE, StateReader, gatewayEvents, parseContainers, parseStream, readAudit, readJson, threadRun, toRun, type Container } from "./state.ts";
+import { LABEL, NAME_RE, REQUEST_RE, RUN_RE, StateReader, gatewayEvents, parseContainers, parseStream, readAudit, readJson, threadRun, toRun, type Container } from "./state.ts";
 
-export const NAME_RE = /^[a-z][a-z0-9-]{0,19}$/;
+export { NAME_RE, RUN_RE };
 export const CRED_RE = /^[a-z][a-z0-9-]{1,39}$/;
 export const REPO_RE = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
 export const HOST_RE = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
-export const RUN_RE = /^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$/;
 
 export interface Snapshot {
   live: true;

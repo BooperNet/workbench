@@ -48,7 +48,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 WB_HOME = Path(os.environ.get("WB_HOME", Path.home() / ".local/share/boopernet-workbench"))
 CONFIG_PATH = WB_HOME / "config.json"
 
-# Overridable to try out images without replacing the ones in use.
+# A release sets both to exact image IDs (see "releases"). They can also be used
+# to try out images without replacing the ones in use.
 WORKBENCH_IMAGE = os.environ.get("WB_WORKBENCH_IMAGE", "localhost/boopernet-workbench:latest")
 GATEWAY_IMAGE = os.environ.get("WB_GATEWAY_IMAGE", "localhost/boopernet-wb-gateway:latest")
 LABEL = "dev.boopernet.workbench"
@@ -818,6 +819,19 @@ def workbench_mounts(wb: dict) -> list[str]:
     ]
 
 
+def outdated(cname: str, variable: str) -> bool:
+    """Whether a release fixed the image, and this container was made from another.
+
+    Without a release (the variable isn't set), containers keep their image
+    until `wb recreate`.
+    """
+    image = os.environ.get(variable)
+    if not image:
+        return False
+    want = podman("image", "inspect", image, "--format", "{{.Id}}").stdout.strip()
+    return podman("inspect", cname, "--format", "{{.Image}}").stdout.strip() != want
+
+
 def lock_path(name: str) -> Path:
     """Written by the gateway's kill switch. Its existence is the lock."""
     return wb_dir(name) / "logs" / "lockdown.json"
@@ -844,11 +858,12 @@ def start_gateway(cfg: dict, wb: dict) -> None:
     cname = f"wb-{n}-gw"
     want = gateway_wants(wb)
     if exists("container", cname):
-        if gateway_mounts(cname, wb) == want:
+        running = any(c.get("State") == "running" for c in run_containers(n))
+        if gateway_mounts(cname, wb) == want and (running or not outdated(cname, "WB_GATEWAY_IMAGE")):
             podman("start", cname)
             wait_gateway(cname)
             return
-        if any(c.get("State") == "running" for c in run_containers(n)):
+        if running:
             raise WbError(f"{n}'s gateway needs a restart for changed credentials, "
                           "but a run is in progress; try again when it ends")
         podman("rm", "-f", cname)
@@ -903,8 +918,11 @@ def start_rc(cfg: dict, wb: dict) -> None:
     n = wb["name"]
     cname = f"wb-{n}-rc"
     if exists("container", cname):
-        podman("start", cname)
-        return
+        state = podman("inspect", cname, "--format", "{{.State.Status}}").stdout.strip()
+        if state == "running" or not outdated(cname, "WB_WORKBENCH_IMAGE"):
+            podman("start", cname)
+            return
+        podman("rm", "-f", cname)
     podman("run", "-d", "--name", cname, "--label", f"{LABEL}={n}",
            "--restart", "unless-stopped", *hardening(), "-t", "-i",
            "--memory", cfg["rc_memory"], "--cpus", "2",
@@ -1317,6 +1335,8 @@ def prune_images() -> None:
 
 
 def cmd_build(args: argparse.Namespace) -> None:
+    if not (REPO_ROOT / "gateway" / "Containerfile").exists():
+        raise WbError("run this from a checkout; releases are built by the deployer")
     extra = ["--pull=newer"] + (["--no-cache"] if args.no_cache else [])
     podman("build", *extra, "-t", WORKBENCH_IMAGE, str(REPO_ROOT / "image"), capture=False)
     podman("build", *extra, "-t", GATEWAY_IMAGE, str(REPO_ROOT / "gateway"), capture=False)
@@ -2056,6 +2076,22 @@ def cmd_unlock(args: argparse.Namespace) -> None:
     print(f"unlocked {n}; `wb start {n}` starts it again")
 
 
+def recreate(cfg: dict, wb: dict, with_rc: bool) -> None:
+    n = wb["name"]
+    for c in containers_of(n):
+        name = c["Names"][0]
+        if name in (f"wb-{n}-gw", f"wb-{n}-rc"):
+            podman("rm", "-f", name)
+    ensure_networks(n)
+    # Saved first, as a new gateway may need a policy from the same version, and
+    # pushed after: right after a rename, the VM can still see the old file.
+    write_policy(cfg, wb)
+    start_gateway(cfg, wb)
+    write_policy(cfg, wb)
+    if with_rc:
+        start_rc(cfg, wb)
+
+
 def cmd_recreate(args: argparse.Namespace) -> None:
     """Replace the gateway (and rc) containers, e.g. after `wb build`.
 
@@ -2063,17 +2099,158 @@ def cmd_recreate(args: argparse.Namespace) -> None:
     """
     cfg = load_config()
     wb = load_wb(args.name)
-    n = wb["name"]
-    refuse_if_locked(n)
-    for c in containers_of(n):
-        name = c["Names"][0]
-        if name in (f"wb-{n}-gw", f"wb-{n}-rc"):
-            podman("rm", "-f", name)
-    ensure_networks(n)
-    start_gateway(cfg, wb)
-    if wb["mode"] == "rc":
-        start_rc(cfg, wb)
-    print(f"recreated {n} from the current images")
+    refuse_if_locked(wb["name"])
+    recreate(cfg, wb, wb["mode"] == "rc")
+    print(f"recreated {wb['name']} from the current images")
+
+
+# --------------------------------------------------------------------------
+# releases
+#
+# BooperNet/deploy runs these steps with the new release's wb and images:
+#   test    before anything changes
+#   busy    before and after it stops the control plane
+#   backup, switch   while the control plane is stopped, so no run can start
+#   check   inside the new control plane
+# To go back, it runs `switch` again with the earlier wb and images.
+
+SELFTEST = "_selftest"  # like PROBE, can't clash with a workbench
+# Never github-user.json (the user's GitHub sign-in), CAs or logs.
+BACKUP_FILES = ("config.json", "rules.json", "credentials.json", "control/plans.json",
+                "control/audit.jsonl", "control/known-events.json",
+                "workbenches/*/workbench.json", "workbenches/*/requests.json")
+
+
+def release_images() -> None:
+    for variable in ("WB_GATEWAY_IMAGE", "WB_WORKBENCH_IMAGE"):
+        image = os.environ.get(variable)
+        if not image:
+            raise WbError(f"{variable} must name the release's image")
+        if not exists("image", image):
+            raise WbError(f"{variable}: there is no image {image}")
+
+
+def release_test() -> None:
+    """The egress tests with the new images. Never uses a secret.
+
+    It only gets the default config. "rc" keeps the Claude token out of the
+    gateway, but no session is started.
+    """
+    cfg = DEFAULT_CONFIG
+    wb = {"name": SELFTEST, "mode": "rc", "github": "none"}
+    remove_selftest()
+    try:
+        write_json(wb_dir(SELFTEST) / "gateway" / "policy.json", {
+            "workbench": SELFTEST, "mode": "enforce",
+            "allow": [CLAUDE_HOST, "api.github.com"], "secrets": []})
+        ensure_networks(SELFTEST)
+        start_gateway(cfg, wb)
+        ca = wb_dir(SELFTEST) / "ca" / "mitmproxy-ca-cert.pem"
+        proc = podman("run", "--rm", "--name", f"wb-{SELFTEST}-check", "--label", f"{LABEL}={SELFTEST}",
+                      "--timeout", "180", *hardening(), "--memory", "256m", "--network", f"wb-{SELFTEST}",
+                      "--tmpfs", "/tmp:size=64m", "--tmpfs", "/home/agent:size=64m,U",
+                      "-v", f"{ca}:/etc/workbench/gateway-ca.pem:ro",
+                      *workbench_env(cfg, {**wb, "repos": []}, "run"), WORKBENCH_IMAGE, "egress-test.sh",
+                      check=False)
+    finally:
+        remove_selftest()
+    print(proc.stdout.strip())
+    if proc.returncode != 0:
+        failed = [x for x in proc.stdout.splitlines() if x.startswith("FAIL")]
+        raise WbError("; ".join(failed) or f"the egress tests didn't run: {proc.stderr.strip()[-300:]}")
+
+
+def remove_selftest() -> None:
+    for c in (f"wb-{SELFTEST}-check", f"wb-{SELFTEST}-gw"):
+        podman("rm", "-f", "--ignore", c, check=False)
+    for net in (f"wb-{SELFTEST}", f"wb-{SELFTEST}-egress"):
+        podman("network", "rm", "-f", net, check=False)
+    shutil.rmtree(wb_dir(SELFTEST), ignore_errors=True)
+
+
+def release_busy() -> None:
+    """Fails with exit code 3 if a run (or usage check) is active, in any workbench."""
+    out = podman("ps", "-a", "--filter", f"label={LABEL}", "--format", "json").stdout
+    active = sorted(name for c in json.loads(out or "[]") for name in c.get("Names", [])
+                    if (re.match(r"wb-[a-z0-9-]+-run-", name) or name == f"wb-{PROBE}-check")
+                    and c.get("State") not in ("exited", "dead"))
+    if active:
+        print("active: " + ", ".join(active))
+        sys.exit(3)
+    print("no active runs")
+
+
+def release_backup() -> None:
+    dest = WB_HOME / "backups" / f"{datetime.now():%Y%m%d-%H%M%S}-{pysecrets.token_hex(2)}"
+    dest.mkdir(parents=True, mode=0o700)
+    (WB_HOME / "backups").chmod(0o700)
+    for pattern in BACKUP_FILES:
+        for src in sorted(WB_HOME.glob(pattern)):
+            to = dest / src.relative_to(WB_HOME)
+            to.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            shutil.copyfile(src, to)
+            to.chmod(0o600)
+    print(f"saved {dest}")
+
+
+def release_switch() -> None:
+    """Move every running workbench to this release, interactive ones too.
+
+    Stopped and locked ones get it when they're next started.
+    """
+    cfg = load_config()
+    root = WB_HOME / "workbenches"
+    failed = []
+    for n in sorted(p.name for p in root.iterdir() if (p / "workbench.json").exists()) if root.exists() else []:
+        try:
+            if os.path.lexists(lock_path(n)):
+                print(f"{n}: locked; it moves when it's unlocked and started")
+                continue
+            states = {c["Names"][0]: c.get("State") for c in containers_of(n)}
+            rc = states.get(f"wb-{n}-rc") == "running"
+            if states.get(f"wb-{n}-gw") != "running" and not rc:
+                print(f"{n}: stopped; it moves when it's started")
+                continue
+            if any(c.get("State") not in ("exited", "dead") for c in run_containers(n)):
+                raise WbError("a run is in progress")
+            recreate(cfg, load_wb(n), rc)
+            for c, variable in ((f"wb-{n}-gw", "WB_GATEWAY_IMAGE"), (f"wb-{n}-rc", "WB_WORKBENCH_IMAGE")):
+                if c.endswith("-rc") and not rc:
+                    continue
+                running = podman("inspect", c, "--format", "{{.State.Running}}").stdout.strip() == "true"
+                if not running or outdated(c, variable):
+                    raise WbError(f"{c} isn't running the release's image")
+            print(f"{n}: moved")
+        # Anything unexpected in one workbench mustn't keep the others back.
+        except Exception as e:  # noqa: BLE001
+            print(f"{n}: FAILED: {e}", file=sys.stderr)
+            failed.append(n)
+    if failed:
+        raise WbError(f"couldn't move {', '.join(failed)}")
+
+
+def release_check() -> None:
+    """Podman, the state folder and the config all work from here."""
+    podman("ps", "-q")
+    load_config()
+    probe = WB_HOME / f".release-check-{pysecrets.token_hex(4)}"
+    try:
+        probe.write_text("ok")
+    except OSError as e:
+        raise WbError(f"can't write to {WB_HOME}: {e}") from e
+    finally:
+        probe.unlink(missing_ok=True)
+    print("ok")
+
+
+RELEASE_STEPS = {"test": release_test, "busy": release_busy, "backup": release_backup,
+                 "switch": release_switch, "check": release_check}
+
+
+def cmd_release(args: argparse.Namespace) -> None:
+    if args.step in ("test", "switch", "check"):
+        release_images()
+    RELEASE_STEPS[args.step]()
 
 
 def cmd_destroy(args: argparse.Namespace) -> None:
@@ -2268,6 +2445,10 @@ def main(argv: list[str] | None = None) -> None:
     s = sub.add_parser("recreate", help="replace containers with the current images")
     s.add_argument("name")
     s.set_defaults(func=cmd_recreate)
+
+    s = sub.add_parser("release", help="a step of a release (run by the deployer)")
+    s.add_argument("step", choices=sorted(RELEASE_STEPS))
+    s.set_defaults(func=cmd_release)
 
     s = sub.add_parser("destroy", help="remove a workbench, its volumes and state")
     s.add_argument("name")

@@ -1081,6 +1081,177 @@ class KillSwitch(unittest.TestCase):
             wb.cmd_unlock(self.args)
 
 
+class Releases(unittest.TestCase):
+    """The steps the deployer runs, with a fake Podman."""
+
+    IMAGES = {"WB_GATEWAY_IMAGE": "new-gw", "WB_WORKBENCH_IMAGE": "new-wb"}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.calls, self.containers, self.broken = [], {}, set()  # name -> [state, image]
+        self.test_result = SimpleNamespace(returncode=0, stdout="PASS x\n", stderr="")
+        for patch in (mock.patch.object(wb, "WB_HOME", self.home),
+                      mock.patch.object(wb, "CONFIG_PATH", self.home / "config.json"),
+                      mock.patch.object(wb, "CREDS_PATH", self.home / "credentials.json"),
+                      mock.patch.object(wb, "GATEWAY_IMAGE", "new-gw"),
+                      mock.patch.object(wb, "WORKBENCH_IMAGE", "new-wb"),
+                      mock.patch.object(wb, "wait_gateway"),
+                      mock.patch.object(wb, "podman", self.podman),
+                      mock.patch.dict(os.environ, self.IMAGES)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def podman(self, *a, **kw):
+        self.calls.append(a)
+        out = ""
+        if a[0] == "ps":
+            name = next((x.split("=", 2)[2] for x in a if x.startswith(f"label={wb.LABEL}=")), None)
+            out = json.dumps([{"Names": [c], "State": v[0]} for c, v in self.containers.items()
+                              if name is None or c.startswith(f"wb-{name}-")])
+        elif a[1:2] == ("exists",):
+            return SimpleNamespace(returncode=int(a[0] == "container" and a[2] not in self.containers), stdout="", stderr="")
+        elif a[:2] == ("image", "inspect"):
+            out = a[2]
+        elif a[0] == "inspect":
+            state, image = self.containers.get(a[1], ["", ""])
+            if not state:
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+            out = {"{{.Image}}": image, "{{.State.Status}}": state,
+                   "{{.State.Running}}": str(state == "running").lower()}.get(a[3], "<no value>")
+        elif a[0] == "rm":
+            self.containers.pop(a[-1], None)
+        elif a[0] == "start":
+            self.containers[a[-1]][0] = "running"
+        elif a[0] == "run":
+            name = a[a.index("--name") + 1]
+            if name.endswith("-check"):
+                return self.test_result
+            if name in self.broken:
+                raise wb.WbError("no")
+            self.containers[name] = ["running", a[-1]]
+            if name == "wb-_selftest-gw":
+                (wb.wb_dir("_selftest") / "ca" / "mitmproxy-ca-cert.pem").write_text("ca")
+                self.policy = json.loads((wb.wb_dir("_selftest") / "gateway" / "policy.json").read_text())
+        return SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+    def workbench(self, name, mode="rc", gw="running", rc=None, run=None):
+        d = self.home / "workbenches" / name
+        (d / "ca").mkdir(parents=True)
+        (d / "ca" / "mitmproxy-ca-cert.pem").write_text("ca")
+        (d / "workbench.json").write_text(json.dumps({"name": name, "mode": mode, "repos": [], "grants": [], "github": "none"}))
+        for part, state in (("gw", gw), ("rc", rc), ("run-1", run)):
+            if state:
+                self.containers[f"wb-{name}-{part}"] = [state, "old"]
+        return d
+
+    def step(self, name):
+        with redirect_stdout(io.StringIO()) as out, mock.patch.object(sys, "stderr", io.StringIO()):
+            wb.cmd_release(SimpleNamespace(step=name))
+        return out.getvalue()
+
+    def test_switch_moves_whatever_runs_and_nothing_else(self):
+        self.workbench("live", rc="running")
+        self.workbench("paused", rc="exited")
+        self.workbench("headless", mode="run", run="exited")
+        self.workbench("off", gw="exited", rc="exited")
+        locked = self.workbench("locked")
+        (locked / "logs").mkdir()
+        (locked / "logs" / "lockdown.json").write_text("{}")
+        out = self.step("switch")
+        self.assertEqual({n: tuple(v) for n, v in self.containers.items()}, {
+            "wb-live-gw": ("running", "new-gw"), "wb-live-rc": ("running", "new-wb"),
+            "wb-paused-gw": ("running", "new-gw"),
+            "wb-headless-gw": ("running", "new-gw"), "wb-headless-run-1": ("exited", "old"),
+            "wb-off-gw": ("exited", "old"), "wb-off-rc": ("exited", "old"), "wb-locked-gw": ("running", "old")})
+        self.assertIn("locked: locked", out)
+        self.assertTrue((self.home / "workbenches" / "live" / "gateway" / "policy.json").exists())
+        self.assertFalse(any(c[:2] == ("volume", "rm") for c in self.calls))
+
+    def test_one_failure_doesnt_keep_the_others_back(self):
+        for n in ("a", "c", "z"):
+            self.workbench(n)
+        self.workbench("b", mode="run", run="running")
+        (self.home / "workbenches" / "c" / "workbench.json").write_text("{")
+        self.broken = {"wb-a-gw"}
+        with self.assertRaisesRegex(wb.WbError, "couldn't move a, b, c$"):
+            self.step("switch")
+        self.assertEqual(self.containers["wb-z-gw"], ["running", "new-gw"])
+        self.assertEqual(self.containers["wb-b-gw"], ["running", "old"])  # a run needs it
+
+    def test_stopped_containers_move_when_started(self):
+        self.workbench("off", gw="exited", rc="exited")
+        meta = wb.load_wb("off")
+        with mock.patch.dict(os.environ):
+            for variable in self.IMAGES:
+                del os.environ[variable]
+            wb.start_gateway(CFG, meta)  # no release: the old container is kept
+            wb.start_rc(CFG, meta)
+        self.assertEqual([v[1] for v in self.containers.values()], ["old", "old"])
+        self.containers["wb-off-rc"][0] = self.containers["wb-off-gw"][0] = "exited"
+        self.containers["wb-off-run-1"] = ["running", "old"]
+        wb.start_gateway(CFG, meta)  # not during a run
+        self.assertEqual(self.containers["wb-off-gw"], ["running", "old"])
+        del self.containers["wb-off-run-1"]
+        wb.start_gateway(CFG, meta)
+        wb.start_rc(CFG, meta)
+        self.assertEqual(self.containers, {"wb-off-gw": ["running", "new-gw"], "wb-off-rc": ["running", "new-wb"]})
+
+    def test_busy(self):
+        self.containers = {"wb-a-run-1": ["exited", "x"], "wb-a-gw": ["running", "x"], "wb-a-rc": ["running", "x"]}
+        self.step("busy")
+        for name, state in (("wb-a-run-2", "running"), ("wb-a-b-run-2", "created"), ("wb-a-run-2", "paused"),
+                            ("wb-a-run-2", "stopping"), ("wb-_usage-check", "running")):
+            self.containers = {name: [state, "x"]}
+            with self.assertRaises(SystemExit) as e:
+                self.step("busy")
+            self.assertEqual(e.exception.code, 3, (name, state))
+
+    def test_the_test_uses_no_secrets_and_cleans_up(self):
+        (self.home / "config.json").write_text('{"github": {"auth": "app"}}')
+        self.step("test")
+        runs = [c for c in self.calls if c[0] == "run"]
+        self.assertEqual([c[c.index("--name") + 1] for c in runs], ["wb-_selftest-gw", "wb-_selftest-check"])
+        self.assertFalse(any(x == "--secret" or "/run/secrets" in x for c in runs for x in c))
+        self.assertIn("new-wb", runs[1])
+        self.assertEqual((self.policy["mode"], self.policy["secrets"]), ("enforce", []))
+        self.assertEqual(self.containers, {})
+        self.assertFalse(wb.wb_dir("_selftest").exists())
+        for result, why in ((SimpleNamespace(returncode=1, stdout="PASS a\nFAIL leak\n", stderr=""), "FAIL leak"),
+                            (SimpleNamespace(returncode=125, stdout="", stderr="no image"), "didn't run: no image")):
+            self.test_result = result
+            with self.assertRaisesRegex(wb.WbError, why):
+                self.step("test")
+            self.assertEqual(self.containers, {})
+
+    def test_backup_leaves_out_sign_ins_and_keys(self):
+        self.workbench("a")
+        (self.home / "control").mkdir()
+        for f in ("config.json", "control/plans.json", "control/github-user.json", "workbenches/a/requests.json"):
+            (self.home / f).write_text(f)
+        self.step("backup")
+        self.step("backup")
+        first, second = (self.home / "backups").iterdir()
+        saved = {str(p.relative_to(first)) for p in first.rglob("*") if p.is_file()}
+        self.assertEqual(saved, {"config.json", "control/plans.json", "workbenches/a/workbench.json",
+                                 "workbenches/a/requests.json"})
+        self.assertEqual((first / "config.json").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((first.stat().st_mode & 0o777, first.parent.stat().st_mode & 0o777), (0o700, 0o700))
+
+    def test_check_and_missing_images(self):
+        self.step("check")
+        self.assertEqual(list(self.home.iterdir()), [])
+        with mock.patch.object(wb, "podman", side_effect=wb.WbError("no socket")), \
+                mock.patch.object(wb, "exists", return_value=True), self.assertRaisesRegex(wb.WbError, "no socket"):
+            self.step("check")
+        with mock.patch.object(wb, "exists", return_value=False), self.assertRaisesRegex(wb.WbError, "no image"):
+            self.step("switch")
+        for step in ("test", "switch", "check"):
+            with mock.patch.dict(os.environ, {"WB_GATEWAY_IMAGE": ""}), self.assertRaisesRegex(wb.WbError, "must name"):
+                self.step(step)
+
+
 class Usage(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

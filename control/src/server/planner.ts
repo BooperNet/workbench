@@ -84,7 +84,7 @@ export function proposalHash(p: ProposalContent): string {
 }
 
 const marker = (pid: string, key: string) => `<!-- workbench-proposal ${pid} ${key} -->`;
-const withMarker = (body: string, pid: string, key: string) => `${body.replace(/\s+$/, "")}\n\n${marker(pid, key)}`;
+export const withMarker = (body: string, pid: string, key: string) => `${body.trimEnd()}\n\n${marker(pid, key)}`;
 
 /** Dependencies first. Among the ready ones: priority, then the user's order. */
 export function creationOrder(issues: Pick<AcceptIssue, "key" | "priority" | "dependsOn">[]): string[] {

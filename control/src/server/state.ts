@@ -2,13 +2,24 @@
 // src/shared/types.ts. bin/wb stays the only writer of workbench state; the
 // control plane owns rules.json (shared), audit.jsonl and its own session.
 import { existsSync, openSync, readFileSync, readSync, readdirSync, statSync, closeSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import type {
   Addition, AgentRequest, AuditEntry, Decision, EnvVariable, RequestState, Credential, EgressEntry, NetworkRule, RepoGrant, Run, RunEvent, RunStatus, Workbench, WorkbenchSpec,
 } from "../shared/types.ts";
+import { CommandError } from "./exec.ts";
 
 export const LABEL = "dev.boopernet.workbench";
 export const REQUEST_RE = /^rq-[0-9a-f]{8}$/;
+export const NAME_RE = /^[a-z][a-z0-9-]{0,19}$/;
+export const RUN_RE = /^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$/;
+
+/** A path inside `root`. Anything that would leave it is refused. */
+export function within(root: string, ...parts: string[]): string {
+  const base = resolve(root);
+  const path = resolve(base, ...parts);
+  if (!path.startsWith(base + sep)) throw new CommandError("no such file", 404);
+  return path;
+}
 
 export interface Container { name: string; workbench: string; state: string; created: number }
 
@@ -196,7 +207,16 @@ export class StateReader {
   private wbHome: string;
   constructor(wbHome: string) { this.wbHome = wbHome; }
 
-  private wbDir(name: string) { return join(this.wbHome, "workbenches", name); }
+  /** Names come from requests. They're checked here too, so no path can leave $WB_HOME. */
+  private wbDir(name: string) {
+    if (!NAME_RE.test(name)) throw new CommandError("no such workbench", 404);
+    return within(join(this.wbHome, "workbenches"), name);
+  }
+
+  private runDir(name: string, id: string) {
+    if (!RUN_RE.test(id)) throw new CommandError("no such run", 404);
+    return within(this.wbDir(name), "runs", id);
+  }
 
   workbenchNames(): string[] {
     const root = join(this.wbHome, "workbenches");
@@ -211,8 +231,8 @@ export class StateReader {
   rawRuns(name: string): RawRun[] {
     const root = join(this.wbDir(name), "runs");
     if (!existsSync(root)) return [];
-    return readdirSync(root).sort().reverse()
-      .map((id) => readJson<RawRun | undefined>(join(root, id, "run.json"), undefined))
+    return readdirSync(root).filter((id) => RUN_RE.test(id)).sort().reverse()
+      .map((id) => readJson<RawRun | undefined>(join(this.runDir(name, id), "run.json"), undefined))
       .filter((r): r is RawRun => !!r);
   }
 
@@ -249,7 +269,7 @@ export class StateReader {
 
   rawRun(name: string, id: string): RawRun | undefined {
     if (!/^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$/.test(id)) return undefined;
-    return readJson<RawRun | undefined>(join(this.wbDir(name), "runs", id, "run.json"), undefined);
+    return readJson<RawRun | undefined>(join(this.runDir(name, id), "run.json"), undefined);
   }
 
   /** Plan proposals an agent stored, newest first. Of a run's revisions only the last. */
@@ -269,7 +289,7 @@ export class StateReader {
     return [...latest.values()].sort((a, b) => b.ts.localeCompare(a.ts));
   }
 
-  streamPath(name: string, id: string) { return join(this.wbDir(name), "runs", id, "stream.jsonl"); }
+  streamPath(name: string, id: string) { return join(this.runDir(name, id), "stream.jsonl"); }
 
   workbench(name: string, containers: Container[], runMemoryMb: number): Workbench | undefined {
     const w = this.rawWorkbench(name);

@@ -14,6 +14,9 @@ import {
   type Content, type IssueRecord, type IssueRef, type PlanQueue, type QuotaSettings, type Reading, type RunOutcome,
 } from "./schedule.ts";
 
+/** OWNER/REPO#N, as the routes accept it. */
+const ISSUE_REF_RE = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+#[1-9][0-9]{0,8}$/;
+
 export interface Attempt {
   at: string;
   outcome: RunOutcome;
@@ -484,6 +487,8 @@ export class Plans {
   }
 
   private async startRun(id: string, ref: IssueRef, startedBy: "user" | "scheduler"): Promise<{ id: string }> {
+    // Refs are checked where they arrive, and here too: records are plain objects.
+    if (!ISSUE_REF_RE.test(ref)) throw new CommandError("no such issue", 404);
     // Checked again here, with no waiting before the attempt is saved.
     if (this.busy()) throw new CommandError("a plan run is already in progress", 409);
     const plan = this.get(id);
@@ -494,13 +499,14 @@ export class Plans {
     try {
       // Saved first: after a crash, a run that may have started isn't repeated.
       this.updatePlan(id, (p, s) => {
-        const r = p.records[ref]!;
+        const r = Object.hasOwn(p.records, ref) ? p.records[ref] : undefined;
+        if (!r) throw new CommandError("approve the issue first");
         r.attempt = {
           at: this.iso(), outcome: "starting", workbench: p.workbench, estimate: approved.estimate, startedBy, content: contentHash(approved),
         };
         // Run again by the user: it isn't done until its new PR is merged.
         delete r.merge;
-        if (s.merged) delete s.merged[ref.toLowerCase()];
+        if (s.merged && Object.hasOwn(s.merged, ref.toLowerCase())) delete s.merged[ref.toLowerCase()];
       });
       try {
         const run = await this.deps.start({

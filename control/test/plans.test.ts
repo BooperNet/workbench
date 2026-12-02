@@ -364,6 +364,16 @@ describe("usage", () => {
 });
 
 describe("run now", () => {
+  it("never touches a record that isn't an issue's own", async () => {
+    const { plans, id } = await ready(A);
+    const start = (plans as unknown as { startRun(id: string, ref: string, by: string): Promise<unknown> }).startRun.bind(plans);
+    for (const ref of ["__proto__", "constructor", "O/r#1/../x", "O/r"]) {
+      await expect(start(id, ref, "user")).rejects.toThrow("no such issue");
+    }
+    await expect(plans.runNow(id, "__proto__")).rejects.toThrow("approve the issue first");
+    expect(Object.prototype).not.toHaveProperty("attempt");
+  });
+
   it("runs only approved versions, and is the only way to run again", async () => {
     const { w, plans, id, end } = await ready(A);
     await expect(plans.runNow(id, B)).rejects.toThrow("approve the issue first");

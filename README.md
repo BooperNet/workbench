@@ -150,6 +150,13 @@ bin/wb build --no-prune      # keep the old untagged images
 bin/wb init                  # writes $WB_HOME/config.json, lists missing secrets
 ```
 
+**Once workbench is released through
+[BooperNet/deploy](https://github.com/BooperNet/deploy)**, use
+`~/.local/share/boopernet-deploy/bin/wb` instead of `bin/wb`. It's the released
+version, and always uses the released images. A `bin/wb` from a checkout can
+start containers from local images that nobody has approved, so only use it for
+development. See [Deploy](control/README.md#deploy).
+
 `bin/wb build` then removes the old, now-untagged images it left behind:
 `podman image prune -f --filter label=dev.boopernet.workbench.image`. Only
 images carrying that label (set in the three Containerfiles) and no tag are
