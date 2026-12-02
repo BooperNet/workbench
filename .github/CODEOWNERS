@@ -1,6 +1,11 @@
 # Changes to these files need the owner's review, also in automatic merges.
-# This repository contains the limits that agents work under, so every file is
-# listed. The merge bot still saves the merge step after the owner approves.
+# Everything else merges automatically once CI passes. That's safe because
+# nothing on main runs live until the owner approves a release in deploy. These
+# files are the ones that take effect before a release, or that decide what
+# agents can reach, what gets merged, and what the owner sees when approving.
+# The merge bot still does the merge after the owner approves.
+
+# CI, ownership, builds and dependencies: they run before any release.
 /.github/                      @bjornarfl
 Containerfile                  @bjornarfl
 .containerignore               @bjornarfl
@@ -13,25 +18,42 @@ package-lock.json              @bjornarfl
 tsconfig*.json                 @bjornarfl
 vite.config.*                  @bjornarfl
 vitest.config.*                @bjornarfl
+.gitignore                     @bjornarfl
+
+# Agent instructions: agents read them from main right away. READMEs count.
 CLAUDE.md                      @bjornarfl
 AGENTS.md                      @bjornarfl
+README.md                      @bjornarfl
 .mcp.json                      @bjornarfl
 .claude/                       @bjornarfl
 .vscode/                       @bjornarfl
+
 # What agents can reach and do, also its tests.
 /bin/                          @bjornarfl
 /gateway/                      @bjornarfl
 /image/                        @bjornarfl
 /tests/                        @bjornarfl
-# The control plane: scheduler, merge bot, approvals and access.
-/control/src/server/           @bjornarfl
-/control/src/shared/           @bjornarfl
-/control/test/                 @bjornarfl
-# What shows the user changes and takes their approvals.
-/control/src/web/*             @bjornarfl
-/control/src/web/components/   @bjornarfl
-/control/src/web/screens/      @bjornarfl
-# Agents read the READMEs, so they're instructions too. .gitignore decides
-# what can be left out of a commit.
-README.md                      @bjornarfl
-.gitignore                     @bjornarfl
+
+# The control plane's access, merging and approvals: sign-in and routes,
+# config, workbench setup and grants, commands it runs, GitHub reviews as the
+# owner, the merge bot, approved issue text and accepted proposals.
+/control/src/server/app.ts           @bjornarfl
+/control/src/server/auth.ts          @bjornarfl
+/control/src/server/config.ts        @bjornarfl
+/control/src/server/control.ts       @bjornarfl
+/control/src/server/exec.ts          @bjornarfl
+/control/src/server/main.ts          @bjornarfl
+/control/src/server/github.ts        @bjornarfl
+/control/src/server/merger.ts        @bjornarfl
+/control/src/server/merge-github.ts  @bjornarfl
+/control/src/server/plans.ts         @bjornarfl
+/control/src/server/plan-ops.ts      @bjornarfl
+/control/src/server/planner.ts       @bjornarfl
+/control/test/merger.test.ts         @bjornarfl
+/control/test/hardening.test.ts      @bjornarfl
+/control/test/review.test.ts         @bjornarfl
+
+# What shows the owner a change before they approve it.
+/control/src/web/review.ts           @bjornarfl
+/control/src/web/diff.ts             @bjornarfl
+/control/src/web/components/Diff.tsx @bjornarfl
