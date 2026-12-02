@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { narrowings, validHost, withinPattern, tokens, relTime } from "../src/web/format";
 import { href, parse } from "../src/web/router";
-import { applyDecision, getState, inboxCount, initialState, quotaCheck, resetState } from "../src/web/store";
+import { applyDecision, getState, inboxCount, initialState, quotaCheck, resetState, workbenchActions } from "../src/web/store";
 
 describe("host rules", () => {
   it("validates hosts", () => {
@@ -102,5 +102,40 @@ describe("format", () => {
     const now = Date.parse("2026-01-01T12:00:00Z");
     expect(relTime("2026-01-01T11:30:00Z", now)).toBe("30 min ago");
     expect(relTime("2026-01-01T14:00:00Z", now)).toBe("in 2 h");
+  });
+});
+
+describe("workbench actions feed", () => {
+  it("lists every pending request of the workbench, blocked or not", () => {
+    const a = workbenchActions(getState(), "remote");
+    expect(a.pending.map((r) => r.id).sort()).toEqual(["rq-5", "rq-7"]);
+    expect(a.blocked).toEqual([]);
+    expect(workbenchActions(getState(), "cp").blocked.map((r) => r.id)).toEqual(["r-103"]);
+    expect(a.count).toBe(a.pending.length + a.blocked.length + a.pulls.length + a.finished.length);
+    expect(workbenchActions(getState(), "cp").pending).toHaveLength(3);
+  });
+
+  it("keeps other workbenches out and shows history newest first", () => {
+    const s = getState();
+    expect(workbenchActions(s, "scratch").pending).toEqual([]);
+    expect(workbenchActions(s, "scratch").decided.map((r) => r.id)).toEqual(["rq-2"]);
+    expect(workbenchActions(s, "remote").decided.map((r) => r.id)).toEqual(["rq-1"]);
+    expect(workbenchActions(s, "nope").count).toBe(0);
+  });
+
+  it("moves a request from pending to history when decided", () => {
+    const s1 = applyDecision(initialState(), "rq-3", { approve: false });
+    const a = workbenchActions(s1, "cp");
+    expect(a.pending.map((r) => r.id)).not.toContain("rq-3");
+    expect(a.decided[0]?.id).toBe("rq-3");
+  });
+
+  it("counts PRs of the workbench's runs", () => {
+    expect(workbenchActions(getState(), "cp").pulls.every((p) => p.workbench === "cp")).toBe(true);
+  });
+
+  it("routes the actions tab", () => {
+    expect(parse("#/workbenches/cp/actions")).toEqual({ name: "workbench", wb: "cp", tab: "actions" });
+    expect(parse(href({ name: "workbench", wb: "cp", tab: "actions" }))).toEqual({ name: "workbench", wb: "cp", tab: "actions" });
   });
 });
