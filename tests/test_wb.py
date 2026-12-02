@@ -410,7 +410,7 @@ class Decoys(unittest.TestCase):
         orig = wb.podman
         wb.podman = lambda *a, **kw: calls.append((a, kw))
         try:
-            wb.plant_decoys({"name": "t"})
+            wb.plant_decoys(CFG, dict(WB))
         finally:
             wb.podman = orig
         [(args, kw)] = calls
@@ -418,21 +418,70 @@ class Decoys(unittest.TestCase):
         self.assertIn("none", args)
         self.assertIn("10001:10001", args)
         self.assertIn("wb-t-home:/home/agent", args)
-        self.assertEqual(json.loads(kw["input"]), wb.decoys_of("t")["files"])
+        self.assertEqual(json.loads(kw["input"]), {"write": wb.decoys_of("t")["files"], "remove": {}})
 
-    def test_plant_script_writes_missing_or_changed_files_only(self):
+    def chosen(self, **over):
+        write, back = wb.chosen_decoys(CFG, {**WB, **over}, wb.decoys_of("t"))
+        self.assertEqual(set(write) | set(back), set(wb.DECOY_CONFLICTS))
+        return sorted(write)
+
+    def test_left_out_where_the_workbench_can_reach_their_tools(self):
+        everything = [".aws/credentials", ".docker/config.json", ".ssh/id_ed25519"]
+        self.assertEqual(self.chosen(), everything)
+        self.assertEqual(self.chosen(allow=["ghcr.io"]), [".aws/credentials", ".ssh/id_ed25519"])
+        self.assertEqual(self.chosen(allow=["registry-1.docker.io"]), [".aws/credentials", ".ssh/id_ed25519"])
+        self.assertEqual(self.chosen(allow=["s3.eu-north-1.amazonaws.com"]), [".ssh/id_ed25519"])
+        self.assertEqual(self.chosen(allow=["*.example.com", "dockerhub.example.com"]), everything)
+        self.assertEqual(self.chosen(log_only=True), [])
+        self.assertEqual(self.chosen(decoys=False), [])
+
+    def test_hosts_overlap(self):
+        for a, b in (("ghcr.io", "ghcr.io"), ("x.docker.io", "*.docker.io"), ("*.amazonaws.com", "*.s3.amazonaws.com"),
+                     ("GHCR.io.", "ghcr.io")):
+            self.assertTrue(wb.hosts_overlap(a, b), (a, b))
+            self.assertTrue(wb.hosts_overlap(b, a), (b, a))
+        for a, b in (("docker.io", "*.docker.io"), ("notdocker.io", "*.docker.io"), ("ghcr.io", "ghcr.io.evil")):
+            self.assertFalse(wb.hosts_overlap(a, b), (a, b))
+
+    def test_only_on_the_mac(self):
+        d = wb.wb_dir("t")
+        d.mkdir(parents=True, exist_ok=True)
+        wb.save_wb(dict(WB))
+        with redirect_stdout(io.StringIO()):
+            wb.cmd_decoys(SimpleNamespace(name="t", state="off"))
+        self.assertIs(wb.load_wb("t")["decoys"], False)
+        with redirect_stdout(io.StringIO()):
+            wb.cmd_decoys(SimpleNamespace(name="t", state="on"))
+        self.assertNotIn("decoys", wb.load_wb("t"))
+        # Not something a spec (from the control panel or a plan) can set.
+        off = {**WB, "decoys": False}
+        self.assertIs(wb.apply_spec(CFG, dict(off), {"decoys": True})["decoys"], False)
+        self.assertNotIn("decoys", wb.apply_spec(CFG, dict(WB), {"decoys": False}))
+
+    def run_plant(self, home, write, remove):
+        script = wb._PLANT.replace('"/home/agent"', repr(str(home)))
+        proc = subprocess.run([sys.executable, "-I", "-c", script], text=True, capture_output=True,
+                              input=json.dumps({"write": write, "remove": remove}))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_plant_script_never_touches_a_real_config(self):
         home = wb.Path(self.tmp.name) / "home"
-        (home / ".ssh").mkdir(parents=True)
+        (home / ".docker").mkdir(parents=True)
+        (home / ".docker" / "config.json").write_text("real login")
         (home / "keep.txt").write_text("mine")
         files = wb.decoys_of("t")["files"]
-        script = wb._PLANT.replace('"/home/agent"', repr(str(home)))
         for _ in range(2):
-            proc = subprocess.run([sys.executable, "-I", "-c", script], input=json.dumps(files),
-                                  text=True, capture_output=True)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-        for rel, text in files.items():
-            self.assertEqual((home / rel).read_text(), text)
+            self.run_plant(home, files, {})
+        self.assertEqual((home / ".docker" / "config.json").read_text(), "real login")
+        for rel in (".aws/credentials", ".ssh/id_ed25519"):
+            self.assertEqual((home / rel).read_text(), files[rel])
             self.assertEqual((home / rel).stat().st_mode & 0o777, 0o600)
+        # Taken back only while unchanged.
+        (home / ".ssh" / "id_ed25519").write_text("a real key")
+        self.run_plant(home, {}, files)
+        self.assertFalse((home / ".aws" / "credentials").exists())
+        self.assertEqual((home / ".ssh" / "id_ed25519").read_text(), "a real key")
+        self.assertEqual((home / ".docker" / "config.json").read_text(), "real login")
         self.assertEqual((home / "keep.txt").read_text(), "mine")
 
 

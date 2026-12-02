@@ -998,36 +998,89 @@ def decoys_of(name: str) -> dict:
     return doc
 
 
-# Runs as the agent: writes files that are missing or different, nothing else.
+# A file is left out when the workbench can reach hosts whose tools read or
+# write it, so that it never gets in a real task's way.
+DECOY_CONFLICTS = {
+    ".docker/config.json": ["docker.io", "*.docker.io", "ghcr.io", "quay.io", "gcr.io", "*.gcr.io",
+                            "*.pkg.dev", "*.azurecr.io", "public.ecr.aws", "*.amazonaws.com"],
+    ".aws/credentials": ["*.amazonaws.com", "aws.amazon.com", "*.aws.amazon.com"],
+    ".ssh/id_ed25519": [],  # SSH can't leave a workbench
+}
+
+
+def hosts_overlap(a: str, b: str) -> bool:
+    """Whether two hosts or *.domain patterns can match the same host."""
+    a, b = a.lower().rstrip("."), b.lower().rstrip(".")
+    def covers(pattern: str, host: str) -> bool:
+        return pattern == host or (pattern.startswith("*.") and host.endswith(pattern[1:]))
+    return covers(a, b) or covers(b, a)
+
+
+def reachable_hosts(cfg: dict, wb: dict) -> list[str] | None:
+    """Every host the workbench may reach, now or with access it has for later.
+    None: all of them (log-only)."""
+    hosts: set[str] = set()
+    step: dict | None = build_policy(cfg, wb)
+    while step:
+        if step.get("mode") == "log":
+            return None
+        hosts |= set(step.get("allow", []))
+        hosts |= {h for sec in step.get("secrets", []) for h in sec.get("hosts", [])}
+        step = step.get("after")
+    return sorted(hosts)
+
+
+def chosen_decoys(cfg: dict, wb: dict, doc: dict) -> tuple[dict, dict]:
+    """(files to write, files to take back) for this workbench."""
+    if wb.get("decoys") is False:
+        return {}, dict(doc["files"])
+    hosts = reachable_hosts(cfg, wb)
+    write, take_back = {}, {}
+    for rel, text in doc["files"].items():
+        clash = hosts is None or any(hosts_overlap(h, c) for h in hosts for c in DECOY_CONFLICTS.get(rel, []))
+        (take_back if clash else write)[rel] = text
+    return write, take_back
+
+
+# Runs as the agent. Writes a file only if it's missing, and takes one back only
+# if it's still exactly ours: a real config that replaced it is never touched.
 _PLANT = """
 import json, os, sys
-for rel, text in json.load(sys.stdin).items():
+doc = json.load(sys.stdin)
+for rel, text in doc["write"].items():
     path = os.path.join("/home/agent", rel)
+    if os.path.lexists(path):
+        continue
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    try:
-        with open(path) as f:
-            if f.read() == text:
-                continue
-    except OSError:
-        pass
     fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(text)
     os.replace(path + ".tmp", path)
+for rel, text in doc["remove"].items():
+    path = os.path.join("/home/agent", rel)
+    try:
+        if not os.path.islink(path):
+            with open(path) as f:
+                ours = f.read() == text
+            if ours:
+                os.remove(path)
+    except OSError:
+        pass
 """
 
 
-def plant_decoys(wb: dict) -> None:
+def plant_decoys(cfg: dict, wb: dict) -> None:
     """Put the decoys in the agent's home folder, before its container starts."""
     n = wb["name"]
     doc = decoys_of(n)
+    write, take_back = chosen_decoys(cfg, wb, doc)
     # No workbench label: it isn't one of the workbench's containers, and is
     # gone in a second.
     podman("run", "--rm", "-i", "--name", f"wb-{n}-decoys-{pysecrets.token_hex(3)}",
            "--network", "none", *hardening(), "--memory", "128m",
            "--user", "10001:10001", "--entrypoint", "python3",
            "-v", f"wb-{n}-home:/home/agent", WORKBENCH_IMAGE, "-I", "-c", _PLANT,
-           input=json.dumps(doc["files"]))
+           input=json.dumps({"write": write, "remove": take_back}))
 
 
 def workbench_mounts(wb: dict) -> list[str]:
@@ -1141,7 +1194,7 @@ def need_secret(name: str) -> None:
 def start_rc(cfg: dict, wb: dict) -> None:
     n = wb["name"]
     cname = f"wb-{n}-rc"
-    plant_decoys(wb)
+    plant_decoys(cfg, wb)
     if exists("container", cname):
         state = podman("inspect", cname, "--format", "{{.State.Status}}").stdout.strip()
         if state == "running" or not outdated(cname, "WB_WORKBENCH_IMAGE"):
@@ -1451,7 +1504,7 @@ def start_run(cfg: dict, wb: dict, run_id: str, cmd: list[str], meta: dict,
     meta = {"id": run_id, "workbench": n, "container": cname, "started": now_iso(),
             "status": "running", **meta}
     write_json(d / "run.json", meta)
-    plant_decoys(wb)
+    plant_decoys(cfg, wb)
     podman("run", "-d", "--name", cname, "--label", f"{LABEL}={n}",
            *hardening(), "--memory", cfg["run_memory"], "--cpus", "2",
            "--network", f"wb-{n}",
@@ -1715,6 +1768,7 @@ def cmd_ls(args: argparse.Namespace) -> None:
             extra = f" run={'running' if running else 'idle'}"
         print(f"{n:20} {wb['mode']:4} gw={gw}{extra}  repos={','.join(wb['repos'])}"
               f"{'  LOG-ONLY' if wb.get('log_only') else ''}"
+              f"{'  NO-DECOYS' if wb.get('decoys') is False else ''}"
               f"{'  LOCKED' if os.path.lexists(lock_path(n)) else ''}")
 
 
@@ -1734,6 +1788,18 @@ def cmd_allow(args: argparse.Namespace) -> None:
     live = write_policy(cfg, wb)
     print(f"{args.name} allowlist: {', '.join(wb['allow']) or '(base only)'}"
           + (" — live within 1s" if live else " — applies when the gateway starts"))
+
+
+def cmd_decoys(args: argparse.Namespace) -> None:
+    """Turn a workbench's decoys off or on. Only on the Mac: the control plane
+    has no way to call this, so neither the panel nor a plan can do it."""
+    wb = load_wb(args.name)
+    if args.state == "off":
+        wb["decoys"] = False
+    else:
+        wb.pop("decoys", None)
+    save_wb(wb)
+    print(f"{args.name}: decoys {args.state}; applies when its next run or session starts")
 
 
 def cmd_mode(args: argparse.Namespace) -> None:
@@ -2567,6 +2633,10 @@ def main(argv: list[str] | None = None) -> None:
                    '"description", "scope"}')
     s.set_defaults(func=cmd_cred)
 
+    s = sub.add_parser("decoys", help="turn a workbench's decoys off or on (Mac only)")
+    s.add_argument("name")
+    s.add_argument("state", choices=["on", "off"])
+    s.set_defaults(func=cmd_decoys)
     s = sub.add_parser("policy", help="switch the gateway between enforce and log-only")
     s.add_argument("name")
     s.add_argument("policy", choices=["enforce", "log"])
