@@ -9,12 +9,12 @@ describe("reviewing a PR", () => {
     expect(diffUrl(pr())).toBe(`https://github.com/O/r/compare/${BASE}...${X}`);
   });
 
-  it("only allows the commit whose diff was opened", () => {
-    expect(reviewGate(pr(), undefined)).toMatchObject({ ok: false, why: "Open the diff first." });
+  it("allows approving without opening the diff, and says when it changed after opening it", () => {
+    expect(reviewGate(pr(), undefined)).toEqual({ ok: true });
     expect(reviewGate(pr(), X)).toEqual({ ok: true });
     // The page refreshed to a new commit after the diff was opened.
-    expect(reviewGate(pr({ head: Y }), X)).toMatchObject({ ok: false, changed: true });
-    expect(reviewGate(pr({ head: Y }), Y).ok).toBe(true);
+    expect(reviewGate(pr({ head: Y }), X)).toMatchObject({ ok: true, changed: true, why: expect.stringContaining("bbbbbbb") });
+    expect(reviewGate(pr({ head: Y }), Y)).toEqual({ ok: true });
   });
 
   it("never allows a PR for another branch", () => {

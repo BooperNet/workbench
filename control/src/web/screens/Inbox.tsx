@@ -256,13 +256,13 @@ function PrCard({ pr }: { pr: PullRequest }) {
   const own = !!live?.me.github && live.me.github.toLowerCase() === pr.author.toLowerCase();
   const [sendBack, setSendBack] = useState(false);
   const [comment, setComment] = useState("");
-  // The commit whose diff was opened. It stays the same when the page refreshes.
+  // The commit whose diff was opened, to say when the PR has changed since.
   const [seen, setSeen] = useState<string>();
   const [manual, setManual] = useState(false);
   const gate = reviewGate(pr, seen);
   const opened = () => setSeen(pr.head);
   const diff = (
-    <a className={gate.ok ? "btn" : "btn primary"} href={diffUrl(pr)} target="_blank" rel="noreferrer" onClick={opened} onAuxClick={opened}>
+    <a className="btn" href={diffUrl(pr)} target="_blank" rel="noreferrer" onClick={opened} onAuxClick={opened}>
       {gate.changed ? "New diff" : "Diff"} <Icon name="external" size={13} />
     </a>
   );
@@ -293,8 +293,8 @@ function PrCard({ pr }: { pr: PullRequest }) {
         </p>
       )}
       {!needsGithub && gate.why && (
-        <p className={seen || pr.base !== "main" ? "warn-line" : "fine"}>
-          {(seen || pr.base !== "main") && <Icon name="alert" size={14} />} {gate.why}
+        <p className="warn-line">
+          <Icon name="alert" size={14} /> {gate.why}
         </p>
       )}
       {sendBack && (
@@ -320,20 +320,20 @@ function PrCard({ pr }: { pr: PullRequest }) {
           : <button className="btn" onClick={() => setSendBack(true)}>Changes…</button>)}
         {!sendBack && !own && (
           <button className={bot && gate.ok ? "btn primary" : "btn"} disabled={!gate.ok}
-            onClick={() => { if (seen) actions.reviewPr(pr.repo, pr.number, "approve", seen); }}>Approve</button>
+            onClick={() => actions.reviewPr(pr.repo, pr.number, "approve", pr.head)}>Approve</button>
         )}
         {bot && !manual ? (
           <button className="btn" onClick={() => setManual(true)}>Merge it myself…</button>
         ) : (
           <button className={gate.ok && !bot ? "btn primary" : "btn"} disabled={!gate.ok || pr.checks === "failure" || pr.checks === "pending"}
             title={pr.checks === "failure" ? "Checks must pass before merging" : undefined}
-            onClick={() => { if (seen) actions.reviewPr(pr.repo, pr.number, "merge", seen); }}>
+            onClick={() => actions.reviewPr(pr.repo, pr.number, "merge", pr.head)}>
             {own ? "Merge" : "Approve & merge"}
           </button>
         )}
       </div>
       )}
-      <p className="fine">{bot && !manual ? "Approves as you, for the commit whose diff you opened. The merge bot merges it."
+      <p className="fine">{bot && !manual ? `Approves ${pr.head.slice(0, 7)} as you. The merge bot merges it.`
         : bot ? "This merges it as you, instead of the merge bot. Issues that depend on it wait until its issue is closed as completed by you." : own ? "Your own PR: GitHub doesn't allow approving it, so this merges it as you." : "Approves and merges as you through GitHub, never as the bot."}</p>
     </Card>
   );
