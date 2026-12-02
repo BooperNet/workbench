@@ -25,6 +25,7 @@ cache can serve stale content to a long-running process for several seconds.
 - On GitHub hosts, writes must be on the allowlist in github_guard.py. It is
   built in, so no policy or mode turns it off.
 - Requests to GitHub are also checked for credentials (leak_check.py).
+- Values listed in decoys.json lock the workbench at once (decoys.py).
 - Kill switch: repeated blocked attempts lock the workbench. The gateway then
   refuses everything, and restarts to cut open connections. The lock is a file
   that only ``wb unlock`` removes, so it survives restarts.
@@ -58,6 +59,7 @@ from typing import Any
 
 from mitmproxy import ctx, http, tls
 
+import decoys
 import github_guard
 import leak_check
 from agent_api import AGENT_HOST, AgentApi
@@ -567,6 +569,9 @@ class Gateway:
         self._log_lock = threading.Lock()
         self.locked = False
         self._strikes: dict[str, deque[float]] = {k: deque() for k in STRIKE_LIMITS}
+        self.decoys_path = decoys.DEFAULT_PATH
+        self._decoys_raw: bytes | None = None
+        self.decoys: tuple[bytes, ...] = ()
         self.exit = os._exit  # replaced in tests
         self._node_repo: dict[str, str | None] = {}
         self.resolve_node = graphql_node_repo  # replaced in tests
@@ -578,6 +583,7 @@ class Gateway:
         loader.add_option("gateway_policy_seed", str, SEED_POLICY,
                           "Policy used while the live path does not exist")
         loader.add_option("gateway_log", str, DEFAULT_LOG, "Egress log path (JSONL)")
+        loader.add_option("gateway_decoys", str, decoys.DEFAULT_PATH, "Decoy credentials (JSON)")
 
     def configure(self, updated: set[str]) -> None:
         if "gateway_log" in updated:
@@ -587,6 +593,10 @@ class Gateway:
             if self.locked:
                 # Not an error: mitmdump exits if one is logged during startup.
                 log.warning("this workbench is locked; everything is refused")
+        if "gateway_decoys" in updated:
+            self.decoys_path = ctx.options.gateway_decoys
+            self._decoys_raw = None
+            self.reload_decoys()
         if "gateway_policy_seed" in updated:
             self.seed_path = ctx.options.gateway_policy_seed
         if "gateway_policy" in updated or "gateway_policy_seed" in updated:
@@ -609,6 +619,7 @@ class Gateway:
         if not force and now - self._policy_checked < 1.0:
             return
         self._policy_checked = now
+        self.reload_decoys()
         raw = self._policy_raw
         try:
             try:
@@ -634,6 +645,35 @@ class Gateway:
             except (ValueError, KeyError, TypeError, AttributeError) as e:
                 log.error(f"policy expired and its successor is invalid, denying all: {e}")
                 self.policy, self._policy_doc = Policy(), {}
+
+    def reload_decoys(self) -> None:
+        """Apply a new decoys file. Missing or broken: the last good one stays."""
+        try:
+            with open(self.decoys_path, "rb") as f:
+                raw = f.read()
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            log.warning(f"decoys unreadable, keeping the current ones: {e}")
+            return
+        if raw == self._decoys_raw:
+            return
+        self._decoys_raw = raw
+        try:
+            self.decoys = decoys.parse(raw)
+        except (ValueError, TypeError) as e:
+            log.error(f"invalid decoys file, keeping the current ones: {e}")
+            return
+        self.record({"event": "decoys_loaded", "count": len(self.decoys)})
+
+    def decoy_seen(self, flow: http.HTTPFlow, entry: dict[str, Any], host: str) -> None:
+        """A decoy credential was sent: refuse, and lock the workbench at once."""
+        # The request's text isn't logged: it may hold the decoy.
+        self.record({**entry, "path": "(hidden)", "action": "deny", "why": "decoy"})
+        deny(flow, 403, LOCKED)
+        if not self.locked:
+            self.lock_down(f"a decoy credential was sent to {host}. Something in the "
+                           "workbench went looking for secrets")
 
     def _use(self, doc: dict[str, Any]) -> None:
         doc = current_policy(doc)
@@ -706,6 +746,10 @@ class Gateway:
             self.record({**base, "action": "deny", "why": "locked"})
             deny(flow, 403, LOCKED)
             return
+        # A host name can carry data too, for example "<secret>.example.com".
+        if decoys.found((n.lower() for n in self.decoys), host, {}, ()):  # host is lower case
+            self.decoy_seen(flow, {**base, "host": "(hidden)"}, "a host name")
+            return
         if self.policy.mode != "log" and port not in self.policy.connect_ports:
             self.record({**base, "action": "deny", "why": "port"})
             deny(flow, 403, f"port {port} is not allowed (HTTPS on 443 only)")
@@ -737,6 +781,16 @@ class Gateway:
             self.record({**base, "path": "(hidden)", "action": "deny", "why": "locked"})
             deny(flow, 403, LOCKED)
             return
+
+        # Checked before anything else uses the request.
+        if self.decoys:
+            raw = None if req.stream else req.raw_content
+            bodies = [raw]
+            if raw and req.headers.get("content-encoding"):
+                bodies.append(req.get_content(strict=False))
+            if decoys.found(self.decoys, f"{host}{req.path}", req.headers, bodies):
+                self.decoy_seen(flow, base, host)
+                return
 
         if host == AGENT_HOST:
             # Answered here in every mode, never forwarded.

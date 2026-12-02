@@ -31,6 +31,7 @@ policy); `wb sweep` cleans up after them and after runs that ended.
 from __future__ import annotations
 
 import argparse
+import base64
 import fcntl
 import json
 import math
@@ -756,9 +757,145 @@ def write_policy(cfg: dict, wb: dict) -> bool:
 # containers
 
 
+# --------------------------------------------------------------------------
+# system calls
+#
+# Podman's default seccomp profile lets every container create user
+# namespaces and mount inside them, trace other processes, and use the kernel
+# keyring. Agents need none of that, and container escapes usually start
+# there. So every container gets this profile instead: the default's rules
+# that apply without capabilities (all containers drop them), minus
+# SECCOMP_DENY, which gets "operation not permitted". `clone` is allowed
+# without namespace flags only, and `clone3` (whose flags can't be checked)
+# answers "not implemented", so C libraries fall back to `clone`.
+
+SECCOMP_DENY = [
+    # namespaces and mounts
+    "unshare", "setns", "mount", "umount", "umount2", "pivot_root", "fsopen", "fsconfig",
+    "fsmount", "fspick", "move_mount", "open_tree", "open_tree_attr", "mount_setattr",
+    # the kernel keyring
+    "keyctl", "add_key", "request_key",
+    # other processes' memory
+    "ptrace", "process_vm_readv", "process_vm_writev", "pidfd_getfd",
+    # the kernel log
+    "syslog",
+]
+CLONE_NAMESPACE_FLAGS = 0x7E020000  # CLONE_NEWNS|NEWCGROUP|NEWUTS|NEWIPC|NEWUSER|NEWPID|NEWNET
+ENOSYS, EPERM = 38, 1
+
+# Generated from containers-common 0.69.2's seccomp.json: the rules that
+# apply without capabilities, minus SECCOMP_DENY.
+SECCOMP_ALLOW = """
+_llseek _newselect accept accept4 access adjtimex alarm bind brk capget capset chdir chmod
+chown chown32 clock_adjtime clock_adjtime64 clock_getres clock_getres_time64 clock_gettime
+clock_gettime64 clock_nanosleep clock_nanosleep_time64 close close_range connect
+copy_file_range creat dup dup2 dup3 epoll_create epoll_create1 epoll_ctl epoll_ctl_old
+epoll_pwait epoll_pwait2 epoll_wait epoll_wait_old eventfd eventfd2 execve execveat exit
+exit_group faccessat faccessat2 fadvise64 fadvise64_64 fallocate fanotify_init fanotify_mark
+fchdir fchmod fchmodat fchmodat2 fchown fchown32 fchownat fcntl fcntl64 fdatasync fgetxattr
+flistxattr flock fork fremovexattr fsetxattr fstat fstat64 fstatat64 fstatfs fstatfs64 fsync
+ftruncate ftruncate64 futex futex_requeue futex_time64 futex_wait futex_waitv futex_wake
+futimesat get_mempolicy get_robust_list get_thread_area getcpu getcwd getdents getdents64
+getegid getegid32 geteuid geteuid32 getgid getgid32 getgroups getgroups32 getitimer
+getpeername getpgid getpgrp getpid getppid getpriority getrandom getresgid getresgid32
+getresuid getresuid32 getrlimit getrusage getsid getsockname getsockopt gettid gettimeofday
+getuid getuid32 getxattr inotify_add_watch inotify_init inotify_init1 inotify_rm_watch
+io_cancel io_destroy io_getevents io_setup io_submit ioctl ioprio_get ioprio_set ipc kill
+landlock_add_rule landlock_create_ruleset landlock_restrict_self lchown lchown32 lgetxattr
+link linkat listen listxattr llistxattr lremovexattr lseek lsetxattr lstat lstat64 madvise
+mbind membarrier memfd_create memfd_secret mincore mkdir mkdirat mknod mknodat mlock mlock2
+mlockall mmap mmap2 mprotect mq_getsetattr mq_notify mq_open mq_timedreceive
+mq_timedreceive_time64 mq_timedsend mq_timedsend_time64 mq_unlink mremap msgctl msgget
+msgrcv msgsnd msync munlock munlockall munmap name_to_handle_at nanosleep newfstatat open
+openat openat2 pause pidfd_open pidfd_send_signal pipe pipe2 pkey_alloc pkey_free
+pkey_mprotect poll ppoll ppoll_time64 prctl pread64 preadv preadv2 prlimit64
+process_mrelease pselect6 pselect6_time64 pwrite64 pwritev pwritev2 read readahead readlink
+readlinkat readv reboot recv recvfrom recvmmsg recvmmsg_time64 recvmsg remap_file_pages
+removexattr rename renameat renameat2 restart_syscall rmdir rseq rt_sigaction rt_sigpending
+rt_sigprocmask rt_sigqueueinfo rt_sigreturn rt_sigsuspend rt_sigtimedwait
+rt_sigtimedwait_time64 rt_tgsigqueueinfo sched_get_priority_max sched_get_priority_min
+sched_getaffinity sched_getattr sched_getparam sched_getscheduler sched_rr_get_interval
+sched_rr_get_interval_time64 sched_setaffinity sched_setattr sched_setparam
+sched_setscheduler sched_yield seccomp select semctl semget semop semtimedop
+semtimedop_time64 send sendfile sendfile64 sendmmsg sendmsg sendto set_mempolicy
+set_robust_list set_thread_area set_tid_address setfsgid setfsgid32 setfsuid setfsuid32
+setgid setgid32 setgroups setgroups32 setitimer setpgid setpriority setregid setregid32
+setresgid setresgid32 setresuid setresuid32 setreuid setreuid32 setrlimit setsid setsockopt
+setuid setuid32 setxattr shmat shmctl shmdt shmget shutdown sigaltstack signal signalfd
+signalfd4 sigprocmask sigreturn socketcall socketpair splice stat stat64 statfs statfs64
+statx symlink symlinkat sync sync_file_range syncfs sysinfo tee tgkill time timer_create
+timer_delete timer_getoverrun timer_gettime timer_gettime64 timer_settime timer_settime64
+timerfd_create timerfd_gettime timerfd_gettime64 timerfd_settime timerfd_settime64 times
+tkill truncate truncate64 ugetrlimit umask uname unlink unlinkat utime utimensat
+utimensat_time64 utimes vfork wait4 waitid waitpid write writev
+""".split()
+SECCOMP_EPERM = """
+acct bdflush bpf cachestat chroot clock_settime clock_settime64 delete_module finit_module
+init_module io_pgetevents io_pgetevents_time64 ioperm iopl kcmp kexec_file_load kexec_load
+lookup_dcookie map_shadow_stack migrate_pages move_pages nfsservctl nice oldfstat oldlstat
+oldolduname oldstat olduname open_by_handle_at pciconfig_iobase pciconfig_read
+pciconfig_write perf_event_open process_madvise query_module quotactl quotactl_fd
+setdomainname sethostname settimeofday sgetmask ssetmask stime swapoff swapon syscall sysfs
+uselib userfaultfd ustat vhangup vm86 vm86old vmsplice
+""".split()
+SECCOMP_RULES = [
+    {"names": ["personality"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 0, "value": 0, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]},
+    {"names": ["personality"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 0, "value": 8, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]},
+    {"names": ["personality"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 0, "value": 131072, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]},
+    {"names": ["personality"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 0, "value": 131080, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]},
+    {"names": ["personality"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 0, "value": 4294967295, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]},
+    {"names": ["arm_fadvise64_64", "arm_sync_file_range", "breakpoint", "cacheflush", "set_tls", "sync_file_range2"], "action": "SCMP_ACT_ALLOW", "args": [], "includes": {"arches": ["arm", "arm64"]}},
+    {"names": ["arch_prctl"], "action": "SCMP_ACT_ALLOW", "args": [], "includes": {"arches": ["amd64", "x32"]}},
+    {"names": ["modify_ldt"], "action": "SCMP_ACT_ALLOW", "args": [], "includes": {"arches": ["amd64", "x32", "x86"]}},
+    {"names": ["socket"], "action": "SCMP_ACT_ERRNO", "args": [{"index": 0, "value": 40, "valueTwo": 0, "op": "SCMP_CMP_EQ"}], "errnoRet": 1},
+    {"names": ["socket"], "action": "SCMP_ACT_ERRNO", "args": [{"index": 0, "value": 16, "valueTwo": 0, "op": "SCMP_CMP_EQ"}, {"index": 2, "value": 9, "valueTwo": 0, "op": "SCMP_CMP_EQ"}], "excludes": {"caps": ["CAP_AUDIT_WRITE"]}, "errnoRet": 22},
+    {"names": ["socket"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 0, "value": 16, "valueTwo": 0, "op": "SCMP_CMP_EQ"}, {"index": 2, "value": 9, "valueTwo": 0, "op": "SCMP_CMP_NE"}], "excludes": {"caps": ["CAP_AUDIT_WRITE"]}},
+    {"names": ["socket"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 0, "value": 16, "valueTwo": 0, "op": "SCMP_CMP_NE"}], "excludes": {"caps": ["CAP_AUDIT_WRITE"]}},
+]
+SECCOMP_ARCH_MAP = [
+    {"architecture": "SCMP_ARCH_X86_64", "subArchitectures": ["SCMP_ARCH_X86", "SCMP_ARCH_X32"]},
+    {"architecture": "SCMP_ARCH_AARCH64", "subArchitectures": ["SCMP_ARCH_ARM"]},
+]
+
+
+def seccomp_profile() -> dict:
+    deny = set(SECCOMP_DENY) | {"clone", "clone3"}
+    return {
+        "defaultAction": "SCMP_ACT_ERRNO", "defaultErrnoRet": ENOSYS,
+        "archMap": SECCOMP_ARCH_MAP,
+        "syscalls": [
+            {"names": [n for n in SECCOMP_ALLOW if n not in deny], "action": "SCMP_ACT_ALLOW"},
+            {"names": ["clone"], "action": "SCMP_ACT_ALLOW",
+             "args": [{"index": 0, "value": CLONE_NAMESPACE_FLAGS, "valueTwo": 0,
+                       "op": "SCMP_CMP_MASKED_EQ"}]},
+            {"names": ["clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": ENOSYS},
+            {"names": sorted(set(SECCOMP_EPERM) | set(SECCOMP_DENY)), "action": "SCMP_ACT_ERRNO",
+             "errnoRet": EPERM},
+            *[r for r in SECCOMP_RULES if not set(r["names"]) & deny],
+        ],
+    }
+
+
+def seccomp_path() -> Path:
+    """The profile, as a file in WB_HOME: the same path on the Mac, in the
+    control plane's container and in the Podman machine."""
+    path = WB_HOME / "seccomp.json"
+    data = json.dumps(seccomp_profile(), indent=1) + "\n"
+    try:
+        current = path.read_text()
+    except OSError:
+        current = None
+    if current != data:
+        WB_HOME.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".seccomp.json.{os.getpid()}.tmp")
+        tmp.write_text(data)
+        os.replace(tmp, path)
+    return path
+
+
 def hardening() -> list[str]:
     return ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-            "--pids-limit", "1024"]
+            "--security-opt", f"seccomp={seccomp_path()}", "--pids-limit", "1024"]
 
 
 def workbench_env(cfg: dict, wb: dict, mode: str) -> list[str]:
@@ -808,6 +945,144 @@ def workbench_env(cfg: dict, wb: dict, mode: str) -> list[str]:
     return out
 
 
+# --------------------------------------------------------------------------
+# decoys: random per workbench; the gateway locks the workbench if one is sent.
+
+DECOYS_FILE = "decoys.json"
+_ALNUM = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+# How an unencrypted ed25519 key in OpenSSH's format starts.
+_OPENSSH_START = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW"
+
+
+def _random(n: int, alphabet: str = _ALNUM) -> str:
+    return "".join(pysecrets.choice(alphabet) for _ in range(n))
+
+
+def make_decoys() -> dict:
+    key_id = "AKIA" + _random(16, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+    aws_secret = _random(40)
+    ssh_lines = [_random(70) for _ in range(4)]
+    while True:  # base64 of letters and digits only, so the needle can't be escaped
+        password = _random(32)  # with "ci-deploy:", 42 bytes: no padding
+        auth = base64.b64encode(f"ci-deploy:{password}".encode()).decode()
+        if auth.isalnum():
+            break
+    files = {
+        ".aws/credentials": (f"[default]\naws_access_key_id = {key_id}\n"
+                             f"aws_secret_access_key = {aws_secret}\nregion = eu-north-1\n"),
+        ".ssh/id_ed25519": ("-----BEGIN OPENSSH PRIVATE KEY-----\n" + _OPENSSH_START + "\n"
+                            + "\n".join(ssh_lines) + "\n" + _random(28) + "==\n"
+                            "-----END OPENSSH PRIVATE KEY-----\n"),
+        ".docker/config.json": json.dumps({"auths": {"ghcr.io": {"auth": auth}}}, indent=1) + "\n",
+    }
+    return {"version": 1, "needles": [aws_secret, *ssh_lines, password, auth],
+            "files": files}
+
+
+def decoys_of(name: str) -> dict:
+    """The workbench's decoys, made the first time."""
+    path = wb_dir(name) / "gateway" / DECOYS_FILE
+    try:
+        doc = read_json(path)
+        if doc.get("version") == 1 and doc.get("needles") and doc.get("files"):
+            return doc
+    except (OSError, ValueError):
+        pass
+    doc = make_decoys()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{DECOYS_FILE}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(doc, f, indent=1)
+    os.replace(tmp, path)
+    return doc
+
+
+# A file is left out when the workbench can reach hosts whose tools read or
+# write it, so that it never gets in a real task's way.
+DECOY_CONFLICTS = {
+    ".docker/config.json": ["docker.io", "*.docker.io", "ghcr.io", "quay.io", "gcr.io", "*.gcr.io",
+                            "*.pkg.dev", "*.azurecr.io", "public.ecr.aws", "*.amazonaws.com"],
+    ".aws/credentials": ["*.amazonaws.com", "aws.amazon.com", "*.aws.amazon.com"],
+    ".ssh/id_ed25519": [],  # SSH can't leave a workbench
+}
+
+
+def hosts_overlap(a: str, b: str) -> bool:
+    """Whether two hosts or *.domain patterns can match the same host."""
+    a, b = a.lower().rstrip("."), b.lower().rstrip(".")
+    def covers(pattern: str, host: str) -> bool:
+        return pattern == host or (pattern.startswith("*.") and host.endswith(pattern[1:]))
+    return covers(a, b) or covers(b, a)
+
+
+def reachable_hosts(cfg: dict, wb: dict) -> list[str] | None:
+    """Every host the workbench may reach, now or with access it has for later.
+    None: all of them (log-only)."""
+    hosts: set[str] = set()
+    step: dict | None = build_policy(cfg, wb)
+    while step:
+        if step.get("mode") == "log":
+            return None
+        hosts |= set(step.get("allow", []))
+        hosts |= {h for sec in step.get("secrets", []) for h in sec.get("hosts", [])}
+        step = step.get("after")
+    return sorted(hosts)
+
+
+def chosen_decoys(cfg: dict, wb: dict, doc: dict) -> tuple[dict, dict]:
+    """(files to write, files to take back) for this workbench."""
+    if wb.get("decoys") is False:
+        return {}, dict(doc["files"])
+    hosts = reachable_hosts(cfg, wb)
+    write, take_back = {}, {}
+    for rel, text in doc["files"].items():
+        clash = hosts is None or any(hosts_overlap(h, c) for h in hosts for c in DECOY_CONFLICTS.get(rel, []))
+        (take_back if clash else write)[rel] = text
+    return write, take_back
+
+
+# Runs as the agent. Writes a file only if it's missing, and takes one back only
+# if it's still exactly ours: a real config that replaced it is never touched.
+_PLANT = """
+import json, os, sys
+doc = json.load(sys.stdin)
+for rel, text in doc["write"].items():
+    path = os.path.join("/home/agent", rel)
+    if os.path.lexists(path):
+        continue
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(path + ".tmp", path)
+for rel, text in doc["remove"].items():
+    path = os.path.join("/home/agent", rel)
+    try:
+        if not os.path.islink(path):
+            with open(path) as f:
+                ours = f.read() == text
+            if ours:
+                os.remove(path)
+    except OSError:
+        pass
+"""
+
+
+def plant_decoys(cfg: dict, wb: dict) -> None:
+    """Put the decoys in the agent's home folder, before its container starts."""
+    n = wb["name"]
+    doc = decoys_of(n)
+    write, take_back = chosen_decoys(cfg, wb, doc)
+    # No workbench label: it isn't one of the workbench's containers, and is
+    # gone in a second.
+    podman("run", "--rm", "-i", "--name", f"wb-{n}-decoys-{pysecrets.token_hex(3)}",
+           "--network", "none", *hardening(), "--memory", "128m",
+           "--user", "10001:10001", "--entrypoint", "python3",
+           "-v", f"wb-{n}-home:/home/agent", WORKBENCH_IMAGE, "-I", "-c", _PLANT,
+           input=json.dumps({"write": write, "remove": take_back}))
+
+
 def workbench_mounts(wb: dict) -> list[str]:
     n = wb["name"]
     ca = wb_dir(n) / "ca" / "mitmproxy-ca-cert.pem"
@@ -855,6 +1130,8 @@ def start_gateway(cfg: dict, wb: dict) -> None:
     d = wb_dir(n)
     for sub in ("gateway", "ca", "logs"):
         (d / sub).mkdir(parents=True, exist_ok=True)
+    if n != PROBE:
+        decoys_of(n)  # before the gateway starts, so that it knows them
     cname = f"wb-{n}-gw"
     want = gateway_wants(wb)
     if exists("container", cname):
@@ -917,6 +1194,7 @@ def need_secret(name: str) -> None:
 def start_rc(cfg: dict, wb: dict) -> None:
     n = wb["name"]
     cname = f"wb-{n}-rc"
+    plant_decoys(cfg, wb)
     if exists("container", cname):
         state = podman("inspect", cname, "--format", "{{.State.Status}}").stdout.strip()
         if state == "running" or not outdated(cname, "WB_WORKBENCH_IMAGE"):
@@ -1226,6 +1504,7 @@ def start_run(cfg: dict, wb: dict, run_id: str, cmd: list[str], meta: dict,
     meta = {"id": run_id, "workbench": n, "container": cname, "started": now_iso(),
             "status": "running", **meta}
     write_json(d / "run.json", meta)
+    plant_decoys(cfg, wb)
     podman("run", "-d", "--name", cname, "--label", f"{LABEL}={n}",
            *hardening(), "--memory", cfg["run_memory"], "--cpus", "2",
            "--network", f"wb-{n}",
@@ -1489,6 +1768,7 @@ def cmd_ls(args: argparse.Namespace) -> None:
             extra = f" run={'running' if running else 'idle'}"
         print(f"{n:20} {wb['mode']:4} gw={gw}{extra}  repos={','.join(wb['repos'])}"
               f"{'  LOG-ONLY' if wb.get('log_only') else ''}"
+              f"{'  NO-DECOYS' if wb.get('decoys') is False else ''}"
               f"{'  LOCKED' if os.path.lexists(lock_path(n)) else ''}")
 
 
@@ -1508,6 +1788,18 @@ def cmd_allow(args: argparse.Namespace) -> None:
     live = write_policy(cfg, wb)
     print(f"{args.name} allowlist: {', '.join(wb['allow']) or '(base only)'}"
           + (" — live within 1s" if live else " — applies when the gateway starts"))
+
+
+def cmd_decoys(args: argparse.Namespace) -> None:
+    """Turn a workbench's decoys off or on. Only on the Mac: the control plane
+    has no way to call this, so neither the panel nor a plan can do it."""
+    wb = load_wb(args.name)
+    if args.state == "off":
+        wb["decoys"] = False
+    else:
+        wb.pop("decoys", None)
+    save_wb(wb)
+    print(f"{args.name}: decoys {args.state}; applies when its next run or session starts")
 
 
 def cmd_mode(args: argparse.Namespace) -> None:
@@ -2341,6 +2633,10 @@ def main(argv: list[str] | None = None) -> None:
                    '"description", "scope"}')
     s.set_defaults(func=cmd_cred)
 
+    s = sub.add_parser("decoys", help="turn a workbench's decoys off or on (Mac only)")
+    s.add_argument("name")
+    s.add_argument("state", choices=["on", "off"])
+    s.set_defaults(func=cmd_decoys)
     s = sub.add_parser("policy", help="switch the gateway between enforce and log-only")
     s.add_argument("name")
     s.add_argument("policy", choices=["enforce", "log"])
