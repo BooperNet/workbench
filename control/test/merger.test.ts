@@ -6,8 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseAutomerge } from "../src/server/config.ts";
 import { CommandError } from "../src/server/exec.ts";
 import { GitHub } from "../src/server/github.ts";
-import { ACTIONS_APP_ID, checkResult, MergeGitHub, type CheckResult, type MergeCommit, type MergePull } from "../src/server/merge-github.ts";
-import { MAX_UNRELEASED, Merger, type MergeConfig } from "../src/server/merger.ts";
+import { ACTIONS_APP_ID, checkResult, DEPS_PERMISSIONS, MergeGitHub, type CheckResult, type MergeCommit, type MergePull, type PullCommit, type PullFile } from "../src/server/merge-github.ts";
+import { DEPENDABOT, DependabotMerger, dependabotUpdates, MAX_UNRELEASED, Merger, updateProblem, type DepsConfig, type MergeConfig } from "../src/server/merger.ts";
 import type { PlanData, PlanIssueData } from "../src/server/plan-github.ts";
 import { Plans, type PlanDeps, type RunInfo } from "../src/server/plans.ts";
 import { attemptHashes, contentHash, contentOf, statusOf, type Closed } from "../src/server/schedule.ts";
@@ -529,6 +529,18 @@ describe("config", () => {
     }
     for (const c of [null, undefined, {}, { automerge: ok.automerge }, { ...ok, github: { git_name: "person" } }]) expect(parseAutomerge(c)).toBeUndefined();
   });
+
+  it("turns on Dependabot merges only with their own App, for repositories that are on", () => {
+    const deps = { app_id: "3", installation_id: 4, login: "deps[bot]", repos: ["O/r"] };
+    const on = (d: object) => parseAutomerge({ ...ok, automerge: { ...ok.automerge, dependabot: d } });
+    expect(on(deps)).toMatchObject({ login: BOT, dependabot: { appId: "3", installationId: "4", login: "deps[bot]", repos: { "o/r": "ci / result" } } });
+    for (const over of [{ repos: [] }, { repos: ["O/other"] }, { repos: "O/r" }, { app_id: "1" }, { app_id: "x" }, { installation_id: undefined },
+      { login: BOT }, { login: AGENT }, { login: DEPENDABOT }, { login: "deps" }]) {
+      const c = on({ ...deps, ...over });
+      expect(c?.login, JSON.stringify(over)).toBe(BOT); // the merge bot stays on
+      expect(c?.dependabot, JSON.stringify(over)).toBeUndefined();
+    }
+  });
 });
 
 describe("GitHub client", () => {
@@ -555,6 +567,22 @@ describe("GitHub client", () => {
     ]);
   });
 
+  it("asks for workflow access only for the Dependabot merge bot, and reads PR files and commits", async () => {
+    const { calls, gh } = client((path) => (path.includes("/files") ? [{ filename: "package.json", status: "modified" }]
+      : [{ sha: HEAD, parents: [{ sha: MAIN }], author: { login: DEPENDABOT }, committer: { login: "web-flow" },
+        commit: { message: "m", verification: { verified: true, reason: "valid" } } }]));
+    const keyed = new MergeGitHub(new GitHub({}, "/nonexistent", (async (url: string, init: RequestInit = {}) => {
+      calls.push({ path: String(url), method: init.method ?? "GET", body: init.body ? JSON.parse(String(init.body)) : undefined });
+      return new Response(JSON.stringify({ token: "t", expires_at: new Date(Date.now() + 3.6e6).toISOString() }));
+    }) as unknown as typeof fetch), () => ({ appId: "3", installationId: "4", keyFile: (gh as any).app().keyFile, permissions: DEPS_PERMISSIONS }));
+    await keyed.main("O/r").catch(() => undefined);
+    expect(calls[0]!.body.permissions).toEqual({ metadata: "read", contents: "write", pull_requests: "write", checks: "read", workflows: "write" });
+    expect(await gh.files("O/r", 7)).toEqual([{ name: "package.json", status: "modified" }]);
+    expect(await gh.commits("O/r", 7)).toEqual([{ sha: HEAD, parents: [MAIN], author: DEPENDABOT, committer: "web-flow", verified: true, message: "m" }]);
+    const long = client(() => Array.from({ length: 100 }, () => ({ filename: "package.json", status: "modified" }))).gh;
+    await expect(long.files("O/r", 7)).rejects.toThrow("too long");
+  });
+
   it("only counts the user's own current approval of that commit", async () => {
     const r = (id: number, state: string, over: object = {}) => ({ id, state, commit_id: HEAD, user: { login: "BjornarFL" }, ...over });
     const ask = (reviews: object[], user = ME) => client(() => reviews).gh.approval("O/r", 7, HEAD, user);
@@ -576,5 +604,203 @@ describe("GitHub client", () => {
     expect(await release({ version: 1, apps: {} })).toBeUndefined();
     await expect(release({ version: 2, apps: {} })).rejects.toThrow("unknown format");
     await expect(release({ version: 1, apps: { r: "main" } })).rejects.toThrow("no valid commit");
+  });
+});
+
+describe("Dependabot", () => {
+  const DEPS = "deps[bot]";
+  const message = (...updates: [string, string, string][]) => `Bump things\n\nBody text\n\n---\nupdated-dependencies:\n${
+    updates.map(([n, v, t]) => `- dependency-name: ${n}\n  dependency-version: '${v}'\n  dependency-type: direct:production\n  update-type: version-update:semver-${t}\n  dependency-group: g`).join("\n")
+  }\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>`;
+  const depCommit = (over: Partial<PullCommit> = {}): PullCommit => ({
+    sha: HEAD, parents: [MAIN], author: DEPENDABOT, committer: "web-flow", verified: true, message: message(["vite", "7.1.2", "patch"]), ...over,
+  });
+
+  function deps() {
+    const w = {
+      now: T0, main: MAIN, behind: 0, unreleased: 0, released: RELEASED as string | undefined, parentAhead: 0,
+      list: [{ number: 9, author: DEPENDABOT }] as { number: number; author: string }[],
+      pull: { number: 9, state: "open", draft: false, merged: false, author: DEPENDABOT, created: "", base: "main", branch: "dependabot/npm_and_yarn/vite-7.1.2",
+        headRepo: "O/r", head: HEAD, mergeable: true } as MergePull,
+      files: [{ name: "package.json", status: "modified" }, { name: "control/package-lock.json", status: "modified" }] as PullFile[],
+      commits: [depCommit()],
+      checks: { [HEAD]: "success", [MAIN]: "success", [UPDATED]: "success" } as Record<string, CheckResult>,
+      merges: [] as string[], updates: [] as string[], audit: [] as string[], notes: 0, mergeError: undefined as Error | undefined,
+      config: { login: DEPS, repos: { "o/r": "ci / result" } } as DepsConfig | undefined,
+    };
+    const merger = new DependabotMerger({
+      config: () => w.config, now: () => w.now, notify: () => { w.notes++; },
+      audit: (a, t, d, actor) => { w.audit.push(`${actor}: ${a} ${t}${a.startsWith("merged") ? ` (${d})` : ""}`); },
+      github: {
+        openPulls: async () => structuredClone(w.list),
+        pull: async () => structuredClone(w.pull),
+        files: async () => structuredClone(w.files),
+        commits: async () => structuredClone(w.commits),
+        check: async (_r, s) => w.checks[s] ?? "missing",
+        main: async () => w.main,
+        compare: async (_r, base, head) => (base === RELEASED ? { ahead: w.unreleased, behind: 0 }
+          : head === sha("7") ? { ahead: w.parentAhead, behind: 0 } : { ahead: 1, behind: w.behind }),
+        released: async () => w.released,
+        updateBranch: async (_r, n, h) => { w.updates.push(`${n} ${h}`); },
+        merge: async (_r, n, h) => { w.merges.push(`${n} ${h}`); if (w.mergeError) throw w.mergeError; return DONE; },
+      },
+    });
+    return { w, merger, why: () => merger.handling("O/r", 9) };
+  }
+
+  it("reads the updates in Dependabot's commit message", () => {
+    expect(dependabotUpdates(message(["a", "1.2.3", "patch"], ["@b/c", "2.1.0", "minor"]))).toEqual([
+      { name: "a", version: "1.2.3", type: "version-update:semver-patch" }, { name: "@b/c", version: "2.1.0", type: "version-update:semver-minor" }]);
+    for (const m of ["Bump a", "x\n---\nupdated-dependencies:\n- dependency-name: a\n", "x\n---\nupdated-dependencies:\n...\n",
+      `${message(["a", "1", "patch"])}\n---\nupdated-dependencies:\n- dependency-name: b\n...`, "x\n---\nupdated-dependencies:\nrandom: line\n...\n",
+      "x\n---\nupdated-dependencies:\n- dependency-name: a\n  dependency-version: '1.0.1'\n  update-type: version-update:semver-patch\nrandom\n...\n"]) {
+      expect(dependabotUpdates(m), m).toBeUndefined();
+    }
+    expect(updateProblem({ name: "a", version: "1.2.3", type: "version-update:semver-minor" })).toBeUndefined();
+    expect(updateProblem({ name: "a", version: "0.2.3", type: "version-update:semver-patch" })).toBeUndefined();
+    expect(updateProblem({ name: "a", version: "2.0.0", type: "version-update:semver-major" })).toContain("major");
+    expect(updateProblem({ name: "a", version: "0.3.0", type: "version-update:semver-minor" })).toContain("below 1.0");
+    expect(updateProblem({ name: "a", version: "v0.3.0", type: "version-update:semver-minor" })).toContain("below 1.0");
+    expect(updateProblem({ name: "node", version: "25-slim" })).toContain("didn't say");
+  });
+
+  it("merges a patch or minor update with the tested commit, once", async () => {
+    const { w, merger } = deps();
+    w.commits = [depCommit({ message: message(["vite", "7.1.2", "patch"], ["actions/checkout", "4.3.0", "minor"]) })];
+    w.files.push({ name: ".github/workflows/ci.yml", status: "modified" });
+    await merger.round();
+    expect(w.merges).toEqual([`9 ${HEAD}`]);
+    expect(w.audit).toEqual([`dependabot merge bot: merged Dependabot PR automatically o/r#9 (vite 7.1.2, actions/checkout 4.3.0; tested commit aaaaaaa, on main as ddddddd)`]);
+    expect(w.notes).toBe(0);
+  });
+
+  it("is off without config and for other repositories, and ignores other authors' PRs", async () => {
+    for (const config of [undefined, { login: DEPS, repos: {} }, { login: DEPS, repos: { "o/other": "ci / result" } }] as (DepsConfig | undefined)[]) {
+      const { w, merger, why } = deps();
+      w.config = config;
+      await merger.round();
+      expect(w.merges, JSON.stringify(config)).toEqual([]);
+      expect(why()).toBeUndefined();
+    }
+    const { w, merger } = deps();
+    w.list = [{ number: 9, author: AGENT }];
+    await merger.round();
+    expect(w.merges).toEqual([]);
+  });
+
+  it("leaves majors, 0.x minors, Docker images and unlisted updates to the user, and says why once", async () => {
+    const cases: [string, Partial<PullCommit>][] = [
+      ["major update", { message: message(["vite", "8.0.0", "major"]) }],
+      ["below 1.0", { message: message(["vite", "7.1.2", "patch"], ["tiny", "0.4.0", "minor"]) }],
+      ["didn't say", { message: "Bump library/node from 24-slim to 25-slim\n\n---\nupdated-dependencies:\n- dependency-name: library/node\n  dependency-version: 25-slim\n  dependency-type: direct:production\n...\n" }],
+      ["doesn't list", { message: "Bump vite" }],
+    ];
+    for (const [text, over] of cases) {
+      const { w, merger, why } = deps();
+      w.commits = [depCommit(over)];
+      await merger.round();
+      await merger.round();
+      expect(w.merges, text).toEqual([]);
+      expect(why(), text).toMatchObject({ needsUser: true, why: expect.stringContaining(text) });
+      expect([w.audit.length, w.notes], text).toEqual([1, 1]);
+    }
+  });
+
+  it("only merges changes to package and workflow files", async () => {
+    const bad: PullFile[][] = [
+      [{ name: "control/Containerfile", status: "modified" }], [{ name: "gateway/gateway.py", status: "modified" }],
+      [{ name: "package.json", status: "added" }], [{ name: "package.json", status: "renamed" }], [{ name: ".github/CODEOWNERS", status: "modified" }],
+      [{ name: ".github/dependabot.yml", status: "modified" }], [{ name: "notpackage.json", status: "modified" }], [],
+    ];
+    for (const files of bad) {
+      const { w, merger, why } = deps();
+      w.files = files;
+      await merger.round();
+      expect(w.merges, JSON.stringify(files)).toEqual([]);
+      expect(why()?.needsUser, JSON.stringify(files)).toBe(true);
+    }
+  });
+
+  it("never merges a PR that isn't Dependabot's own, or a commit someone else made", async () => {
+    const pulls: Partial<MergePull>[] = [{ author: AGENT }, { headRepo: "evil/r" }, { headRepo: undefined }, { branch: "wb/x" }, { base: "dev" }, { draft: true }];
+    for (const over of pulls) {
+      const { w, merger } = deps();
+      Object.assign(w.pull, over);
+      await merger.round();
+      expect(w.merges, JSON.stringify(over)).toEqual([]);
+    }
+    const commits: PullCommit[][] = [
+      [depCommit({ verified: false })], [depCommit({ committer: "someone" })], [depCommit({ author: AGENT })],
+      [depCommit({ sha: sha("1") }), depCommit({ author: AGENT, message: "fix" })],
+      // An update with main that isn't ours, or whose other parent isn't on main.
+      [depCommit({ sha: sha("1") }), depCommit({ author: "other[bot]", parents: [sha("1"), sha("7")], message: "Merge" })],
+      [depCommit({ sha: sha("1") }), depCommit({ author: DEPS, parents: [sha("2"), sha("7")], message: "Merge" })],
+      [depCommit({ author: DEPS, parents: [sha("2"), sha("7")], message: "Merge" })],
+    ];
+    for (const list of commits) {
+      const { w, merger, why } = deps();
+      w.commits = list;
+      await merger.round();
+      expect(w.merges, JSON.stringify(list)).toEqual([]);
+      expect(why()?.needsUser).toBe(true);
+    }
+    const { w, merger } = deps();
+    w.commits = [depCommit({ sha: sha("1") }), depCommit({ author: DEPS, parents: [sha("1"), sha("7")], message: "Merge" })];
+    w.parentAhead = 1;
+    await merger.round();
+    expect(w.merges).toEqual([]);
+  });
+
+  it("updates with main, and merges after GitHub's update for it", async () => {
+    const { w, merger, why } = deps();
+    w.behind = 1;
+    await merger.round();
+    expect([w.updates, w.merges]).toEqual([[`9 ${HEAD}`], []]);
+    await merger.round();
+    expect(w.updates).toHaveLength(1); // waits for it
+    expect(why()?.why).toContain("Updating");
+    w.behind = 0;
+    w.pull.head = UPDATED;
+    w.commits = [depCommit({ sha: sha("1") }), depCommit({ sha: UPDATED, author: DEPS, parents: [sha("1"), sha("7")], message: "Merge main" })];
+    await merger.round();
+    expect(w.merges).toEqual([`9 ${UPDATED}`]);
+  });
+
+  it("waits for checks, conflicts and main, and asks when CI fails or too much is unreleased", async () => {
+    const waits: [string, (w: ReturnType<typeof deps>["w"]) => void, boolean][] = [
+      ["Waiting for ci / result.", (w) => { w.checks[HEAD] = "pending"; }, false],
+      ["to start", (w) => { delete w.checks[HEAD]; }, false],
+      ["conflicts", (w) => { w.pull.mergeable = false; }, false],
+      ["check for conflicts", (w) => { w.pull.mergeable = undefined; }, false],
+      ["changed while", (w) => { w.pull.head = UPDATED; }, false],
+      ["ci / result failed", (w) => { w.checks[HEAD] = "failure"; }, true],
+      ["fails on o/r's main", (w) => { w.checks[MAIN] = "failure"; }, true],
+      ["waiting for a release", (w) => { w.unreleased = MAX_UNRELEASED; }, true],
+      ["no approved release", (w) => { w.released = undefined; }, true],
+    ];
+    for (const [text, change, user] of waits) {
+      const { w, merger, why } = deps();
+      change(w);
+      await merger.round();
+      expect(w.merges, text).toEqual([]);
+      expect(why(), text).toMatchObject({ needsUser: user, why: expect.stringContaining(text) });
+    }
+  });
+
+  it("waits a while after GitHub refuses, and stops at once when it's turned off", async () => {
+    const { w, merger, why } = deps();
+    w.mergeError = new CommandError("GitHub 405: protected branch", 405);
+    await merger.round();
+    expect(why()).toMatchObject({ needsUser: true, why: expect.stringContaining("GitHub refused") });
+    await merger.round();
+    expect(w.merges).toHaveLength(1);
+    w.now += 6 * 60_000;
+    w.mergeError = undefined;
+    w.config = undefined;
+    await merger.round();
+    expect(w.merges).toHaveLength(1);
+    w.config = { login: DEPS, repos: { "o/r": "ci / result" } };
+    await merger.round();
+    expect(w.merges).toHaveLength(2);
   });
 });

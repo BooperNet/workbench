@@ -19,6 +19,8 @@ export interface GithubConfig {
   trustedAuthors?: string[];
   /** PEM of the merge bot's private key. Its App is in config.json. */
   mergeKeyFile?: string;
+  /** PEM of the Dependabot merge bot's private key. Its App is in config.json. */
+  depsKeyFile?: string;
   /** Dev only: a token used in place of App and user tokens. */
   devToken?: string;
 }
@@ -56,25 +58,56 @@ export function trustedAuthors(gh: { git_name?: unknown; trusted_authors?: unkno
   return [...new Set([allowedLogin ?? "", ...listed, ...bot].map((a) => String(a).trim().toLowerCase()).filter(Boolean))];
 }
 
-export interface Automerge { appId: string; installationId: string; login: string; agent: string; repos: Record<string, string> }
+export interface DependabotMerge { appId: string; installationId: string; login: string; repos: Record<string, string> }
+
+export interface Automerge {
+  appId: string; installationId: string; login: string; agent: string; repos: Record<string, string>;
+  /** Merging Dependabot's patch and minor updates, with its own App. */
+  dependabot?: DependabotMerge;
+}
+
+const isId = (v: unknown) => (/^[0-9]+$/.test(String(v ?? "")) ? String(v) : undefined);
+const isBot = (v: unknown): v is string => typeof v === "string" && /^[a-z0-9-]+\[bot\]$/i.test(v);
+
+/**
+ * Dependabot merges: {"app_id", "installation_id", "login": "name[bot]",
+ * "repos": ["Owner/name"]}. Every repository must also be in automerge.repos,
+ * whose check it uses. Anything unclear turns only this part off.
+ */
+function parseDependabot(d: unknown, merge: Omit<Automerge, "dependabot">): DependabotMerge | undefined {
+  if (!d || typeof d !== "object") return undefined;
+  const x = d as Record<string, unknown>;
+  const appId = isId(x.app_id), installationId = isId(x.installation_id);
+  const logins = [merge.login, merge.agent, "dependabot[bot]"].map((l) => l.toLowerCase());
+  if (!appId || !installationId || appId === merge.appId || !isBot(x.login) || logins.includes(x.login.toLowerCase())) return undefined;
+  if (!Array.isArray(x.repos) || !x.repos.length) return undefined;
+  const repos: Record<string, string> = {};
+  for (const r of x.repos) {
+    const key = typeof r === "string" ? r.toLowerCase() : "";
+    if (!Object.hasOwn(merge.repos, key)) return undefined;
+    repos[key] = merge.repos[key]!;
+  }
+  return { appId, installationId, login: x.login, repos };
+}
 
 /**
  * Automatic merging, from config.json. Anything missing or unclear turns it
  * off: {"automerge": {"app_id", "installation_id", "login": "name[bot]",
- * "repos": {"Owner/name": "required check"}}}
+ * "repos": {"Owner/name": "required check"}, "dependabot": {...}}}
  */
 export function parseAutomerge(config: unknown): Automerge | undefined {
   const c = config as { automerge?: Record<string, unknown>; github?: { git_name?: unknown } } | null | undefined;
   const a = c?.automerge;
   const agent = c?.github?.git_name;
-  const id = (v: unknown) => (/^[0-9]+$/.test(String(v ?? "")) ? String(v) : undefined);
-  const bot = (v: unknown): v is string => typeof v === "string" && /^[a-z0-9-]+\[bot\]$/i.test(v);
+  const id = isId, bot = isBot;
   if (!a || typeof a !== "object" || !a.repos || typeof a.repos !== "object" || Array.isArray(a.repos)) return undefined;
   const appId = id(a.app_id), installationId = id(a.installation_id);
   const entries = Object.entries(a.repos as Record<string, unknown>);
   if (!appId || !installationId || !bot(a.login) || !bot(agent) || a.login.toLowerCase() === agent.toLowerCase() || !entries.length
     || entries.some(([r, check]) => !/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(r) || typeof check !== "string" || !check.trim())) return undefined;
-  return { appId, installationId, login: a.login, agent, repos: Object.fromEntries(entries.map(([r, check]) => [r.toLowerCase(), check as string])) };
+  const merge = { appId, installationId, login: a.login, agent, repos: Object.fromEntries(entries.map(([r, check]) => [r.toLowerCase(), check as string])) };
+  const dependabot = parseDependabot(a.dependabot, merge);
+  return dependabot ? { ...merge, dependabot } : merge;
 }
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
@@ -153,6 +186,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       allowedLogin,
       trustedAuthors: trustedAuthors(gh, allowedLogin),
       mergeKeyFile: env.MERGE_APP_KEY_FILE?.trim() || undefined,
+      depsKeyFile: env.DEPS_APP_KEY_FILE?.trim() || undefined,
       devToken,
     },
   };
