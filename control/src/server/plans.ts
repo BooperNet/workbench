@@ -677,7 +677,11 @@ export class Plans {
 
   private async toQueue(q: Queue, data: { open: boolean; issues: PlanIssueData[] } | undefined): Promise<PlanQueue> {
     const on = q.scheduler === "running" && !!q.workbench && !!data?.open;
-    return { id: q.id, running: on, available: on && await this.deps.available(q.workbench), issues: data?.issues ?? [], records: q.records };
+    // Busy by the records too, not only by its containers: a run's container
+    // can be gone a few seconds before its result is saved, and startRun would
+    // then refuse the next issue and pause the plan.
+    const free = on && !this.workbenchBusy(q.workbench) && await this.deps.available(q.workbench);
+    return { id: q.id, running: on, available: free, issues: data?.issues ?? [], records: q.records };
   }
 
   /** One round of scheduling. Starts at most one run, and only below the limit. */

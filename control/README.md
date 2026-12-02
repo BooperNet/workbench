@@ -143,11 +143,13 @@ control panel.
 ## Approving pull requests
 
 The page refreshes by itself, so a PR can get new commits while you're reading
-it. An approval or merge only covers the commit whose diff you opened:
+it. An approval or merge only covers the commit shown on the card (its short
+hash) when you press the button:
 
 - **Diff** compares two fixed commits, so it can't change while you read it.
-  Approve and merge are off until you open it, and again after a new push.
-- The page sends that commit. The server refuses if the PR has changed, is
+  Opening it first is up to you. If you did and the PR has changed since, the
+  card says so.
+- The page sends the commit shown on the card. The server refuses if the PR has changed, is
   closed, or isn't for `main`. In a PR for another branch, the diff can leave out
   code, and the PR could be pointed at `main` later without a new commit.
 - GitHub is told the exact commit to approve and merge. Right after approving,
@@ -240,6 +242,57 @@ What else it does:
 - Passing checks doesn't make `main` trusted. Only approved releases go live
   through the deployer.
 
+### Dependabot updates
+
+A second bot merges Dependabot's patch and minor updates of npm packages and
+GitHub Actions. It has **its own GitHub App**, because it must bypass the
+"protected files" ruleset: Dependabot only changes protected files. The merge
+bot above must never get that bypass, so agents' changes to protected files
+still wait for you.
+
+```json
+"automerge": {
+  "...": "the merge bot, as above",
+  "dependabot": {
+    "app_id": "…",
+    "installation_id": "…",
+    "login": "boopernet-deps[bot]",
+    "repos": ["BooperNet/hello", "BooperNet/phone-remote", "BooperNet/workbench"]
+  }
+}
+```
+
+Each repository must also be in `automerge.repos`, whose check it uses. Its key
+is the Podman secret `deps_bot_key` (`DEPS_APP_KEY_FILE`). Without the key, or
+with anything unclear in this part of `config.json`, it's off; the merge bot
+isn't affected.
+
+**The App** needs Contents, Pull requests and Workflows (write), Checks and
+Metadata (read), and nothing else. Install it only on those repositories. In
+each, add it as a bypass actor, for pull requests only, to "who can update
+`main`" and "protected files". Never to "main integrity".
+
+A Dependabot PR is merged only if:
+
+- Dependabot opened it, from a `dependabot/` branch in the repository itself,
+  for `main`. It isn't a draft. Agents can only push to `wb/` branches.
+- it only modifies `package.json`, `package-lock.json` or workflow files.
+  Nothing is added, removed or renamed. Docker base images always wait for you.
+- every commit is Dependabot's, signed by GitHub, or GitHub's signed update with
+  `main` made for this bot.
+- Dependabot's commit message lists every update, and each one is a patch or
+  minor update. A minor update below 1.0 waits for you.
+- the check passed on that commit, and the same holds for `main` as for the merge
+  bot: the check passes, there's an approved release, and fewer than 5 commits
+  wait for it. The merge names the exact commit.
+
+New releases wait for the `cooldown` in each repository's `dependabot.yml` (7
+days) before Dependabot opens a PR. If the PR is behind `main`, it updates the
+PR. If anything else is wrong, the PR shows why, and you get one notification
+for it; review it as usual. **To stop it:** remove `dependabot` from
+`config.json`, or a repository from its list. That's checked again before each
+change.
+
 ## Deploy
 
 The control plane, the gateway and workbench images, and `wb` are released
@@ -299,7 +352,7 @@ container uses, or other stacks' images. It is not hooked into compose.
 
 Secrets used: `workbench_access_aud`, `phone_remote_allowed_emails` (the same
 Access email list), `wb_github_app_key`, `wb_github_client_secret`,
-`merge_bot_key`.
+`merge_bot_key`, `deps_bot_key`.
 
 | Path | Auth | What |
 | --- | --- | --- |

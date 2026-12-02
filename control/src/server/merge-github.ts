@@ -1,6 +1,7 @@
-// GitHub as the merge bot: its own App and key, never the agents' App or the
-// user's login. Its tokens only work for one repository each. GitHub's rulesets
-// decide what it may merge; the checks in merger.ts come on top of them.
+// GitHub as the merge bot, or as the Dependabot merge bot: each has its own App
+// and key, never the agents' App or the user's login. Their tokens only work for
+// one repository each. GitHub's rulesets decide what each may merge; the checks
+// in merger.ts come on top of them.
 import { readFileSync } from "node:fs";
 import { CommandError } from "./exec.ts";
 import { appJwt, type GitHub } from "./github.ts";
@@ -8,7 +9,12 @@ import { appJwt, type GitHub } from "./github.ts";
 /** GitHub Actions. A check's name alone could be used by any App. */
 export const ACTIONS_APP_ID = 15368;
 
-export interface MergeApp { appId: string; installationId: string; keyFile: string }
+/** What the merge bot's tokens may do. */
+export const MERGE_PERMISSIONS = { metadata: "read", contents: "write", pull_requests: "write", checks: "read" };
+/** The Dependabot merge bot also merges workflow updates, which needs `workflows`. */
+export const DEPS_PERMISSIONS = { ...MERGE_PERMISSIONS, workflows: "write" };
+
+export interface MergeApp { appId: string; installationId: string; keyFile: string; permissions?: Record<string, string> }
 
 export interface MergePull {
   number: number;
@@ -32,6 +38,12 @@ export type CheckResult = "success" | "pending" | "failure" | "missing";
 
 export interface MergeCommit { parents: string[]; author?: string; committer?: string; verified: boolean }
 
+/** A commit of a pull request, oldest first in a list. */
+export interface PullCommit extends MergeCommit { sha: string; message: string }
+
+/** A changed file. `status` is GitHub's: "modified", "added", "removed", "renamed", ... */
+export interface PullFile { name: string; status: string }
+
 /** What the merger needs from GitHub. Anything unreadable is an error. */
 export interface MergeApi {
   pull(repo: string, number: number): Promise<MergePull>;
@@ -46,6 +58,14 @@ export interface MergeApi {
   approval(repo: string, number: number, head: string, user: string): Promise<number | undefined>;
   updateBranch(repo: string, number: number, head: string): Promise<void>;
   merge(repo: string, number: number, head: string): Promise<string>;
+}
+
+/** What the Dependabot merge bot needs from GitHub. Anything unreadable is an error. */
+export interface DepsApi extends Pick<MergeApi, "pull" | "check" | "main" | "compare" | "released" | "updateBranch" | "merge"> {
+  /** Open pull requests for main, with their authors. */
+  openPulls(repo: string): Promise<{ number: number; author: string }[]>;
+  files(repo: string, number: number): Promise<PullFile[]>;
+  commits(repo: string, number: number): Promise<PullCommit[]>;
 }
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -70,7 +90,10 @@ export function checkResult(runs: RawRun[], name: string): CheckResult {
   return ours.every((r) => r.conclusion === "success") ? "success" : "failure";
 }
 
-export class MergeGitHub implements MergeApi {
+/** Lists past this length may be cut off by GitHub, so they're refused. */
+const PAGE = 100;
+
+export class MergeGitHub implements MergeApi, DepsApi {
   private gh: Pick<GitHub, "call">;
   private app: () => MergeApp | undefined;
   private tokens = new Map<string, { token: string; expires: number }>();
@@ -91,7 +114,7 @@ export class MergeGitHub implements MergeApi {
         method: "POST",
         body: JSON.stringify({
           repositories: [repo.split("/")[1]],
-          permissions: { metadata: "read", contents: "write", pull_requests: "write", checks: "read" },
+          permissions: app.permissions ?? MERGE_PERMISSIONS,
         }),
       });
     this.tokens.set(key, { token: r.token, expires: Date.parse(r.expires_at) });
@@ -116,6 +139,40 @@ export class MergeGitHub implements MergeApi {
       author: p.user?.login ?? "", created: p.created_at, base: p.base.ref, branch: p.head.ref, headRepo: p.head.repo?.full_name,
       head: sha(p.head.sha), mergeable: p.mergeable ?? undefined,
     };
+  }
+
+  async openPulls(repo: string): Promise<{ number: number; author: string }[]> {
+    const r = await this.get<{ number: number; user: { login: string } | null }[]>(repo, `/pulls?state=open&base=main&per_page=${PAGE}`);
+    if (!Array.isArray(r) || r.length >= PAGE) throw new Error("GitHub's list of pull requests is too long or not valid");
+    return r.map((p) => {
+      if (!Number.isInteger(p.number) || p.number < 1) throw new Error("GitHub's answer isn't a valid pull request");
+      return { number: p.number, author: p.user?.login ?? "" };
+    });
+  }
+
+  async files(repo: string, number: number): Promise<PullFile[]> {
+    const r = await this.get<{ filename: string; status: string }[]>(repo, `/pulls/${number}/files?per_page=${PAGE}`);
+    if (!Array.isArray(r) || r.length >= PAGE) throw new Error("GitHub's list of files is too long or not valid");
+    return r.map((f) => {
+      if (typeof f.filename !== "string" || typeof f.status !== "string") throw new Error("GitHub's list of files isn't valid");
+      return { name: f.filename, status: f.status };
+    });
+  }
+
+  async commits(repo: string, number: number): Promise<PullCommit[]> {
+    const r = await this.get<{
+      sha: string; parents: { sha: string }[]; author: { login?: string } | null; committer: { login?: string } | null;
+      commit: { message: string; verification?: { verified?: boolean; reason?: string } };
+    }[]>(repo, `/pulls/${number}/commits?per_page=${PAGE}`);
+    if (!Array.isArray(r) || r.length >= PAGE) throw new Error("GitHub's list of commits is too long or not valid");
+    return r.map((c) => {
+      const v = c.commit?.verification;
+      if (typeof c.commit?.message !== "string") throw new Error("GitHub's answer has no commit message");
+      return {
+        sha: sha(c.sha), parents: c.parents.map((p) => sha(p.sha)), author: c.author?.login, committer: c.committer?.login,
+        verified: v?.verified === true && v.reason === "valid", message: c.commit.message,
+      };
+    });
   }
 
   async check(repo: string, head: string, name: string): Promise<CheckResult> {

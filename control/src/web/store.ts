@@ -258,7 +258,7 @@ export const actions = {
   /** Push notification settings (live only). */
   setNotify(_action: "on" | "off" | "new-topic" | "test") {},
 
-  /** `_head` is the commit whose diff the user opened. Not needed to send it back. */
+  /** `_head` is the commit shown on the card, which the approval covers. Not needed to send it back. */
   reviewPr(repo: string, number: number, kind: "approve" | "merge" | "send-back", _head?: string, comment?: string) {
     const pr = state.pulls.find((p) => p.repo === repo && p.number === number);
     if (!pr) return;

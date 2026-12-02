@@ -318,8 +318,11 @@ bin/wb test <name>   # live leak/policy checks against a running workbench
 
 CI runs these for every PR, except `wb test`, along with the control plane's
 tests and all three image builds. The ruleset on `main` should only require the
-`result` check. Files in [`.github/CODEOWNERS`](.github/CODEOWNERS) are meant to
-need the owner's review.
+`result` check. Files in [`.github/CODEOWNERS`](.github/CODEOWNERS) need the
+owner's review: CI, builds, dependencies, agent instructions, what agents can
+reach, and the control plane's access, merge and approval code. Other changes
+merge automatically once CI passes, and only run live after the owner approves a
+release.
 
 ## Known limits
 

@@ -10,8 +10,8 @@ import type {
 import { parseAutomerge, type Automerge, type Config } from "./config.ts";
 import { CommandError, Locks, wbError, type Exec } from "./exec.ts";
 import type { GitHub, OpenIssue } from "./github.ts";
-import { MergeGitHub } from "./merge-github.ts";
-import { Merger } from "./merger.ts";
+import { DEPS_PERMISSIONS, MergeGitHub } from "./merge-github.ts";
+import { DependabotMerger, Merger } from "./merger.ts";
 import { Notifier } from "./notify.ts";
 import { PlanGitHub } from "./plan-github.ts";
 import { PlanOps, type Actor, type PlanView, type StandaloneView, type UnplannedView, type UsageView } from "./plan-ops.ts";
@@ -79,6 +79,7 @@ export class Control {
   readonly ops: PlanOps;
   readonly planner: Planner;
   readonly merger: Merger;
+  readonly depsMerger: DependabotMerger;
   readonly plannerName: string;
   private ticking = false;
   private scheduling = false;
@@ -116,6 +117,18 @@ export class Control {
       available: (name) => this.available(name),
       sendBack: async (name, runId, message) => { await this.resume(name, runId, message, "merge bot"); },
       notify: (name) => this.notifier.add(name, "merge"),
+      now: () => Date.now(),
+    });
+    // Its own App and key: only it may bypass the protected-files ruleset.
+    this.depsMerger = new DependabotMerger({
+      github: new MergeGitHub(github, () => {
+        const d = this.dependabot();
+        return d && cfg.github.depsKeyFile
+          ? { appId: d.appId, installationId: d.installationId, keyFile: cfg.github.depsKeyFile, permissions: DEPS_PERMISSIONS } : undefined;
+      }),
+      config: () => this.dependabot(),
+      audit,
+      notify: () => this.notifier.add("dependabot", "merge"),
       now: () => Date.now(),
     });
     this.ops = new PlanOps({
@@ -233,10 +246,16 @@ export class Control {
     }
   }
 
+  /** Dependabot merges: off without their own key, or if config.json doesn't list repositories for them. */
+  private dependabot() {
+    return this.cfg.github.depsKeyFile ? this.automerge()?.dependabot : undefined;
+  }
+
   /** One round of automatic merging. Separate from tick: GitHub can be slow. */
   async mergeRound(): Promise<void> {
     if (!this.automerge()) return;
     await this.merger.round().catch((e) => logError("merge", e));
+    if (this.dependabot()) await this.depsMerger.round().catch((e) => logError("dependabot merge", e));
   }
 
   private async available(name: string): Promise<boolean> {
@@ -377,7 +396,7 @@ export class Control {
       try {
         repos = await this.github.repos();
         pulls = (await this.github.pulls(repos.map((r) => r.repo), this.prOrigin))
-          .map((x) => ({ ...x, automerge: this.merger.handling(x.repo, x.number) }));
+          .map((x) => ({ ...x, automerge: this.merger.handling(x.repo, x.number) ?? this.depsMerger.handling(x.repo, x.number) }));
       } catch (e) {
         errors.push((e as Error).message);
       }

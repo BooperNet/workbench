@@ -9,7 +9,7 @@
 // The head commit is pinned when a run's round has ended. After that, only our
 // own "update branch" may change it. Anything unexpected waits for the user.
 import { CommandError } from "./exec.ts";
-import type { MergeApi, MergePull } from "./merge-github.ts";
+import type { DepsApi, MergeApi, MergePull, PullCommit, PullFile } from "./merge-github.ts";
 import type { MergeState, Plans, Queue } from "./plans.ts";
 import { approvalOf, attemptHashes, type IssueRef } from "./schedule.ts";
 
@@ -55,6 +55,18 @@ class Wait extends Error {
   }
 }
 const needsYou = (message: string) => new Wait(message, true);
+
+/** Main is healthy, and not too much is waiting for a release. */
+async function checkMain(github: Pick<MergeApi, "check" | "released" | "compare">, repo: string, check: string, mainSha: string): Promise<void> {
+  const ci = await github.check(repo, mainSha, check);
+  if (ci === "failure") throw needsYou(`${check} fails on ${repo}'s main. Nothing is merged there until it's fixed.`);
+  if (ci !== "success") throw new Wait(`Waiting for ${check} on main.`);
+  const released = await github.released(repo);
+  if (!released) throw needsYou(`${repo} has no approved release, so automatic merges are off there.`);
+  const { ahead, behind } = await github.compare(repo, released, mainSha);
+  if (behind > 0) throw needsYou(`The release of ${repo} isn't on its main.`);
+  if (ahead >= MAX_UNRELEASED) throw needsYou(`${ahead} commits on ${repo}'s main are waiting for a release. Release them to go on.`);
+}
 
 interface Candidate { plan: Queue; ref: IssueRef; repo: string; check: string; login: string; agent: string }
 
@@ -257,17 +269,8 @@ export class Merger {
     }
   }
 
-  /** Main is healthy, and not too much is waiting for a release. */
-  private async checkMain(c: Candidate, mainSha: string): Promise<void> {
-    const { github } = this.d;
-    const ci = await github.check(c.repo, mainSha, c.check);
-    if (ci === "failure") throw needsYou(`${c.check} fails on ${c.repo}'s main. Nothing is merged there until it's fixed.`);
-    if (ci !== "success") throw new Wait(`Waiting for ${c.check} on main.`);
-    const released = await github.released(c.repo);
-    if (!released) throw needsYou(`${c.repo} has no approved release, so automatic merges are off there.`);
-    const { ahead, behind } = await github.compare(c.repo, released, mainSha);
-    if (behind > 0) throw needsYou(`The release of ${c.repo} isn't on its main.`);
-    if (ahead >= MAX_UNRELEASED) throw needsYou(`${ahead} commits on ${c.repo}'s main are waiting for a release. Release them to go on.`);
+  private checkMain(c: Candidate, mainSha: string): Promise<void> {
+    return checkMain(this.d.github, c.repo, c.check, mainSha);
   }
 
   /** A clear refusal undoes what we saved. After anything else, it may have worked. */
@@ -307,5 +310,243 @@ export class Merger {
   private merged(c: Candidate, pr: number, head: string, commit: string): void {
     this.d.plans.recordMerged(c.plan.id, c.ref, c.plan.records[c.ref]!.attempt!.at, { pr, head, commit });
     this.d.audit("merged PR automatically", `${c.ref} · #${pr}`, `tested commit ${head.slice(0, 7)}, on main as ${commit.slice(0, 7)}`, "merge bot");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Dependabot. Its own App, which may bypass the protected-files ruleset; the
+// merge bot above may not. So everything here must hold before it merges:
+//
+// - Dependabot opened the PR, from a dependabot/ branch in the repository
+//   itself, for main. Agents can only push to wb/ branches (the gateway).
+// - Only package.json, package-lock.json and workflow files are changed, and
+//   only changed: nothing added, removed or renamed.
+// - Every commit is Dependabot's, signed by GitHub, or our own signed update
+//   with main. Dependabot's commit message lists each update and its type; all
+//   must be patch or minor, and minor only from version 1 on.
+// - The check passed on that commit, main is healthy and released, and the
+//   merge names the exact commit. New releases wait for Dependabot's cooldown
+//   (dependabot.yml) before a PR is even opened.
+// Anything else waits for the user, who can review and merge it as usual.
+
+export const DEPENDABOT = "dependabot[bot]";
+const DEP_BRANCH = /^dependabot\/[A-Za-z0-9._/@+-]+$/;
+const DEP_FILES = [/^(?:[A-Za-z0-9._@-]+\/)*package(?:-lock)?\.json$/, /^\.github\/workflows\/[A-Za-z0-9._-]+\.ya?ml$/];
+const UPDATE_TYPES = new Set(["version-update:semver-patch", "version-update:semver-minor"]);
+
+export interface DepsConfig {
+  /** The Dependabot merge bot's login, "name[bot]". */
+  login: string;
+  /** Repository (lower case) -> the check that must pass. */
+  repos: Record<string, string>;
+}
+
+export interface DepsMergerDeps {
+  github: DepsApi;
+  /** Read again every time, so that taking a repository out stops it at once. */
+  config(): DepsConfig | undefined;
+  audit(action: string, target: string, detail?: string, actor?: string): void;
+  notify(): void;
+  now(): number;
+}
+
+export interface DepUpdate { name: string; version?: string; type?: string }
+
+/** The updates listed in a Dependabot commit message, or undefined if it has no clear list. */
+export function dependabotUpdates(message: string): DepUpdate[] | undefined {
+  const start = "\n---\nupdated-dependencies:\n";
+  const at = message.indexOf(start);
+  const end = at < 0 ? -1 : message.indexOf("\n...", at + start.length);
+  if (at < 0 || end < 0 || message.indexOf(start, at + 1) >= 0) return undefined;
+  const out: DepUpdate[] = [];
+  const unquote = (v: string) => v.trim().replace(/^'(.*)'$|^"(.*)"$/, "$1$2");
+  for (const line of message.slice(at + start.length, end).split("\n")) {
+    const name = /^- dependency-name: (.+)$/.exec(line);
+    if (name) { out.push({ name: unquote(name[1]!) }); continue; }
+    const field = /^ {2}([a-z-]+): (.*)$/.exec(line);
+    const last = out[out.length - 1];
+    if (!field || !last) return undefined;
+    if (field[1] === "dependency-version") last.version = unquote(field[2]!);
+    if (field[1] === "update-type") last.type = unquote(field[2]!);
+  }
+  return out.length ? out : undefined;
+}
+
+/** Why this update needs the user, or undefined if it can be merged. */
+export function updateProblem(u: DepUpdate): string | undefined {
+  if (!u.type || !u.version) return `Dependabot didn't say what kind of update ${u.name} is`;
+  if (!UPDATE_TYPES.has(u.type)) return `${u.name} ${u.version} is a ${u.type.replace(/^version-update:semver-/, "")} update`;
+  // Below 1.0, a minor version can break things.
+  if (u.type === "version-update:semver-minor" && /^v?0\./.test(u.version)) return `${u.name} ${u.version} is below 1.0`;
+  return undefined;
+}
+
+interface DepState { why?: string; needsUser?: boolean; retryAt?: number; updating?: { head: string; at: number } }
+
+export class DependabotMerger {
+  private d: DepsMergerDeps;
+  private busy = false;
+  /** By "owner/name#n" in lower case. Only for showing and pacing: GitHub is read again every round. */
+  private states = new Map<string, DepState>();
+
+  constructor(deps: DepsMergerDeps) { this.d = deps; }
+
+  /** One round over every Dependabot PR. At most one is merged or updated. */
+  async round(): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      const seen = new Set<string>();
+      for (const repo of Object.keys(this.d.config()?.repos ?? {})) {
+        let pulls: { number: number; author: string }[];
+        try {
+          pulls = await this.d.github.openPulls(repo);
+        } catch (e) {
+          console.error(JSON.stringify({ level: 40, msg: "dependabot merge", repo, error: (e as Error).message }));
+          continue;
+        }
+        for (const p of pulls.filter((x) => x.author === DEPENDABOT).sort((a, b) => a.number - b.number)) {
+          seen.add(key(repo, p.number));
+          if (await this.handle(repo, p.number)) return;
+        }
+      }
+      for (const k of this.states.keys()) if (!seen.has(k)) this.states.delete(k);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  /** What to show for a PR that this handles, or undefined. */
+  handling(repo: string, number: number): { why?: string; needsUser: boolean } | undefined {
+    if (!this.allowed(repo)) return undefined;
+    const m = this.states.get(key(repo, number));
+    return m && { why: m.why, needsUser: !!m.needsUser };
+  }
+
+  private allowed(repo: string): { check: string; login: string } | undefined {
+    const cfg = this.d.config();
+    const r = repo.toLowerCase();
+    return cfg && Object.hasOwn(cfg.repos, r) ? { check: cfg.repos[r]!, login: cfg.login } : undefined;
+  }
+
+  private async handle(repo: string, number: number): Promise<boolean> {
+    const k = key(repo, number);
+    const before = this.states.get(k);
+    if (before?.retryAt !== undefined && this.d.now() < before.retryAt) return false;
+    let wait: Wait;
+    try {
+      return await this.step(repo, number);
+    } catch (e) {
+      wait = e instanceof Wait ? e : new Wait(`Automatic merge: ${(e as Error).message.slice(0, 200)}. It will try again.`);
+      if (!(e instanceof Wait)) console.error(JSON.stringify({ level: 40, msg: "dependabot merge", repo, number, error: (e as Error).message }));
+    }
+    if (!this.allowed(repo)) return false;
+    const old = this.states.get(k);
+    this.states.set(k, { ...old, why: wait.message, needsUser: wait.user });
+    if (wait.user && !(old?.needsUser && old.why === wait.message)) {
+      this.d.audit("automatic merge needs you", `${repo}#${number}`, wait.message, "dependabot merge bot");
+      this.d.notify();
+    }
+    return false;
+  }
+
+  private async step(repo: string, number: number): Promise<boolean> {
+    const { github } = this.d;
+    const c = this.allowed(repo);
+    if (!c) return false;
+    const k = key(repo, number);
+    const pr = await github.pull(repo, number);
+    identifyDependabot(repo, pr);
+    checkFiles(await github.files(repo, number));
+    const commits = await github.commits(repo, number);
+    if (commits[commits.length - 1]?.sha !== pr.head) throw new Wait("It changed while it was being read.");
+    const mainSha = await github.main(repo);
+    const updates = await this.checkCommits(repo, commits, c.login, mainSha);
+    const head = pr.head;
+
+    const ci = await github.check(repo, head, c.check);
+    if (ci === "failure") throw needsYou(`${c.check} failed. Check it, then merge it yourself or close it.`);
+    if (pr.mergeable === false) throw new Wait("It has conflicts with main. Dependabot usually rebases it by itself.");
+    const { behind } = await github.compare(repo, mainSha, head);
+    await checkMain(github, repo, c.check, mainSha);
+    if (behind > 0) {
+      const u = this.states.get(k)?.updating;
+      if (u?.head === head && this.d.now() - u.at < UPDATE_TIMEOUT_MS) throw new Wait("Updating the pull request with main.");
+      if (!this.allowed(repo)) return false;
+      this.states.set(k, { ...this.states.get(k), updating: { head, at: this.d.now() } });
+      await this.change(k, () => github.updateBranch(repo, number, head));
+      this.states.set(k, { ...this.states.get(k), why: "Updating the pull request with main.", needsUser: false });
+      return true;
+    }
+    if (ci !== "success") throw new Wait(ci === "pending" ? `Waiting for ${c.check}.` : `Waiting for ${c.check} to start.`);
+    if (pr.mergeable === undefined) throw new Wait("Waiting for GitHub to check for conflicts.");
+
+    const now = this.allowed(repo);
+    if (!now || now.check !== c.check || now.login !== c.login) return false;
+    const merged = await this.change(k, () => github.merge(repo, number, head));
+    this.states.delete(k);
+    this.d.audit("merged Dependabot PR automatically", `${repo}#${number}`,
+      `${updates.map((u) => `${u.name} ${u.version}`).join(", ").slice(0, 300)}; tested commit ${head.slice(0, 7)}, on main as ${merged.slice(0, 7)}`,
+      "dependabot merge bot");
+    return true;
+  }
+
+  /** Dependabot's commits and our own updates with main only. Returns the updates. */
+  private async checkCommits(repo: string, commits: PullCommit[], login: string, mainSha: string): Promise<DepUpdate[]> {
+    const updates: DepUpdate[] = [];
+    let dependabot = false;
+    for (const [i, c] of commits.entries()) {
+      if (!c.verified || c.committer !== "web-flow") throw needsYou(`Commit ${c.sha.slice(0, 7)} isn't signed by GitHub, so it isn't merged automatically.`);
+      if (c.author === DEPENDABOT) {
+        const listed = dependabotUpdates(c.message);
+        if (!listed) throw needsYou("Dependabot's commit doesn't list its updates, so it isn't merged automatically.");
+        for (const u of listed) {
+          const problem = updateProblem(u);
+          if (problem) throw needsYou(`${problem}. Review it yourself.`);
+        }
+        updates.push(...listed);
+        dependabot = true;
+        continue;
+      }
+      // GitHub's update with main, made for us: its other parent must be on main.
+      const [first, second] = c.parents;
+      const ours = c.author === login && c.parents.length === 2 && i > 0 && first === commits[i - 1]!.sha
+        && (await this.d.github.compare(repo, mainSha, second!)).ahead === 0;
+      if (!ours) throw needsYou(`Commit ${c.sha.slice(0, 7)} isn't Dependabot's, so it isn't merged automatically.`);
+    }
+    if (!dependabot) throw needsYou("It has no commit by Dependabot.");
+    return updates;
+  }
+
+  /** A clear refusal waits a while. After anything else, it may have worked. */
+  private async change<T>(k: string, f: () => Promise<T>): Promise<T> {
+    try {
+      return await f();
+    } catch (e) {
+      if (!(e instanceof CommandError) || e.status === 424) throw e;
+      this.states.set(k, { ...this.states.get(k), updating: undefined, retryAt: this.d.now() + RETRY_MS });
+      throw needsYou(`GitHub refused: ${e.message.slice(0, 300)}`);
+    }
+  }
+}
+
+const key = (repo: string, number: number) => `${repo.toLowerCase()}#${number}`;
+
+function identifyDependabot(repo: string, pr: MergePull): void {
+  const no = (why: string) => needsYou(`It ${why}, so it isn't merged automatically.`);
+  if (pr.author !== DEPENDABOT) throw no("wasn't opened by Dependabot");
+  if (pr.headRepo?.toLowerCase() !== repo.toLowerCase()) throw no("comes from a fork");
+  if (!DEP_BRANCH.test(pr.branch)) throw no("isn't from a dependabot/ branch");
+  if (pr.state !== "open" || pr.merged) throw no("is closed");
+  if (pr.base !== "main") throw no("isn't for main");
+  if (pr.draft) throw no("is a draft");
+}
+
+function checkFiles(files: PullFile[]): void {
+  if (!files.length) throw needsYou("It changes no files.");
+  for (const f of files) {
+    if (f.status !== "modified" || !DEP_FILES.some((re) => re.test(f.name))) {
+      throw needsYou(`It changes ${f.name} (${f.status}), which only you can approve. Review it yourself.`);
+    }
   }
 }
