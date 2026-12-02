@@ -3,7 +3,7 @@ import type { ProposalView } from "../src/server/planner";
 import { diffWords } from "../src/web/diff";
 import {
   addIssue, buildAccept, changedFields, dependencyLoop, diffRevisions, draftFromProposal, dropIssue, groupByPhase, mergeIssue,
-  previousRevision, problems, proposedSetup, remember, resetField, setNeededHost, type DraftIssue,
+  previousRevision, problems, proposedSetup, remember, resetField, setNeededHost, slug, specOfProposal, type DraftIssue,
 } from "../src/web/proposal";
 import { applyDecision, getState, initialState, inboxCount, openProposals, resetState, actions } from "../src/web/store";
 import { proposals as mockProposals } from "../src/web/mock";
@@ -84,11 +84,36 @@ describe("changed from plan", () => {
   });
 
   it("narrowing a needed host changes it in the setup, and switching it off removes it", () => {
-    const { d } = ready();
-    const n = setNeededHost(d, 0, { host: "o1.ingest.sentry.io" });
+    const { p, d } = ready();
+    const own = specOfProposal(p.content).hosts;
+    const n = setNeededHost(d, 0, { host: "o1.ingest.sentry.io" }, own);
     expect(n.spec.hosts).toContain("o1.ingest.sentry.io");
     expect(n.spec.hosts).not.toContain("*.ingest.sentry.io");
-    expect(setNeededHost(n, 0, { on: false }).spec.hosts).not.toContain("o1.ingest.sentry.io");
+    expect(setNeededHost(n, 0, { on: false }, own).spec.hosts).not.toContain("o1.ingest.sentry.io");
+  });
+
+  it("never removes a host the proposal's own setup asks for", () => {
+    const { p, d } = ready();
+    const own = specOfProposal(p.content).hosts;
+    expect(own).toContain("o123.ingest.sentry.io");
+    const narrowed = setNeededHost(d, 0, { host: "o123.ingest.sentry.io" }, own);
+    expect(setNeededHost(narrowed, 0, { host: "o9.ingest.sentry.io" }, own).spec.hosts).toContain("o123.ingest.sentry.io");
+    expect(setNeededHost(narrowed, 0, { on: false }, own).spec.hosts).toContain("o123.ingest.sentry.io");
+  });
+
+  it("a narrowed needed host isn't a change from plan, and resetting Network keeps it narrowed", () => {
+    const { p, d } = ready();
+    const own = specOfProposal(p.content).hosts;
+    const n = setNeededHost(d, 0, { host: "o1.ingest.sentry.io" }, own);
+    expect(changedFields(proposedSetup(p.content, n.hosts), n.spec)).toEqual([]);
+    const edited = { ...n.spec, hosts: [...n.spec.hosts, "extra.example.com"] };
+    expect(changedFields(proposedSetup(p.content, n.hosts), edited)).toEqual(["hosts"]);
+    const back = resetField(proposedSetup(p.content, n.hosts), edited, "hosts");
+    expect(back.hosts).toContain("o1.ingest.sentry.io");
+    expect(back.hosts).not.toContain("*.ingest.sentry.io");
+    expect(back.hosts).not.toContain("extra.example.com");
+    const off = setNeededHost(d, 0, { on: false }, own);
+    expect(resetField(proposedSetup(p.content, off.hosts), off.spec, "hosts").hosts).not.toContain("*.ingest.sentry.io");
   });
 });
 
@@ -171,15 +196,31 @@ describe("before Create", () => {
 
   it("only lets a host be narrowed", () => {
     const { p, d } = ready();
-    expect(problems(p, setNeededHost(d, 0, { host: "o1.ingest.sentry.io" }), ctx)).toEqual([]);
-    expect(problems(p, setNeededHost(d, 0, { host: "evil.com" }), ctx).join("\n")).toContain("within");
-    expect(problems(p, setNeededHost(d, 0, { host: "evil.com", on: false }), ctx)).toEqual([]);
+    const own = specOfProposal(p.content).hosts;
+    expect(problems(p, setNeededHost(d, 0, { host: "o1.ingest.sentry.io" }, own), ctx)).toEqual([]);
+    expect(problems(p, setNeededHost(d, 0, { host: "evil.com" }, own), ctx).join("\n")).toContain("within");
+    expect(problems(p, setNeededHost(d, 0, { host: "evil.com", on: false }, own), ctx)).toEqual([]);
+  });
+
+  it("flags a setup credential that isn't stored and isn't one the plan needs", () => {
+    const { p, d } = ready();
+    d.spec.credentials.push({ name: "sentry-dsn", envVar: "SENTRY_DSN" });
+    expect(problems(p, d, ctx).join("\n")).toContain("credential sentry-dsn, which isn't stored");
+    expect(problems(p, d, { ...ctx, stored: [...ctx.stored, "sentry-dsn"] })).toEqual([]);
+  });
+
+  it("starts the parent issue in a repo the plan may use, and checks it", () => {
+    const p = view();
+    p.content.issues = [{ ...p.content.issues[0]!, repo: "Evil/unmanaged" }, ...p.content.issues];
+    const d = draftFromProposal(p, ctx);
+    expect(d.repo).toBe("BooperNet/phone-remote");
+    expect(problems(p, { ...d, repo: "Evil/unmanaged" }, ctx).join("\n")).toContain("parent issue can't be in Evil/unmanaged");
   });
 
   it("builds the request: later credentials leave the setup, typed ones are sent", () => {
     const { p, d } = ready();
     const typed = buildAccept(p, d);
-    expect(typed.credentials).toMatchObject([{ name: "sentry-write", value: "s3cret", envVar: "SENTRY_AUTH_TOKEN", delivery: "injected" }]);
+    expect(typed.credentials).toMatchObject([{ name: "sentry-write", value: "s3cret", envVar: "SENTRY_AUTH_TOKEN", delivery: "injected", description: "Upload source maps" }]);
     expect(typed.setup.credentials.map((c) => c.name)).toContain("sentry-write");
     expect(typed.hosts).toEqual(["*.ingest.sentry.io"]);
     expect(typed).toMatchObject({ revision: 1, hash: p.hash, project: { title: p.content.title }, workbench: { name: "settings-page-with-d", create: true } });
@@ -221,6 +262,14 @@ describe("mock store", () => {
     expect(s.proposals[0]).toMatchObject({ status: "accepted", plan });
     expect(s.credentials.some((c) => c.name === "sentry-write")).toBe(true);
     expect(s.rules.some((r) => r.host === "*.ingest.sentry.io" && r.source === "plan")).toBe(true);
+    const made = s.plans.find((x) => x.id === plan)!;
+    expect(made.issues.map((i) => i.title)).toEqual(p.content.issues.map((i) => i.title));
+    expect(made.issues.every((i) => i.approved)).toBe(true);
+    const c = made.issues.find((i) => i.title === p.content.issues.find((x) => x.key === "c")!.title)!;
+    expect(c.blockedBy).toHaveLength(2);
+    expect(c.state).toBe("waiting");
+    expect(s.workbenches.find((w) => w.name === d.workbench.name)).toBeTruthy();
+    expect(slug(p.content.title)).toBe(d.workbench.name);
     void applyDecision;
   });
 });

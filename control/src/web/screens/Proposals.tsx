@@ -9,7 +9,8 @@ import { Card, Empty, Icon, Pill, Section, Segmented, Sheet, Untrusted } from ".
 import { narrowings, relTime, shortRepo, showHidden, tokens } from "../format";
 import {
   addIssue, buildAccept, changedFields, checklist, diffRevisions, draftFromProposal, dropIssue, FIELD_LABEL, groupByPhase, mergeIssue,
-  PRIORITIES, previousRevision, problems, resetField, setNeededHost, proposedSetup, type Draft, type DraftIssue, type Priority,
+  PRIORITIES, previousRevision, problems, resetField, setNeededHost, proposedSetup, slug, specOfProposal, type Draft, type DraftIssue,
+  type Priority,
 } from "../proposal";
 import { go, href } from "../router";
 import { actions, isLive, useStore } from "../store";
@@ -17,6 +18,26 @@ import { RunLog } from "./RunDetail";
 import { specOf } from "./PlanEdit";
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * The choices sent with Create plan, kept in this browser until the plan
+ * exists. The server only finishes an interrupted create with the same
+ * choices, so the page restores them. Credential values are never kept.
+ */
+const savedKey = (id: string) => `wb-proposal-accept:${id}`;
+function saveChoices(id: string, d: Draft): void {
+  const credentials = Object.fromEntries(Object.entries(d.credentials).map(([n, c]) => [n, { ...c, value: "" }]));
+  try { localStorage.setItem(savedKey(id), JSON.stringify({ ...d, credentials })); } catch { /* storage off: retry by hand */ }
+}
+function savedChoices(id: string): Draft | undefined {
+  try {
+    const raw = localStorage.getItem(savedKey(id));
+    return raw ? (JSON.parse(raw) as Draft) : undefined;
+  } catch { return undefined; }
+}
+function forgetChoices(id: string): void {
+  try { localStorage.removeItem(savedKey(id)); } catch { /* nothing kept */ }
+}
 
 /** A proposal's list entry: used in the Plans list and the Inbox. */
 export function ProposalCard({ p }: { p: ProposalView }) {
@@ -152,16 +173,20 @@ function Review({ p }: { p: ProposalView }) {
   useEffect(() => { if (live) actions.loadProjects(); }, [live]);
 
   const repos = useMemo(() => managed.filter((m) => !m.excluded).map((m) => m.repo), [managed]);
-  const [d, setD] = useState<Draft>(() => draftFromProposal(p, { repos, stored }));
+  const [d, setD] = useState<Draft>(() => (p.accepting && savedChoices(p.id)) || draftFromProposal(p, { repos, stored }));
+  const restored = useMemo(() => !!p.accepting && !!savedChoices(p.id), [p]);
   const set = (patch: Partial<Draft>) => setD((x) => ({ ...x, ...patch }));
-  const proposedSpec = useMemo(() => proposedSetup(p.content), [p]);
+  const proposedSpec = useMemo(() => proposedSetup(p.content, d.hosts), [p, d.hosts]);
+  const ownHosts = useMemo(() => specOfProposal(p.content).hosts, [p]);
   const free = wbs.filter((w) => w.mode === "headless" && !w.plan && w.role !== "planner").map((w) => w.name);
   const ctx = { repos, stored, workbenches: wbs.map((w) => w.name), free };
   const issues = problems(p, d, ctx);
   const [saving, setSaving] = useState(false);
   const [asking, setAsking] = useState(false);
   const [rejecting, setRejecting] = useState(false);
-  const open = p.status === "draft" && !p.accepting;
+  const [rejectBusy, setRejectBusy] = useState(false);
+  // An interrupted create stays open, so it can be finished with Create plan.
+  const open = p.status === "draft";
   const prev = previousRevision(history, p);
   const content = p.content;
 
@@ -181,7 +206,9 @@ function Review({ p }: { p: ProposalView }) {
       {p.status === "accepted" && p.plan && <Card className="outcome ok"><a href={href({ name: "plan", id: p.plan })}>Open the plan</a></Card>}
       {p.status === "rejected" && <p className="small muted">You rejected this proposal.</p>}
       {p.accepting && (
-        <p className="warn-line"><Icon name="alert" size={14} /> Creating this plan started but didn't finish. Open it again with the same choices and press Create plan to continue; values for credentials have to be typed again.</p>
+        <p className="warn-line"><Icon name="alert" size={14} /> Creating this plan started but didn't finish. {restored
+          ? "Your choices from last time are filled in again; don't change them."
+          : "Make the same choices as last time; the server only finishes it with those."} Type the credential values again and press Create plan to continue.</p>
       )}
 
       <Section title="What the planner says">
@@ -237,7 +264,7 @@ function Review({ p }: { p: ProposalView }) {
           <div className="form">
             <div className="field">
               <Segmented label="Workbench" value={d.workbench.create ? "new" : "existing"} onChange={(v) => {
-                if (v === "new") set({ workbench: { name: slugOf(d.title), create: true } });
+                if (v === "new") set({ workbench: { name: slug(d.title), create: true } });
                 else set({ workbench: { name: free[0] ?? "", create: false } });
               }} options={[{ value: "new", label: "New workbench" }, { value: "existing", label: "Existing" }]} />
               {d.workbench.create
@@ -254,7 +281,7 @@ function Review({ p }: { p: ProposalView }) {
           <SetupEditor spec={d.spec} setSpec={(f) => setD((x) => ({ ...x, spec: f(x.spec) }))} recommended={proposedSpec} />
         </Section>
 
-        <Needs p={p} d={d} setD={setD} />
+        <Needs p={p} d={d} setD={setD} own={ownHosts} />
       </fieldset>
 
       {open && (
@@ -266,13 +293,14 @@ function Review({ p }: { p: ProposalView }) {
             </details>
           )}
           <div className="actions">
-            <button className="btn danger" onClick={() => setRejecting(true)}>Reject</button>
-            <button className="btn" onClick={() => setAsking(true)}>Ask for changes</button>
+            {!p.accepting && <button className="btn danger" onClick={() => setRejecting(true)}>Reject</button>}
+            {!p.accepting && <button className="btn" onClick={() => setAsking(true)}>Ask for changes</button>}
             <button className="btn primary" disabled={issues.length > 0 || saving} onClick={async () => {
               setSaving(true);
+              saveChoices(p.id, d);
               const plan = await actions.acceptProposal(p.id, buildAccept(p, d));
               setSaving(false);
-              if (plan) go({ name: "plan", id: plan });
+              if (plan) { forgetChoices(p.id); go({ name: "plan", id: plan }); }
             }}>{saving ? "Creating…" : "Create plan"}</button>
           </div>
           <p className="fine">Creates the Project, the parent issue and sub-issues as you, the plan with every issue approved, the hosts and credentials you chose, and the workbench.</p>
@@ -286,14 +314,17 @@ function Review({ p }: { p: ProposalView }) {
         <p className="small">Nothing was created, so nothing is undone. The proposal stays in the list as rejected.</p>
         <div className="actions">
           <button className="btn" onClick={() => setRejecting(false)}>Keep it</button>
-          <button className="btn danger" onClick={async () => { if (await actions.rejectProposal(p.id)) go({ name: "plans" }); }}>Reject</button>
+          <button className="btn danger" disabled={rejectBusy} onClick={async () => {
+            setRejectBusy(true);
+            const ok = await actions.rejectProposal(p.id);
+            setRejectBusy(false);
+            if (ok) go({ name: "plans" });
+          }}>{rejectBusy ? "Rejecting…" : "Reject"}</button>
         </div>
       </Sheet>
     </div>
   );
 }
-
-const slugOf = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 20).replace(/-+$/, "");
 
 function ChangedFromPlan({ proposed, spec, onReset }: { proposed: WorkbenchSpec; spec: WorkbenchSpec; onReset: (f: ReturnType<typeof changedFields>[number]) => void }) {
   const fields = changedFields(proposed, spec);
@@ -369,7 +400,7 @@ function IssueEditor({ issue: i, all, repos, onChange, onDrop, onMerge }: {
   );
 }
 
-function Needs({ p, d, setD }: { p: ProposalView; d: Draft; setD: (f: (d: Draft) => Draft) => void }) {
+function Needs({ p, d, setD, own }: { p: ProposalView; d: Draft; setD: (f: (d: Draft) => Draft) => void; own: string[] }) {
   const c = p.content.needs;
   const items = checklist(p.content);
   if (!c.credentials.length && !c.hosts.length && !items.length) return null;
@@ -400,14 +431,14 @@ function Needs({ p, d, setD }: { p: ProposalView; d: Draft; setD: (f: (d: Draft)
 
       {c.hosts.length > 0 && d.hosts.map((h, n) => (
         <Card key={n} className="need">
-          <label className="row gap-s"><input type="checkbox" checked={h.on} onChange={(e) => setD((x) => setNeededHost(x, n, { on: e.target.checked }))} />
+          <label className="row gap-s"><input type="checkbox" checked={h.on} onChange={(e) => setD((x) => setNeededHost(x, n, { on: e.target.checked }, own))} />
             <span className="small"><strong>Allow this host</strong></span></label>
           <input className="mono" value={h.host} disabled={!h.on} aria-label={`Host (asked for ${h.proposed})`}
-            onChange={(e) => setD((x) => setNeededHost(x, n, { host: e.target.value.trim().toLowerCase() }))} />
-          {h.on && h.host !== h.proposed && <p className="tiny muted">Narrowed from {h.proposed}. <button type="button" className="link tiny" onClick={() => setD((x) => setNeededHost(x, n, { host: h.proposed }))}>Undo</button></p>}
+            onChange={(e) => setD((x) => setNeededHost(x, n, { host: e.target.value.trim().toLowerCase() }, own))} />
+          {h.on && h.host !== h.proposed && <p className="tiny muted">Narrowed from {h.proposed}. <button type="button" className="link tiny" onClick={() => setD((x) => setNeededHost(x, n, { host: h.proposed }, own))}>Undo</button></p>}
           {h.on && narrowings(h.proposed).filter((x) => x !== h.proposed).length > 0 && (
             <div className="row gap-s wrap">{narrowings(h.proposed).filter((x) => x !== h.host).map((x) => (
-              <button key={x} type="button" className="chip" onClick={() => setD((s) => setNeededHost(s, n, { host: x }))}>{x}</button>))}</div>
+              <button key={x} type="button" className="chip" onClick={() => setD((s) => setNeededHost(s, n, { host: x }, own))}>{x}</button>))}</div>
           )}
           <Untrusted label="Why">{h.reason}</Untrusted>
           <p className="tiny muted">Added to the network library as a rule from this plan, and to the workbench.</p>

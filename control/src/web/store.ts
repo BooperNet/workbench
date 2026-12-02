@@ -313,19 +313,38 @@ export const actions = {
   acceptProposal(id: string, input: AcceptInput): Promise<string | undefined> {
     const p = state.proposals.find((x) => x.id === id);
     if (!p || p.status !== "draft") return Promise.resolve(undefined);
+    // Credentials first, as the server does: the new workbench's setup uses them.
+    const made = input.credentials.filter((c) => c.value);
+    set({
+      ...state, credentials: [...state.credentials, ...made.map((c): Credential => ({
+        name: c.name, description: c.description, envVar: c.envVar, delivery: c.delivery, hosts: c.hosts, scope: c.scope, created: nowIso(), usedBy: [],
+      }))],
+    });
     const planId = actions.createPlan({
       title: input.title, body: input.body, repo: input.repo,
       project: "title" in input.project ? input.project.title : "Existing project",
       workbench: input.workbench.name, newWorkbench: input.workbench.create, setup: input.setup,
     }) as string;
-    let next: State = { ...state, proposals: state.proposals.map((x) => (x.id === id ? { ...x, status: "accepted", plan: planId } : x)) };
-    for (const h of input.hosts) next = ensureRule(next, h, "plan");
-    const made = input.credentials.filter((c) => c.value);
-    next = {
-      ...next, credentials: [...next.credentials, ...made.map((c): Credential => ({
-        name: c.name, description: c.description, envVar: c.envVar, delivery: c.delivery, hosts: c.hosts, scope: c.scope, created: nowIso(), usedBy: [],
-      }))],
+    // Every accepted issue is a new, approved sub-issue, numbered after the parent.
+    const plan = state.plans.find((x) => x.id === planId)!;
+    const numbers = new Map<string, number>();
+    let last = plan.parent.number;
+    for (const i of input.issues) numbers.set(i.key, ++last);
+    const ref = (key: string) => { const i = input.issues.find((x) => x.key === key)!; return `${i.repo}#${numbers.get(key)}`; };
+    const issues: PlanIssue[] = [];
+    for (const i of input.issues) {
+      const content: IssueContent = { title: i.title, body: i.body, blockedBy: i.dependsOn.map(ref), estimate: i.estimate };
+      issues.push({
+        ...contentOf(content), ref: ref(i.key), repo: i.repo, number: numbers.get(i.key)!, state: "ready", priority: i.priority,
+        origin: { by: "you", at: nowIso() }, approved: { by: "you", at: nowIso(), content: contentOf(content) },
+      });
+    }
+    for (const i of issues) i.state = readiness(i, issues);
+    let next: State = {
+      ...state, plans: state.plans.map((x) => (x.id === planId ? { ...x, issues } : x)),
+      proposals: state.proposals.map((x) => (x.id === id ? { ...x, status: "accepted", plan: planId } : x)),
     };
+    for (const h of input.hosts) next = ensureRule(next, h, "plan");
     next = withAudit(next, "you", "accepted plan proposal", input.title, `${id} revision ${input.revision}; ${input.issues.length} issues`);
     set(next);
     return Promise.resolve(planId);

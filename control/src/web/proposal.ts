@@ -55,10 +55,16 @@ export interface DraftContext {
   stored: string[];
 }
 
-/** The setup the plan is proposed with: its own, plus the hosts and credentials it says it needs. */
-export function proposedSetup(c: ProposalContent): WorkbenchSpec {
+/**
+ * The setup the plan is proposed with: its own, plus the hosts and credentials
+ * it says it needs. With `chosen`, the needed hosts are the ones the user kept
+ * (as narrowed) under "What the plan needs", so "Changed from plan" and its
+ * reset never bring back a host the user narrowed or turned off there.
+ */
+export function proposedSetup(c: ProposalContent, chosen?: DraftHost[]): WorkbenchSpec {
   const spec = specOfProposal(c);
-  for (const h of c.needs.hosts) if (!spec.hosts.includes(h.host)) spec.hosts.push(h.host);
+  const needed = chosen ? chosen.filter((h) => h.on).map((h) => h.host) : c.needs.hosts.map((h) => h.host);
+  for (const h of needed) if (!spec.hosts.includes(h)) spec.hosts.push(h);
   for (const n of c.needs.credentials) if (!spec.credentials.some((x) => x.name === n.name)) spec.credentials.push({ name: n.name, envVar: envName(n.name) });
   return spec;
 }
@@ -70,7 +76,8 @@ export function draftFromProposal(p: ProposalView, ctx: DraftContext): Draft {
   const credentials: Draft["credentials"] = {};
   for (const n of c.needs.credentials) if (!ctx.stored.includes(n.name)) credentials[n.name] = { value: "", later: false };
   return {
-    title: c.title, body: c.summary, repo: c.issues[0]?.repo ?? ctx.repos[0] ?? "",
+    // The agent picks the issues' repos: start with one the plan may use.
+    title: c.title, body: c.summary, repo: c.issues.map((i) => i.repo).find((r) => ctx.repos.includes(r)) ?? ctx.repos[0] ?? "",
     project: { mode: "new", title: "", id: "" },
     issues: c.issues.map((i) => ({
       key: i.key, title: i.title, body: i.body, repo: i.repo, priority: i.priority, estimate: i.estimateTokens,
@@ -192,15 +199,20 @@ export const FIELD_LABEL: Record<SpecField, string> = {
 /** Is a (possibly narrowed) host still within what the planner asked for? */
 export const narrowedHostOk = (host: string, proposed: string): boolean => validHost(host) && withinPattern(host, proposed);
 
-/** Narrowing a needed host changes the same host in the setup. */
-export function setNeededHost(d: Draft, index: number, patch: Partial<Pick<DraftHost, "host" | "on">>): Draft {
+/**
+ * Narrowing a needed host changes the same host in the setup. The old host
+ * leaves the setup only if nothing else still asks for it: `own` is the
+ * proposal's own setup hosts (`specOfProposal(c).hosts`).
+ */
+export function setNeededHost(d: Draft, index: number, patch: Partial<Pick<DraftHost, "host" | "on">>, own: string[]): Draft {
   const cur = d.hosts[index];
   if (!cur) return d;
   const next = { ...cur, ...patch };
   const hosts = d.hosts.map((h, n) => (n === index ? next : h));
-  const without = d.spec.hosts.filter((h) => h !== cur.host);
-  const spec = { ...d.spec, hosts: next.on && !without.includes(next.host) ? [...without, next.host] : without };
-  return { ...d, hosts, spec };
+  const stillNeeded = (host: string) => own.includes(host) || hosts.some((h) => h.on && h.host === host);
+  let list = cur.on && !stillNeeded(cur.host) ? d.spec.hosts.filter((h) => h !== cur.host) : d.spec.hosts;
+  if (next.on && !list.includes(next.host)) list = [...list, next.host];
+  return { ...d, hosts, spec: { ...d.spec, hosts: list } };
 }
 
 // --- revisions ------------------------------------------------------------------
@@ -257,6 +269,7 @@ export function problems(p: ProposalView, d: Draft, ctx: ReviewContext): string[
   const out: string[] = [];
   if (!d.title.trim()) out.push("Give the plan a title");
   if (!d.repo) out.push("Pick the repository for the parent issue");
+  else if (!ctx.repos.includes(d.repo)) out.push(`The parent issue can't be in ${d.repo}: pick another repository`);
   if (d.project.mode === "existing" && !d.project.id) out.push("Pick a Project");
   if (!d.issues.length) out.push("A plan needs at least one issue");
   const keys = new Set<string>();
@@ -287,6 +300,11 @@ export function problems(p: ProposalView, d: Draft, ctx: ReviewContext): string[
   for (const [name, c] of Object.entries(d.credentials)) {
     if (!c.later && !c.value) out.push(`Enter a value for ${name}, or choose “I'll add it later”`);
   }
+  for (const c of d.spec.credentials) {
+    if (!ctx.stored.includes(c.name) && !(c.name in d.credentials)) {
+      out.push(`The setup uses the credential ${c.name}, which isn't stored: remove it from the setup, or store it under Access → Credentials first`);
+    }
+  }
   for (const c of checklist(p.content)) if (!d.ticked.includes(c.id)) out.push(`Tick “${c.text}” when it's done`);
   return out;
 }
@@ -305,7 +323,7 @@ export function buildAccept(p: ProposalView, d: Draft): AcceptInput {
     const n = known.get(name)!;
     const bound = setup.credentials.find((x) => x.name === name);
     return {
-      name, description: n.reason, envVar: bound?.envVar ?? envName(name), delivery: n.delivery, hosts: n.hosts, scope: n.scope,
+      name, description: n.description, envVar: bound?.envVar ?? envName(name), delivery: n.delivery, hosts: n.hosts, scope: n.scope,
       value: c.value,
     };
   });
