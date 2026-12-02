@@ -138,11 +138,13 @@ control panel.
 ## Approving pull requests
 
 The page refreshes by itself, so a PR can get new commits while you're reading
-it. An approval or merge only covers the commit whose diff you opened:
+it. An approval or merge only covers the commit shown on the card (its short
+hash) when you press the button:
 
 - **Diff** compares two fixed commits, so it can't change while you read it.
-  Approve and merge are off until you open it, and again after a new push.
-- The page sends that commit. The server refuses if the PR has changed, is
+  Opening it first is up to you. If you did and the PR has changed since, the
+  card says so.
+- The page sends the commit shown on the card. The server refuses if the PR has changed, is
   closed, or isn't for `main`. In a PR for another branch, the diff can leave out
   code, and the PR could be pointed at `main` later without a new commit.
 - GitHub is told the exact commit to approve and merge. Right after approving,
