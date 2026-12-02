@@ -3,7 +3,7 @@ import type { ProposalView } from "../src/server/planner";
 import { diffWords } from "../src/web/diff";
 import {
   addIssue, buildAccept, changedFields, dependencyLoop, diffRevisions, draftFromProposal, dropIssue, groupByPhase, mergeIssue,
-  previousRevision, problems, proposedSetup, remember, resetField, setNeededHost, slug, specOfProposal, type DraftIssue,
+  askedLogOnly, isWildcard, previousRevision, problems, proposedSetup, remember, resetField, setNeededHost, slug, specOfProposal, type DraftIssue,
 } from "../src/web/proposal";
 import { applyDecision, getState, initialState, inboxCount, openProposals, resetState, actions } from "../src/web/store";
 import { proposals as mockProposals } from "../src/web/mock";
@@ -123,14 +123,15 @@ describe("revisions", () => {
     b.issues[0]!.body += " Also high contrast.";
     b.issues.pop();
     b.issues.push({ key: "e", title: "Docs", body: "Write docs", repo: "BooperNet/docs", priority: "P2", dependsOn: [], phase: "Page" });
-    b.workbench = { ...b.workbench, logOnly: true };
+    b.workbench = { ...b.workbench, logOnly: true, variables: [{ name: "SENTRY_ENV", value: "production" }] };
     b.needs.hosts = [];
     const labels = diffRevisions(a, b).map((c) => `${c.kind}: ${c.label}`);
     expect(labels).toContain("changed: Title");
     expect(labels).toContain("changed: Issue a: body");
     expect(labels).toContain("removed: Issue d: Tag Sentry events with the theme");
     expect(labels).toContain("added: Issue e: Docs");
-    expect(labels).toContain("changed: Log-only mode");
+    expect(labels).toContain("changed: Variables");
+    expect(labels).not.toContain("changed: Log-only mode"); // ignored, so not a change
     expect(labels).toContain("removed: Host needed");
     const body = diffRevisions(a, b).find((c) => c.label === "Issue a: body")!;
     expect(diffWords(body.before!, body.after!).filter((x) => x.kind === "add").map((x) => x.text.trim()).join(" ")).toContain("high contrast.");
@@ -165,6 +166,27 @@ describe("before Create", () => {
     expect(out.filter((x) => x.startsWith("Tick"))).toHaveLength(2);
     d.credentials["sentry-write"] = { value: "", later: true };
     expect(problems(p, d, ctx).some((x) => x.includes("sentry-write"))).toBe(false);
+  });
+
+  it("never takes log-only mode from the planner, and asks the user to confirm it", () => {
+    const p = view();
+    p.content.workbench = { ...p.content.workbench, logOnly: true };
+    const { d } = ready(p);
+    expect(d.spec.logOnly).toBe(false);
+    expect(askedLogOnly(p.content)).toBe(true);
+    expect(specOfProposal(p.content).logOnly).toBe(false);
+    expect(problems(p, d, ctx)).toEqual([]);
+    // Turning it on is the user's own choice, and needs a second tick.
+    const on = { ...d, spec: { ...d.spec, logOnly: true } };
+    expect(problems(p, on, ctx).join("\n")).toContain("network limits off");
+    expect(problems(p, { ...on, logOnlyOk: true }, ctx)).toEqual([]);
+    expect(buildAccept(p, { ...on, logOnlyOk: true }).setup.logOnly).toBe(true);
+    expect(buildAccept(p, d).setup.logOnly).toBe(false);
+  });
+
+  it("knows a wildcard host", () => {
+    expect(isWildcard("*.ingest.sentry.io")).toBe(true);
+    expect(isWildcard("o1.ingest.sentry.io")).toBe(false);
   });
 
   it("checks titles, repos, dependencies and loops, but asks for no estimate", () => {

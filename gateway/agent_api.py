@@ -433,8 +433,8 @@ class AgentApi:
         return var
 
     def _proposal_workbench(self, raw: Any, agent: dict[str, Any]) -> dict[str, Any]:
-        wb = _obj(raw, "workbench", optional=("grants", "hosts", "credentials", "variables",
-                                              "logOnly"))
+        # No logOnly: an agent can't propose turning off the network limits.
+        wb = _obj(raw, "workbench", optional=("grants", "hosts", "credentials", "variables"))
         out: dict[str, Any] = {"grants": [], "hosts": [], "credentials": []}
         for g in _list(wb.get("grants", []), "grants"):
             g = _obj(g, "a grant", ("repo",), SCOPES)
@@ -464,10 +464,6 @@ class AgentApi:
                 out["variables"].append({
                     "name": self._env_name(v["name"], agent, "variable name"),
                     "value": _line(v["value"], "variable value", MAX_VALUE)})
-        if "logOnly" in wb:
-            if not isinstance(wb["logOnly"], bool):
-                raise ToolError("logOnly must be true or false")
-            out["logOnly"] = wb["logOnly"]
         return out
 
     @staticmethod

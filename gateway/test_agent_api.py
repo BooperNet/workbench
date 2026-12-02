@@ -119,6 +119,10 @@ class ProposePlan(unittest.TestCase):
         self.propose(summary="Commit " + "a" * 40 + " and ordinary words")  # plain hex is fine
 
     def test_field_checks(self):
+        # An agent can't propose turning off the network limits.
+        wb_off = copy.deepcopy(proposal()["workbench"])
+        wb_off["logOnly"] = True
+        self.rejected("unknown key logOnly", workbench=wb_off)
         # Estimates were removed: an old-style issue is refused, so the agent sees it.
         for bad in (issue("a", priority="P3"), issue("a", estimateTokens=50000),
                     issue("a", repo="nope"), issue("a b")):

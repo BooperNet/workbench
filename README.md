@@ -108,7 +108,8 @@ run approved issues in order, within your Claude usage limits (Phase 5).
   it. Requests are validated and capped (10 pending, 50 a day).
 - **Plan proposals.** A planner agent hands back a structured proposal with
   `propose_plan`: issues (key, priority, acyclic `dependsOn`), the
-  workbench setup (grants, hosts, existing credentials, plain variables) and
+  workbench setup (grants, hosts, existing credentials, plain variables; never
+  log-only mode, which only the user can turn on) and
   `needs` that don't exist yet (new credentials, hosts, manual steps). It is
   validated (unknown keys, cycles, unknown credential names and anything that
   looks like a token are rejected; 40 issues, 100 KB, 20 a day) and stored in

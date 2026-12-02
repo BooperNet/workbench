@@ -33,20 +33,32 @@ export interface Draft {
   credentials: Record<string, CredentialChoice>;
   /** Ticked checklist items, "manual:<n>" and "outside:<n>". */
   ticked: string[];
+  /** The user confirmed turning off the workbench's network limits. Only they can. */
+  logOnlyOk?: boolean;
 }
 
 export const slug = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 20).replace(/-+$/, "");
 export const envName = (credential: string): string => credential.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^(\d)/, "_$1");
 
-/** The proposal's setup with the parts an agent may leave out filled in. */
+/**
+ * The proposal's setup with the parts an agent may leave out filled in. The
+ * network limits always start on: an agent can't propose turning them off
+ * (the gateway refuses it), and older proposals that did are ignored.
+ */
 export function specOfProposal(c: ProposalContent): WorkbenchSpec {
   const w = c.workbench ?? {};
   return {
     grants: (w.grants ?? []).map((g) => ({ ...g })), hosts: [...(w.hosts ?? [])],
     credentials: (w.credentials ?? []).map((x) => ({ ...x })), variables: (w.variables ?? []).map((v) => ({ ...v })),
-    logOnly: !!w.logOnly,
+    logOnly: false,
   };
 }
+
+/** An older proposal asked to turn off the network limits. It's ignored, and the page says so. */
+export const askedLogOnly = (c: ProposalContent): boolean => !!c.workbench?.logOnly;
+
+/** A host pattern that covers every subdomain. */
+export const isWildcard = (host: string): boolean => host.startsWith("*.");
 
 export interface DraftContext {
   /** Repos a plan may use (managed, not excluded). */
@@ -305,6 +317,7 @@ export function problems(p: ProposalView, d: Draft, ctx: ReviewContext): string[
     }
   }
   for (const c of checklist(p.content)) if (!d.ticked.includes(c.id)) out.push(`Tick “${c.text}” when it's done`);
+  if (d.spec.logOnly && !d.logOnlyOk) out.push("Confirm that the workbench runs with its network limits off, or turn log-only mode off");
   return out;
 }
 

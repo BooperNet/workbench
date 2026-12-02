@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
-import type { Run, WorkbenchSpec } from "../../shared/types";
+import type { Credential, Run, WorkbenchSpec } from "../../shared/types";
 import type { ProposalView } from "../../server/planner";
 import { TextDiff } from "../components/Diff";
 import { Markdown, MarkdownEditor } from "../components/Markdown";
 import { SetupEditor } from "../components/SetupEditor";
 import { RunPill } from "../components/status";
-import { Card, Empty, Icon, Pill, Section, Segmented, Sheet, Untrusted } from "../components/ui";
-import { narrowings, relTime, shortRepo, showHidden } from "../format";
+import { Card, Empty, Icon, KeyVal, Pill, Section, Segmented, Sheet, Untrusted } from "../components/ui";
+import { hiddenCount, narrowings, relTime, removeHidden, shortRepo, showHidden } from "../format";
+import { summary as grantSummary } from "../grants";
 import {
-  addIssue, buildAccept, changedFields, checklist, diffRevisions, draftFromProposal, dropIssue, FIELD_LABEL, groupByPhase, mergeIssue,
+  addIssue, askedLogOnly, buildAccept, changedFields, isWildcard, checklist, diffRevisions, draftFromProposal, dropIssue, FIELD_LABEL, groupByPhase, mergeIssue,
   PRIORITIES, previousRevision, problems, resetField, setNeededHost, proposedSetup, slug, specOfProposal, type Draft, type DraftIssue,
   type Priority,
 } from "../proposal";
@@ -220,6 +221,8 @@ function Review({ p }: { p: ProposalView }) {
 
       {prev && <Revisions prev={prev} p={p} />}
 
+      <Contents p={p} d={d} />
+
       <fieldset className="review-body" disabled={!open}>
         <Section title="Plan">
           <div className="form">
@@ -243,12 +246,12 @@ function Review({ p }: { p: ProposalView }) {
           </div>
         </Section>
 
-        <Section title="Issues" count={d.issues.length} action={<button type="button" className="btn" onClick={() => set({ issues: addIssue(d.issues, d.repo) })}><Icon name="plus" size={14} /> Add</button>}>
+        <Section title="Edit the issues" count={d.issues.length} action={<button type="button" className="btn" onClick={() => set({ issues: addIssue(d.issues, d.repo) })}><Icon name="plus" size={14} /> Add</button>}>
           {groupByPhase(d.issues).map((g) => (
             <div key={g.phase || "none"} className="phase">
               <h3 className="phase-h">{g.phase ? <>{g.phase}</> : "No phase"}</h3>
               {g.issues.map((i) => (
-                <IssueEditor key={i.key} issue={i} all={d.issues} repos={repos}
+                <IssueEditor key={i.key} issue={i} all={d.issues} repos={repos} original={content.issues.find((x) => x.key === i.key)?.body}
                   onChange={(next) => set({ issues: d.issues.map((x) => (x.key === i.key ? next : x)) })}
                   onDrop={() => set({ issues: dropIssue(d.issues, i.key) })}
                   onMerge={(into) => set({ issues: mergeIssue(d.issues, i.key, into) })} />
@@ -260,7 +263,7 @@ function Review({ p }: { p: ProposalView }) {
           <p className="fine">Dropping an issue removes the dependencies on it. Merging adds its text to the other issue and moves what depended on it there.</p>
         </Section>
 
-        <Section title="Workbench">
+        <Section title="Edit the workbench">
           <div className="form">
             <div className="field">
               <Segmented label="Workbench" value={d.workbench.create ? "new" : "existing"} onChange={(v) => {
@@ -282,6 +285,13 @@ function Review({ p }: { p: ProposalView }) {
         </Section>
 
         <Needs p={p} d={d} setD={setD} own={ownHosts} />
+
+        {d.spec.logOnly && (
+          <Card className="outcome bad">
+            <p className="small"><Icon name="alert" size={14} /> <strong>Log-only mode is on:</strong> the workbench's gateway will allow every host and only record it. The network limits above won't apply to any run of this plan.</p>
+            <label className="row gap-s small"><input type="checkbox" checked={!!d.logOnlyOk} onChange={(e) => set({ logOnlyOk: e.target.checked })} /> I want this workbench to run without network limits</label>
+          </Card>
+        )}
       </fieldset>
 
       {open && (
@@ -344,21 +354,36 @@ function ChangedFromPlan({ proposed, spec, onReset }: { proposed: WorkbenchSpec;
   );
 }
 
-function IssueEditor({ issue: i, all, repos, onChange, onDrop, onMerge }: {
+function IssueEditor({ issue: i, all, repos, original, onChange, onDrop, onMerge }: {
   issue: DraftIssue; all: DraftIssue[]; repos: string[];
+  /** The planner's text, to tell it from the user's own edits. */
+  original?: string;
   onChange: (i: DraftIssue) => void; onDrop: () => void; onMerge: (into: string) => void;
 }) {
   const others = all.filter((x) => x.key !== i.key);
   const [mergeInto, setMergeInto] = useState("");
+  const [editing, setEditing] = useState(false);
+  const hidden = hiddenCount(i.title) + hiddenCount(i.body);
+  const agents = original !== undefined && i.body === original;
   return (
     <Card className="draft-issue">
       <div className="form">
         <label className="field"><span>Title</span>
           <input value={i.title} onChange={(e) => onChange({ ...i, title: e.target.value })} /></label>
-        <details>
-          <summary className="small">Description{i.body ? "" : " (empty)"}</summary>
-          <MarkdownEditor value={i.body} onChange={(body) => onChange({ ...i, body })} label={`Description of ${i.title || i.key}`} rows={8} />
-        </details>
+        <div className="field">
+          <span className="row between gap-s">Description
+            <button type="button" className="link tiny" onClick={() => setEditing(!editing)}>{editing ? "Done editing" : "Edit"}</button></span>
+          {hidden > 0 && (
+            <p className="warn-line"><Icon name="alert" size={14} /> Contains {hidden} invisible character{hidden > 1 ? "s" : ""}, shown as ⟨U+…⟩. Creating the plan approves them too.{" "}
+              <button type="button" className="link tiny" onClick={() => onChange({ ...i, title: removeHidden(i.title), body: removeHidden(i.body) })}>Remove them</button></p>
+          )}
+          {editing
+            ? <MarkdownEditor value={i.body} onChange={(body) => onChange({ ...i, body })} label={`Description of ${i.title || i.key}`} rows={8} />
+            : !i.body.trim() ? <p className="small muted">Empty.</p>
+            : hidden > 0 ? <figure className="source-text"><pre>{showHidden(i.body)}</pre></figure>
+            : agents ? <Untrusted md label="Description">{i.body}</Untrusted> : <Markdown source={i.body} />}
+          <small className="muted">Creating the plan approves this text as shown, and runs use exactly it.</small>
+        </div>
         <div className="field"><span>Priority</span>
           <Segmented<Priority> label="Priority" value={i.priority} onChange={(priority) => onChange({ ...i, priority })}
             options={PRIORITIES.map((x) => ({ value: x, label: x }))} /></div>
@@ -428,6 +453,7 @@ function Needs({ p, d, setD, own }: { p: ProposalView; d: Draft; setD: (f: (d: D
 
       {c.hosts.length > 0 && d.hosts.map((h, n) => (
         <Card key={n} className="need">
+          {h.on && isWildcard(h.host) && <p className="warn-line"><Icon name="alert" size={14} /> Wildcard: covers every subdomain of {h.host.slice(2)}. Narrow it if you can.</p>}
           <label className="row gap-s"><input type="checkbox" checked={h.on} onChange={(e) => setD((x) => setNeededHost(x, n, { on: e.target.checked }, own))} />
             <span className="small"><strong>Allow this host</strong></span></label>
           <input className="mono" value={h.host} disabled={!h.on} aria-label={`Host (asked for ${h.proposed})`}
@@ -498,5 +524,65 @@ function FeedbackSheet({ open, onClose, onSend }: { open: boolean; onClose: () =
         }}>{busy ? "Sending…" : "Send to the planner"}</button>
       </div>
     </Sheet>
+  );
+}
+
+/**
+ * Everything Create plan would set up, as the page stands now, in one place.
+ * Nothing in it exists until then: the proposal is only data.
+ */
+function Contents({ p, d }: { p: ProposalView; d: Draft }) {
+  const stored = useStore((s) => s.credentials);
+  const known = new Map<string, Credential>(stored.map((c) => [c.name, c]));
+  const needed = new Map(p.content.needs.credentials.map((c) => [c.name, c]));
+  const setup = d.spec;
+  const hosts = setup.hosts;
+  const vars = setup.variables ?? [];
+  const extra = d.hosts.filter((h) => h.on && !hosts.includes(h.host)).map((h) => h.host);
+  return (
+    <Section title="What Create plan sets up">
+      <Card className="contents">
+        <p className="small"><Icon name="check" size={14} /> <strong>Nothing here is active yet.</strong> The proposal is only data until you press Create plan; then exactly what's listed below is created, as it stands on this page.</p>
+        {askedLogOnly(p.content) && <p className="warn-line"><Icon name="alert" size={14} /> The planner asked to turn the network limits off. That was ignored: only you can turn them off.</p>}
+
+        <h3 className="phase-h">Issues ({d.issues.length}), approved as shown</h3>
+        <ol className="plain small">
+          {d.issues.map((i) => (
+            <li key={i.key}><span className="prio">{i.priority}</span> {showHidden(i.title) || <em>no title</em>} <span className="muted mono tiny">{shortRepo(i.repo)}{i.dependsOn.length > 0 && ` · after ${i.dependsOn.join(", ")}`}</span></li>
+          ))}
+        </ol>
+
+        <h3 className="phase-h">Workbench {d.workbench.name || "(no name)"}{d.workbench.create ? " (new)" : " (existing: its setup is replaced)"}</h3>
+        <div className="small">
+          <KeyVal items={[
+          ["Repositories", <>{setup.grants.length ? setup.grants.map((g) => <div key={g.repo}><span className="mono">{g.repo}</span> <span className="muted">{grantSummary(g)}</span></div>) : <span className="muted">none</span>}</>],
+          ["Network", <>{setup.logOnly
+              ? <span className="error"><strong>Limits off</strong> (log-only): every host is allowed.</span>
+              : <span>Limits on. Allowed besides the base hosts:</span>}
+            {[...hosts, ...extra].length === 0 ? <div className="muted">no other hosts</div> : [...hosts, ...extra].map((h) => (
+              <div key={h} className="mono">{h}{isWildcard(h) && <span className="warn-text"> (wildcard)</span>}</div>
+            ))}</>],
+          ["Credentials", <>{setup.credentials.length === 0 && <span className="muted">none</span>}
+            {setup.credentials.map((c) => {
+              const choice = d.credentials[c.name];
+              const meta = known.get(c.name) ?? needed.get(c.name);
+              const state = choice ? (choice.later ? "left out until you add it" : choice.value ? "new, with the value you typed" : "new: needs a value") : known.has(c.name) ? "stored already" : "not stored";
+              return (
+                <div key={c.name}>
+                  <span className="mono">{c.name}</span> as <span className="mono">{c.envVar}</span> <span className="muted">· {state}</span>
+                  {meta && <span className={meta.delivery === "exposed" ? "warn-text" : "muted"}> · {meta.delivery === "exposed" ? "the agent can read the real value" : "injected: the agent only sees a placeholder"}</span>}
+                </div>
+              );
+            })}</>],
+          ["Variables", <>{vars.length === 0 && <span className="muted">none</span>}
+            {vars.map((v) => <div key={v.name} className="mono">{v.name}=<span className="break">{showHidden(v.value)}</span></div>)}
+            {vars.length > 0 && <div className="tiny muted">Plain values: the agent can read them. They're as the planner proposed unless you changed them below.</div>}</>],
+          ]} />
+        </div>
+        {(p.content.needs.manual.length + p.content.needs.outside.length) > 0 && (
+          <p className="small muted">You tick {p.content.needs.manual.length + p.content.needs.outside.length} step{p.content.needs.manual.length + p.content.needs.outside.length > 1 ? "s" : ""} to do outside the workbench yourself; they aren't done for you.</p>
+        )}
+      </Card>
+    </Section>
   );
 }
