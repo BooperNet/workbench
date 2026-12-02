@@ -1,0 +1,6 @@
+{
+  "name": "release-review",
+  "workbench": "release-review",
+  "repos": ["BooperNet/hello", "BooperNet/phone-remote", "BooperNet/workbench"],
+  "maxMinutes": 60
+}

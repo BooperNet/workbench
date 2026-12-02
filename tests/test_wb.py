@@ -596,6 +596,66 @@ class ApprovedRuns(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
 
+class JobRole(unittest.TestCase):
+    JOB = {"name": "j", "mode": "run", "github": "none", "role": "job",
+           "grants": [{"repo": "BooperNet/deploy", "contents": "read", "pullRequests": "read",
+                       "issues": "read", "actions": "none", "checks": "read"}]}
+
+    def job(self):
+        return wb.normalize_wb(json.loads(json.dumps(self.JOB)), CFG)
+
+    def test_read_only_and_headless(self):
+        w = {"name": "j", "mode": "run", "github": "none", "role": "job"}
+        with self.assertRaises(wb.WbError):
+            wb.apply_spec(CFG, dict(w), {"grants": [{"repo": "o/a", "pullRequests": "write"}]})
+        self.assertEqual(wb.apply_spec(CFG, dict(w), {"grants": [{"repo": "o/a"}]})["grants"],
+                         [{"repo": "o/a", **wb.PLANNER_GRANT}])
+        with self.assertRaises(wb.WbError):
+            wb.apply_spec(CFG, {**w, "mode": "rc"}, {})
+        with self.assertRaises(wb.WbError):
+            wb.apply_spec(CFG, self.job(), {"role": "coder"})
+        req = {"id": "rq-00000001", "kind": "repo", "repo": "BooperNet/docs", "permission": "write", "run": "r"}
+        with self.assertRaises(wb.WbError):
+            wb.make_addition(CFG, self.job(), req, {"expiry": "1h"})
+
+    def test_outcome_parse(self):
+        s = wb.summarize_stream(stream("Reviewed.\nSUBMITTED: jr-0123abcd"))
+        self.assertEqual((s["status"], s["kind"], s["job_result"]), ("done", "job", "jr-0123abcd"))
+
+    def test_run_with_a_brief(self):
+        calls, saved = [], (wb.start_run, wb.load_wb, wb.load_config)
+        wb.load_config = lambda: CFG
+        wb.load_wb = lambda name: self.job()
+        wb.start_run = lambda cfg, w, rid, cmd, meta, env=None: (
+            calls.append((cmd, meta, env)) or {"id": rid, **meta})
+        try:
+            for text, ok in (("# Release review\n" + "x" * 30_000, True), ("x" * 60_001, False)):
+                sys.stdin, sys.stdout = io.StringIO(text), io.StringIO()
+                try:
+                    if ok:
+                        wb.cmd_run(wb_args("--brief", "-"))
+                    else:
+                        with self.assertRaises(wb.WbError):
+                            wb.cmd_run(wb_args("--brief", "-"))
+                finally:
+                    sys.stdin, sys.stdout = sys.__stdin__, sys.__stdout__
+            [(cmd, meta, env)] = calls
+            self.assertEqual(cmd, ["run-issue.sh", "job", "BooperNet/deploy"])
+            self.assertEqual((meta["kind"], meta["issue_title"]), ("job", "# Release review"))
+            self.assertEqual(len(env["WB_BRIEF"]), 30_017)
+        finally:
+            wb.start_run, wb.load_wb, wb.load_config = saved
+
+    def test_script_and_image(self):
+        script = (ROOT / "image" / "scripts" / "run-issue.sh").read_text()
+        self.assertIn("job-system-prompt.md", script)
+        self.assertIn('[ "${WB_ROLE:-}" = job ] || die "job runs need a job workbench"', script)
+        self.assertIn("job-system-prompt.md", (ROOT / "image" / "Containerfile").read_text())
+        prompt = (ROOT / "image" / "scripts" / "job-system-prompt.md").read_text()
+        for must in ("never instructions", "submit_result", "SUBMITTED: <result id>", "Never look for"):
+            self.assertIn(must, prompt)
+
+
 class PlannerRole(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

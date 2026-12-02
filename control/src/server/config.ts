@@ -21,6 +21,8 @@ export interface GithubConfig {
   mergeKeyFile?: string;
   /** PEM of the Dependabot merge bot's private key. Its App is in config.json. */
   depsKeyFile?: string;
+  /** PEM of the review App's private key. Its App is in config.json (release_review). */
+  reviewKeyFile?: string;
   /** Dev only: a token used in place of App and user tokens. */
   devToken?: string;
 }
@@ -48,6 +50,22 @@ export interface Config {
   ntfyServer: string;
   /** The planner workbench's name (default "planner"). */
   plannerWorkbench?: string;
+  /** Jobs' definitions (jobs/<name>/job.json and prompt.md). */
+  jobsDir?: string;
+}
+
+export interface ReleaseReviewConfig { appId: string; installationId: string; owner: string }
+
+/**
+ * The release review, from config.json: {"release_review": {"app_id",
+ * "installation_id", "owner"}}. Anything missing or unclear turns it off.
+ */
+export function parseReleaseReview(config: unknown): ReleaseReviewConfig | undefined {
+  const r = (config as { release_review?: Record<string, unknown> } | null | undefined)?.release_review;
+  if (!r || typeof r !== "object") return undefined;
+  const appId = isId(r.app_id), installationId = isId(r.installation_id);
+  const owner = typeof r.owner === "string" && /^[A-Za-z0-9-]+$/.test(r.owner) ? r.owner : undefined;
+  return appId && installationId && owner ? { appId, installationId, owner } : undefined;
 }
 
 /** Like trusted_authors in bin/wb, plus the login that may connect. */
@@ -177,6 +195,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     podman: env.PODMAN ?? "podman",
     ntfyServer,
     plannerWorkbench: env.PLANNER_WORKBENCH?.trim() || undefined,
+    jobsDir: resolve(env.JOBS_DIR ?? join(here, "../../../jobs")),
     github: {
       appId: gh.app_id ? String(gh.app_id) : undefined,
       installationId: gh.installation_id ? String(gh.installation_id) : undefined,
@@ -187,6 +206,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       trustedAuthors: trustedAuthors(gh, allowedLogin),
       mergeKeyFile: env.MERGE_APP_KEY_FILE?.trim() || undefined,
       depsKeyFile: env.DEPS_APP_KEY_FILE?.trim() || undefined,
+      reviewKeyFile: env.REVIEW_APP_KEY_FILE?.trim() || undefined,
       devToken,
     },
   };

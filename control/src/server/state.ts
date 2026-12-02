@@ -85,7 +85,7 @@ export interface ProposalContent {
 interface RawWorkbench {
   name: string;
   mode: "run" | "rc";
-  role?: "coder" | "planner";
+  role?: "coder" | "planner" | "job";
   repos?: string[];
   grants?: RepoGrant[];
   credentials?: { name: string; envVar: string }[];
@@ -127,7 +127,7 @@ interface RawRun {
   container: string;
   started: string;
   status: string;
-  kind?: "issue" | "prompt" | "resume" | "plan";
+  kind?: "issue" | "prompt" | "resume" | "plan" | "job";
   prompt?: string;
   repo?: string;
   issue?: number;
@@ -288,6 +288,20 @@ export class StateReader {
     return [...latest.values()].sort((a, b) => b.ts.localeCompare(a.ts));
   }
 
+  /** A job run's result (submit_result), the run's last one. Undefined if it handed none in. */
+  jobResult(name: string, run: string): unknown {
+    const path = join(this.wbDir(name), "logs", "results.jsonl");
+    if (!existsSync(path)) return undefined;
+    let found: unknown;
+    for (const line of readFileSync(path, "utf8").split("\n")) {
+      let e: { event?: string; run?: unknown; id?: unknown; result?: unknown };
+      try { e = JSON.parse(line); } catch { continue; }
+      if (e?.event === "result" && String(e.run) === run && typeof e.id === "string" && /^jr-[0-9a-f]{8}$/.test(e.id)
+        && e.result && typeof e.result === "object") found = e.result;
+    }
+    return found;
+  }
+
   streamPath(name: string, id: string) { return join(this.runDir(name, id), "stream.jsonl"); }
 
   workbench(name: string, containers: Container[], runMemoryMb: number): Workbench | undefined {
@@ -328,7 +342,7 @@ export class StateReader {
     return {
       name: w.name,
       mode: w.mode === "rc" ? "interactive" : "headless",
-      role: w.role === "planner" ? "planner" : "coder",
+      role: w.role === "planner" || w.role === "job" ? w.role : "coder",
       state,
       repos: grants.map((g) => g.repo),
       grants,

@@ -5,6 +5,7 @@
 #                 WB_TRUSTED_AUTHORS: JSON list of logins, otherwise)
 #   run-issue.sh prompt OWNER/REPO               (WB_PROMPT: the task; REPO is the work dir)
 #   run-issue.sh plan OWNER/REPO                 (WB_BRIEF: the brief; planner workbenches)
+#   run-issue.sh job OWNER/REPO                  (WB_BRIEF: the job's instructions; job workbenches)
 #   run-issue.sh resume OWNER/REPO SESSION_ID MESSAGE...
 # Writes Claude's stream-json to stdout; progress lines are JSON too
 # ({"type":"workbench",...}) so the whole log parses as JSONL.
@@ -20,9 +21,10 @@ name=${repo#*/}
 runs=/workspace/runs
 dir=$runs/$WB_RUN_ID/$name
 
-# A planner workbench (WB_ROLE=planner) always uses the planner prompt, resumes included.
+# Planner and job workbenches (WB_ROLE) always use their own prompt, resumes included.
 prompt_file=run-system-prompt.md
 [ "${WB_ROLE:-}" = planner ] && prompt_file=planner-system-prompt.md
+[ "${WB_ROLE:-}" = job ] && prompt_file=job-system-prompt.md
 claude_args=(-p --output-format stream-json --verbose
              --dangerously-skip-permissions
              --mcp-config /usr/local/share/workbench/mcp.json
@@ -187,6 +189,19 @@ plan)
   note "starting claude"
   exec claude "${claude_args[@]}" "$prompt"
   ;;
+job)
+  : "${WB_BRIEF:?WB_BRIEF is empty}"
+  [ "${WB_ROLE:-}" = job ] || die "job runs need a job workbench"
+  checkout
+  note "starting the job"
+  prompt=$(jq -rn --arg brief "$WB_BRIEF" '
+    "Do this job. The instructions are from the control plane.\n\n<job>\n\($brief)\n</job>\n\n" +
+    "Repositories (read-only checkouts) are in \(env.PWD | sub("/[^/]+$"; "")); the first is \(env.PWD).\n" +
+    "Hand in the result with submit_result exactly once and end with SUBMITTED: <result id>.\n"
+  ')
+  note "starting claude"
+  exec claude "${claude_args[@]}" "$prompt"
+  ;;
 resume)
   session=$3; shift 3
   restore
@@ -197,5 +212,5 @@ resume)
 }$*"
   ;;
 *)
-  echo "usage: run-issue.sh issue|prompt|plan|resume ..." >&2; exit 2 ;;
+  echo "usage: run-issue.sh issue|prompt|plan|job|resume ..." >&2; exit 2 ;;
 esac

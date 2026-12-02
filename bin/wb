@@ -70,7 +70,10 @@ GW_SECRETS_LABEL = "dev.boopernet.workbench.gw-secrets"
 SCOPES = {"contents": "contents", "pullRequests": "pull_requests", "issues": "issues",
           "actions": "actions", "checks": "checks"}
 READ_ONLY_SCOPES = {"actions", "checks"}
-ROLES = ("coder", "planner")
+ROLES = ("coder", "planner", "job")
+# Read-only and headless. A job runs the control plane's own instructions and
+# hands in a result (submit_result) that the control plane checks.
+READ_ONLY_ROLES = ("planner", "job")
 # What a planner gets on every repo, whatever the spec says: it reads, never writes.
 PLANNER_GRANT = {"contents": "read", "pullRequests": "read", "issues": "read",
                  "actions": "none", "checks": "read"}
@@ -506,8 +509,8 @@ def make_addition(cfg: dict, wb: dict, req: dict, decision: dict) -> tuple[dict,
         granted = f"{var['name']}={var['value']}"
     else:
         perm = narrowed or req["permission"]
-        if perm == "write" and wb.get("role") == "planner":
-            raise WbError("a planner workbench is read-only; approve read access")
+        if perm == "write" and wb.get("role") in READ_ONLY_ROLES:
+            raise WbError(f"a {wb['role']} workbench is read-only; approve read access")
         if perm not in ("read", "write") or RANK[perm] > RANK[req["permission"]]:
             raise WbError(f"permission must be {req['permission']} or narrower")
         add["grant"] = validate_grant({
@@ -1242,9 +1245,10 @@ MAX_PROMPT = 8000
 MAX_APPROVED_BYTES = 100_000
 PROPOSAL_RE = re.compile(r"^pp-[0-9a-f]{8}$")
 MAX_BRIEF = 20_000
+MAX_JOB_BRIEF = 60_000  # a job's brief also carries data, such as approved issue texts
 # A plan (pl-) or a standalone issue (si-) in the control plane.
 PLAN_RE = re.compile(r"^(pl|si)-[0-9a-f]{8}$")
-FINAL_RE = re.compile(r"^(PR|DONE|BLOCKED|FAILED|PROPOSED):\s*(.+)$", re.MULTILINE)
+FINAL_RE = re.compile(r"^(PR|DONE|BLOCKED|FAILED|PROPOSED|SUBMITTED):\s*(.+)$", re.MULTILINE)
 
 
 def summarize_stream(lines: list[str]) -> dict:
@@ -1280,11 +1284,14 @@ def summarize_stream(lines: list[str]) -> dict:
     elif finals:
         kind, detail = finals[-1]
         summary["status"] = {"PR": "pr-opened", "DONE": "done", "BLOCKED": "blocked", "FAILED": "failed",
-                             "PROPOSED": "done"}[kind]
+                             "PROPOSED": "done", "SUBMITTED": "done"}[kind]
         summary["detail"] = detail.strip()
         if kind == "PROPOSED":
             summary["kind"] = "plan"
             summary["proposal"] = detail.strip()
+        if kind == "SUBMITTED":
+            summary["kind"] = "job"
+            summary["job_result"] = detail.strip()
         if kind == "PR":
             summary["pr"] = detail.strip()
     else:
@@ -1512,7 +1519,7 @@ def start_run(cfg: dict, wb: dict, run_id: str, cmd: list[str], meta: dict,
            "-e", f"WB_RUN_ID={root}", "-e", f"WB_KEEP_RUNS={' '.join(keep)}",
            *[a for k, v in (env or {}).items() for a in ("-e", f"{k}={v}")],
            *(["-e", f"WB_MODEL={wb['model']}"] if wb.get("model") else []),
-           *(["-e", "WB_ROLE=planner"] if wb.get("role") == "planner" else []),
+           *(["-e", f"WB_ROLE={wb['role']}"] if wb.get("role") in READ_ONLY_ROLES else []),
            WORKBENCH_IMAGE, *cmd)
     return meta
 
@@ -1662,14 +1669,14 @@ def apply_spec(cfg: dict, wb: dict, spec: dict) -> dict:
     if role != wb.get("role", "coder"):
         raise WbError("a workbench's role can't change; create another one")
     wb["role"] = role
-    if role == "planner" and wb.get("mode", "run") != "run":
-        raise WbError("a planner is headless only (--mode run)")
+    if role in READ_ONLY_ROLES and wb.get("mode", "run") != "run":
+        raise WbError(f"a {role} is headless only (--mode run)")
     if "grants" in spec:
         grants = [validate_grant(g) for g in spec["grants"]]
-        if role == "planner":
+        if role in READ_ONLY_ROLES:
             for g in grants:
                 if "write" in g.values():
-                    raise WbError(f"{g['repo']}: a planner is read-only; no write scopes")
+                    raise WbError(f"{g['repo']}: a {role} is read-only; no write scopes")
             grants = [{"repo": g["repo"], **PLANNER_GRANT} for g in grants]
         if not grants:
             raise WbError("a workbench needs at least one repository")
@@ -1739,8 +1746,8 @@ def cmd_create(args: argparse.Namespace) -> None:
         return
     print(f"created workbench {name} ({role}, {args.mode}, github={auth}, "
           f"{'log-only' if wb['log_only'] else 'enforcing'})")
-    if role == "planner":
-        print(f"  next: wb test {name}; echo 'what to plan' | wb run {name} --brief -")
+    if role in READ_ONLY_ROLES:
+        print(f"  next: wb test {name}; echo 'what to do' | wb run {name} --brief -")
         return
     print(f"  next: wb test {name}" + (f"; wb run {name} --issue {wb['repos'][0]}#N"
                                        if args.mode == "run" else
@@ -2133,27 +2140,29 @@ def cmd_run(args: argparse.Namespace) -> None:
         approved = read_approved()
     if args.plan and not (approved and PLAN_RE.match(args.plan)):
         raise WbError("--plan needs a plan ID and --approved-stdin")
-    planner = wb.get("role") == "planner"
-    if args.brief is not None and not planner:
-        raise WbError("--brief is for planner workbenches (create with --role planner)")
-    if planner:
+    role = wb.get("role")
+    if args.brief is not None and role not in READ_ONLY_ROLES:
+        raise WbError("--brief is for planner and job workbenches (create with --role)")
+    if role in READ_ONLY_ROLES:
         if args.issue or args.prompt or args.prompt_stdin or args.approved_stdin:
-            raise WbError("a planner run takes only --brief")
+            raise WbError(f"a {role} run takes only --brief")
         brief = (sys.stdin.read() if args.brief == "-" else args.brief or "").strip()
         if not brief:
             raise WbError("give the brief: --brief - (stdin) or --brief TEXT")
-        if len(brief) > MAX_BRIEF:
-            raise WbError(f"the brief is longer than {MAX_BRIEF} characters")
+        limit = MAX_JOB_BRIEF if role == "job" else MAX_BRIEF
+        if len(brief) > limit:
+            raise WbError(f"the brief is longer than {limit} characters")
         run_id = new_run_id()
-        meta = start_run(cfg, wb, run_id, ["run-issue.sh", "plan", wb["repos"][0]],
-                         {"kind": "plan", "repo": wb["repos"][0], "brief": brief,
+        mode = "job" if role == "job" else "plan"
+        meta = start_run(cfg, wb, run_id, ["run-issue.sh", mode, wb["repos"][0]],
+                         {"kind": mode, "repo": wb["repos"][0], "brief": brief,
                           "issue_title": brief.splitlines()[0][:120],
                           **{k: v for k, v in (("started_by", args.by),) if v}},
                          {"WB_BRIEF": brief})
         if args.json:
             print(json.dumps(meta))
             return
-        print(f"started planner run {run_id} in wb-{wb['name']}-run-{run_id}")
+        print(f"started {role} run {run_id} in wb-{wb['name']}-run-{run_id}")
         if not args.detach:
             sys.exit(follow(wb["name"], meta["id"]))
         return
@@ -2596,8 +2605,8 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--allow", action="append", default=[], help="extra host or *.domain")
     s.add_argument("--github", choices=["app", "pat", "none"], help="default: config github.auth")
     s.add_argument("--mode", choices=["run", "rc"], default="run")
-    s.add_argument("--role", choices=ROLES, help="planner: read-only repos, runs start from "
-                   "a brief and end with a plan proposal (default: coder)")
+    s.add_argument("--role", choices=ROLES, help="planner, job: read-only and headless, runs start "
+                   "from a brief and end with a plan proposal or a result (default: coder)")
     s.add_argument("--log-only", action="store_true", help="allow everything, just log")
     s.add_argument("--model", help="model for runs (default: Claude Code's default)")
     s.set_defaults(func=cmd_create)
@@ -2647,7 +2656,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--issue", help="OWNER/REPO#N or #N (optional with a prompt)")
     s.add_argument("--prompt", help="what to do (with --issue: extra instructions)")
     s.add_argument("--prompt-stdin", action="store_true", help="read the prompt from stdin")
-    s.add_argument("--brief", help="planner workbenches: what to plan; - reads stdin")
+    s.add_argument("--brief", help="planner and job workbenches: what to do; - reads stdin")
     s.add_argument("-d", "--detach", action="store_true")
     s.add_argument("--approved-stdin", action="store_true",
                    help='run this version of the issue instead of reading it from GitHub: '
