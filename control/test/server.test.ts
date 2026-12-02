@@ -8,7 +8,7 @@ import type { Config } from "../src/server/config.ts";
 import { Control } from "../src/server/control.ts";
 import type { Exec } from "../src/server/exec.ts";
 import { appJwt, GitHub, githubStatus } from "../src/server/github.ts";
-import { gatewayEvents, parseStream, toRun } from "../src/server/state.ts";
+import { gatewayEvents, parseStream, threadRun, toRun } from "../src/server/state.ts";
 
 const ORIGIN = "https://workbench.example";
 
@@ -223,6 +223,21 @@ describe("run streams", () => {
       { ts: "2026-11-28T01:00:00Z", workbench: "d", action: "inject" as const, host: "api.github.com" },
     ];
     expect(gatewayEvents(e, "2026-11-28T00:00:00Z", "2026-11-28T00:10:00Z")).toHaveLength(1);
+  });
+
+  it("a result ending in PR is pr-opened, not done", () => {
+    const ev = parseStream(['{"type":"result","subtype":"success","result":"Done.\\nPR: https://github.com/O/r/pull/1"}'], "t");
+    expect(ev.at(-1)).toMatchObject({ type: "result", status: "pr-opened" });
+  });
+
+  it("collects every round's PR and keeps the last as pr", () => {
+    const raw = (id: string, status: string, pr?: string) => ({ id, workbench: "d", container: "c", started: "t", status, pr });
+    const t = threadRun([raw("a", "pr-opened", "https://x/pull/1"), raw("b", "pr-opened", "https://x/pull/2"), raw("c", "pr-opened", "https://x/pull/2")]);
+    expect(t.prs).toEqual(["https://x/pull/1", "https://x/pull/2"]);
+    expect(t.pr).toBe("https://x/pull/2");
+    expect(t.status).toBe("pr-opened");
+    expect(threadRun([raw("a", "pr-opened", "https://x/pull/1"), raw("b", "blocked")]).prs).toEqual(["https://x/pull/1"]);
+    expect(toRun(raw("z", "running")).prs).toEqual([]);
   });
 
   it("maps unknown statuses to failed", () => {

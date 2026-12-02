@@ -192,7 +192,8 @@ export interface Run {
   model?: string;
   turns?: number;
   usage?: Usage;
-  pr?: string;
+  pr?: string; // the latest PR
+  prs: string[]; // every round's PR, oldest first
   detail?: string; // BLOCKED / FAILED text
   planId?: string;
 }
