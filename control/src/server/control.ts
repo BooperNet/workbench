@@ -14,7 +14,7 @@ import { MergeGitHub } from "./merge-github.ts";
 import { Merger } from "./merger.ts";
 import { Notifier } from "./notify.ts";
 import { PlanGitHub } from "./plan-github.ts";
-import { PlanOps, type Actor, type PlanView, type UnplannedView, type UsageView } from "./plan-ops.ts";
+import { PlanOps, type Actor, type PlanView, type StandaloneView, type UnplannedView, type UsageView } from "./plan-ops.ts";
 import { Planner, PROPOSAL_RE, type AcceptInput, type ProposalView } from "./planner.ts";
 import { Plans, type RunInfo, type StartInput } from "./plans.ts";
 import type { Reading } from "./schedule.ts";
@@ -39,6 +39,7 @@ export interface Snapshot {
   egress: EgressEntry[];
   audit: AuditEntry[];
   plans: PlanView[];
+  standalone: StandaloneView[];
   proposals: ProposalView[];
   planner: { workbench: string; exists: boolean; repos: string[] };
   unplanned: UnplannedView[];
@@ -130,6 +131,7 @@ export class Control {
         await this.applySetup(name, wholeSetup(setup), "from its plan");
       },
       isHeadless: (name) => this.getWorkbench(name, []).mode === "headless",
+      workbenchRepos: (name) => { try { return this.getWorkbench(name, []).repos; } catch { return undefined; } },
       isPlanner: (name) => this.isPlanner(name),
       actor: (login, at, repo, number) => this.actor(login, at, repo, number),
       prOf: (name, id) => { const t = this.state.thread(name, id); return t && threadRun(t).pr; },
@@ -254,7 +256,7 @@ export class Control {
     }
     return this.locks.run(`wb:${i.workbench}`, () => this.wbJson<{ id: string }>(
       ["run", i.workbench, `--issue=${i.repo}#${i.number}`, "--approved-stdin", `--plan=${i.plan}`,
-        ...(i.estimate > 0 ? [`--estimate=${i.estimate}`] : []), `--by=${i.startedBy}`, "--json"],
+        `--by=${i.startedBy}`, "--json"],
       JSON.stringify({ title: i.content.title, body: i.content.body })));
   }
 
@@ -410,6 +412,7 @@ export class Control {
       egress,
       audit: readAudit(this.cfg.dataDir),
       plans: this.ops.views(),
+      standalone: this.ops.singles(),
       proposals: this.planner.views(),
       planner: { workbench: this.plannerName, exists: !!workbenches.find((w) => w.name === this.plannerName),
         repos: workbenches.find((w) => w.name === this.plannerName)?.repos ?? [] },
@@ -521,6 +524,7 @@ export class Control {
     this.getWorkbench(name, []);
     // First, so the scheduler can't start a run in it meanwhile.
     for (const p of this.plans.list()) if (p.workbench === name) this.ops.unlink(p.id);
+    this.plans.workbenchGone(name);
     await this.locks.run(`wb:${name}`, () => this.wb(["destroy", name, "-y", "--keep-logs"]));
     this.audit("destroyed workbench", name, "logs archived");
   }
@@ -539,7 +543,8 @@ export class Control {
       if (!REPO_RE.test(repo) || !Number.isInteger(t.issue) || t.issue < 1) throw new CommandError("bad issue");
       if (!w.repos.some((r) => r.toLowerCase() === repo.toLowerCase())) throw new CommandError(`${repo} is not one of ${name}'s repositories`);
       // Otherwise it would run the current text, and the scheduler could run it too.
-      if (this.plans.planOf(repo, t.issue)) throw new CommandError("that issue is in a plan; run it from there", 409);
+      const queued = this.plans.queueOf(repo, t.issue);
+      if (queued) throw new CommandError(`that issue is ${queued.id.startsWith("si-") ? "a standalone issue" : "in a plan"}; run it from there`, 409);
       title = (this.github.canRead && (await this.github.issueTitle(repo, t.issue))) || undefined;
       args.push(`--issue=${repo}#${t.issue}`);
       if (title) args.push(`--title=${title.slice(0, 300)}`);
@@ -715,6 +720,8 @@ export class Control {
     const order = readJson<string[]>(path, []);
     const known = new Set(order);
     const fresh: string[] = [];
+    // Runs that ended without a PR before this was added aren't news either.
+    const doneSeeded = known.has("done/seeded");
     const isNew = (key: string) => {
       if (known.has(key)) return false;
       known.add(key);
@@ -741,7 +748,12 @@ export class Control {
         if (pending || (news && !stuck)) continue;
         if (isNew(`${name}/blocked/${last.id}`) && !first) this.notifier.add(name, "blocked");
       }
+      // A plan or standalone issue's run that ended without a PR: the user checks it and closes the issue.
+      for (const run of this.planRuns(name)) {
+        if (run.plan && run.status === "done" && isNew(`${name}/done/${run.id}`) && !first && doneSeeded) this.notifier.add(name, "done");
+      }
     }
+    isNew("done/seeded");
     if (fresh.length || first) writeFileSync(path, JSON.stringify([...order, ...fresh].slice(-MAX_KNOWN)), { mode: 0o600 });
   }
 

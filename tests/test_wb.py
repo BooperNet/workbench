@@ -380,14 +380,14 @@ class RunArgs(unittest.TestCase):
 def wb_args(*argv):
     import argparse
     ns = argparse.Namespace(name="t", brief=None, issue=None, prompt=None, prompt_stdin=False, title=None, by=None,
-                            json=True, detach=True, approved_stdin=False, plan=None, estimate=None)
+                            json=True, detach=True, approved_stdin=False, plan=None)
     it = iter(argv)
     for a in it:
         key = a.lstrip("-").replace("-", "_")
         if key in ("prompt_stdin", "approved_stdin"):
             ns.__dict__[key] = True
         else:
-            ns.__dict__[key] = int(next(it)) if key == "estimate" else next(it)
+            ns.__dict__[key] = next(it)
     return ns
 
 
@@ -402,13 +402,18 @@ class ApprovedRuns(unittest.TestCase):
         stdin = data if isinstance(data, str) else json.dumps(data)
         return self.run_wb("--issue", "#4", "--approved-stdin", *argv, stdin=stdin)
 
-    def test_text_plan_and_estimate_are_passed_on(self):
-        cmd, meta, env = self.approved(None, "--plan", "pl-0123abcd", "--estimate", "5000",
+    def test_text_and_plan_are_passed_on(self):
+        cmd, meta, env = self.approved(None, "--plan", "pl-0123abcd",
                                        "--title", "Title on GitHub now", "--by", "scheduler")
         self.assertEqual(cmd, ["run-issue.sh", "issue", "BooperNet/hello", "4"])
         self.assertEqual(json.loads(env["WB_APPROVED_ISSUE"]), self.ISSUE)
-        self.assertEqual((meta["plan"], meta["estimate"], meta["issue_title"], meta["started_by"]),
-                         ("pl-0123abcd", 5000, "Add /healthz", "scheduler"))
+        self.assertEqual((meta["plan"], meta["issue_title"], meta["started_by"]),
+                         ("pl-0123abcd", "Add /healthz", "scheduler"))
+        self.assertNotIn("estimate", meta)
+
+    def test_standalone_issues_are_queues_too(self):
+        _, meta, _ = self.approved(None, "--plan", "si-0123abcd")
+        self.assertEqual(meta["plan"], "si-0123abcd")
 
     def test_ordinary_runs_are_unchanged(self):
         _, meta, env = self.run_wb("--issue", "#4")
@@ -422,7 +427,7 @@ class ApprovedRuns(unittest.TestCase):
                     {**t, "body": "æ" * 50_000}):
             with self.assertRaises(wb.WbError, msg=str(bad)[:40]):
                 self.approved(bad)
-        for argv in (("--plan", "--help"), ("--plan", "x"), ("--estimate", "0")):
+        for argv in (("--plan", "--help"), ("--plan", "x"), ("--plan", "pp-0123abcd"), ("--plan", "si-0123abc")):
             with self.assertRaises(wb.WbError, msg=argv):
                 self.approved(None, *argv)
         for argv in (("--approved-stdin",), ("--issue", "#4", "--plan", "pl-0123abcd"),
@@ -962,7 +967,7 @@ class TrustedAuthors(unittest.TestCase):
     def test_passed_to_issue_runs_that_read_github(self):
         cfg = {**CFG, "github": {**CFG["github"], "trusted_authors": ["Me"]}}
         base = {"name": "t", "approved_stdin": False, "prompt_stdin": False, "prompt": None, "brief": None,
-                "plan": None, "estimate": None, "title": None, "by": None, "json": True, "issue": "#3"}
+                "plan": None, "title": None, "by": None, "json": True, "issue": "#3"}
         for over, want in (({}, '["me"]'), ({"issue": None, "prompt": "x"}, None),
                            ({"approved_stdin": True}, None)):
             with mock.patch.object(wb, "load_config", lambda: cfg), \

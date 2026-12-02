@@ -137,7 +137,7 @@ TOOLS = [
                     "data until the user accepts it; it grants nothing. Calling it again "
                     "replaces your earlier proposal. Never put credential values in it. "
                     f"Limits: {MAX_ISSUES} issues, {MAX_PROPOSAL // 1024} KB. Fields: "
-                    "issues[] {key, title, body, repo, priority P0|P1|P2, estimateTokens, "
+                    "issues[] {key, title, body, repo, priority P0|P1|P2, "
                     "dependsOn[] (keys, acyclic), phase}; workbench {grants[] {repo, contents, "
                     "pullRequests, issues, actions, checks: none|read|write}, hosts[], "
                     "credentials[] {name (must exist in list_credentials), envVar}, "
@@ -391,7 +391,7 @@ class AgentApi:
         issues, keys = [], set()
         for i, it in enumerate(_list(raw, "issues", MAX_ISSUES), 1):
             it = _obj(it, f"issues[{i}]", ("key", "title", "body", "repo", "priority",
-                                          "estimateTokens", "dependsOn", "phase"))
+                                          "dependsOn", "phase"))
             key = clean(it["key"], "key", 40)
             if not KEY_RE.match(key):
                 raise ToolError(f"issue key {key[:40]!r} must be letters, digits, . _ -")
@@ -403,13 +403,10 @@ class AgentApi:
                 raise ToolError(f"issue {key}: repo must be OWNER/NAME")
             if it["priority"] not in ("P0", "P1", "P2"):
                 raise ToolError(f"issue {key}: priority must be P0, P1 or P2")
-            est = it["estimateTokens"]
-            if type(est) is not int or not 0 < est <= 10**10:
-                raise ToolError(f"issue {key}: estimateTokens must be a positive integer")
             deps = [clean(d, "dependsOn entry", 40) for d in _list(it["dependsOn"], "dependsOn")]
             issues.append({"key": key, "title": _line(it["title"], "title", MAX_SHORT),
                            "body": clean(it["body"], "body", MAX_TEXT), "repo": repo,
-                           "priority": it["priority"], "estimateTokens": est,
+                           "priority": it["priority"],
                            "dependsOn": deps, "phase": _line(it["phase"], "phase", 60)})
         graph = {i["key"]: i["dependsOn"] for i in issues}
         for k, deps in graph.items():
@@ -436,8 +433,8 @@ class AgentApi:
         return var
 
     def _proposal_workbench(self, raw: Any, agent: dict[str, Any]) -> dict[str, Any]:
-        wb = _obj(raw, "workbench", optional=("grants", "hosts", "credentials", "variables",
-                                              "logOnly"))
+        # No logOnly: an agent can't propose turning off the network limits.
+        wb = _obj(raw, "workbench", optional=("grants", "hosts", "credentials", "variables"))
         out: dict[str, Any] = {"grants": [], "hosts": [], "credentials": []}
         for g in _list(wb.get("grants", []), "grants"):
             g = _obj(g, "a grant", ("repo",), SCOPES)
@@ -467,10 +464,6 @@ class AgentApi:
                 out["variables"].append({
                     "name": self._env_name(v["name"], agent, "variable name"),
                     "value": _line(v["value"], "variable value", MAX_VALUE)})
-        if "logOnly" in wb:
-            if not isinstance(wb["logOnly"], bool):
-                raise ToolError("logOnly must be true or false")
-            out["logOnly"] = wb["logOnly"]
         return out
 
     @staticmethod

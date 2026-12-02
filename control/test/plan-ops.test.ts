@@ -13,10 +13,10 @@ import { Plans, type PlanDeps } from "../src/server/plans.ts";
 import { contentHash, contentOf, pickNext } from "../src/server/schedule.ts";
 
 const ME = "bjornarfl", EMAIL = "me@x", REPO = "O/r";
-const FIELDS = { priority: { id: "p", options: { P0: "a", P1: "b", P2: "c" } }, estimate: { id: "e" } };
+const FIELDS = { priority: { id: "p", options: { P0: "a", P1: "b", P2: "c" } } };
 const SETUP = { grants: [{ repo: REPO, contents: "write", pullRequests: "write", issues: "write", actions: "read", checks: "read" } as const], hosts: ["a.example.com"], credentials: [] };
 
-interface Stored { databaseId: number; number: number; title: string; body: string; open: boolean; deps: number[]; parent?: string; priority?: Priority; estimate?: number }
+interface Stored { databaseId: number; number: number; title: string; body: string; open: boolean; deps: number[]; parent?: string; priority?: Priority; reason?: string }
 
 /** A small GitHub that remembers what it's told. `fail` names a call to break. */
 function world() {
@@ -35,27 +35,33 @@ function world() {
   };
   const byDb = (id: number) => [...issues.values()].find((i) => i.databaseId === id)!;
   const rest = (i: Stored) => ({ id: `I_${i.number}`, databaseId: i.databaseId, repo: REPO, number: i.number, title: i.title, body: i.body, labels: [], author: "boopernet-workbench[bot]", created: "2026-11-29T10:00:00Z", parent: i.parent });
+  const data = (n: number): PlanIssueData => {
+    const i = issues.get(n)!;
+    return {
+      ref: `${REPO}#${n}`, id: `I_${n}`, databaseId: i.databaseId, repo: REPO, number: n, title: i.title, body: i.body, complete: true,
+      blockedBy: i.deps.map((d) => ({ ref: `${REPO}#${byDb(d).number}`, closed: byDb(d).open ? undefined : { reason: byDb(d).reason ?? "COMPLETED", by: ME } })),
+      closed: i.open ? undefined : { reason: i.reason ?? "COMPLETED", by: ME },
+      priority: i.priority ?? "P2", position: gh.items.includes(n) ? gh.items.indexOf(n) : 999,
+      itemId: gh.items.includes(n) ? `PI_${n}` : undefined, author: ME, created: "2026-11-29T10:00:00Z",
+    };
+  };
   const readPlan = async (id: string): Promise<PlanData> => {
     const parent = issues.get(Number(id.slice(2)))!;
+    const to = `${REPO}#${parent.number}`;
     return {
       parent: { id, repo: REPO, number: parent.number, title: parent.title, body: parent.body, open: parent.open },
       project: { id: "PVT", number: 1, title: "Board", url: "https://project" }, itemOrder: gh.items.map((n) => `PI_${n}`),
-      issues: gh.subs.map((n): PlanIssueData => {
-        const i = issues.get(n)!;
-        return {
-          ref: `${REPO}#${n}`, id: `I_${n}`, databaseId: i.databaseId, repo: REPO, number: n, title: i.title, body: i.body, complete: true,
-          blockedBy: i.deps.map((d) => ({ ref: `${REPO}#${byDb(d).number}` })), closed: i.open ? undefined : { reason: "COMPLETED", by: ME },
-          priority: i.priority ?? "P2", estimate: i.estimate ?? 0, position: gh.items.includes(n) ? gh.items.indexOf(n) : 999,
-          itemId: gh.items.includes(n) ? `PI_${n}` : undefined, author: ME, created: "2026-11-29T10:00:00Z",
-        };
-      }),
+      issues: gh.subs.filter((n) => issues.get(n)!.parent === to).map(data),
     };
   };
+  const readIssue = async (id: string, priority: Priority): Promise<PlanIssueData> => ({ ...data(Number(id.slice(2))), priority, position: 0, itemId: undefined });
   const num = (item: string) => Number(item.slice(3));
   const github: OpsDeps["github"] = {
     createIssue: async (_e, repo, title, body) => { write("createIssue"); const i = add(title, { body }); return { id: `I_${i.number}`, databaseId: i.databaseId, repo, number: i.number }; },
     updateIssue: async (_e, _r, n, patch) => { write("updateIssue"); Object.assign(issues.get(n)!, patch); },
-    closeNotPlanned: async (_e, _r, n) => { write("closeNotPlanned"); issues.get(n)!.open = false; },
+    closeNotPlanned: async (_e, _r, n) => { write("closeNotPlanned"); Object.assign(issues.get(n)!, { open: false, reason: "NOT_PLANNED" }); },
+    closeIssue: async (_e, _r, n, reason) => { write(`close:${reason}`); Object.assign(issues.get(n)!, { open: false, reason: reason.toUpperCase() }); },
+    readIssue,
     addSubIssue: async (_e, p, db, move) => {
       write("addSubIssue");
       const i = byDb(db), to = `${p.repo}#${p.number}`;
@@ -80,14 +86,14 @@ function world() {
     issue: async (_r, n) => { const i = issues.get(n); if (!i) throw new CommandError("not found", 404); return { issue: rest(i), open: i.open }; },
     openIssues: async () => [...issues.values()].filter((i) => i.open).map(rest),
   };
-  return { gh, add, github, readPlan };
+  return { gh, add, github, readPlan, readIssue };
 }
 
 function setup() {
   const w = world();
   const log = { setups: [] as string[], made: [] as string[], audit: [] as string[], setupError: "" };
   const deps: PlanDeps = {
-    userLogin: ME, github: { readPlan: w.readPlan }, runs: () => [], available: async () => true, start: async () => ({ id: "run" }),
+    userLogin: ME, github: { readPlan: w.readPlan, readIssue: w.readIssue }, runs: () => [], available: async () => true, start: async () => ({ id: "run" }),
     reading: () => undefined, checkUsage: async () => undefined, audit: () => undefined, now: () => Date.now(),
   };
   const plans = new Plans(mkdtempSync(join(tmpdir(), "wbo-")), deps);
@@ -96,6 +102,7 @@ function setup() {
     createWorkbench: async (name) => { log.made.push(name); },
     applySetup: async (name) => { if (log.setupError) throw new Error(log.setupError); log.setups.push(name); },
     isHeadless: (name) => name !== "pair", isPlanner: (name) => name === "planner",
+    workbenchRepos: (name) => (name === "gone" ? undefined : name === "elsewhere" ? ["O/other"] : [REPO]),
     actor: (login, at) => ({ by: login === ME ? "you" : login, at }), prOf: () => undefined, reading: () => undefined,
     audit: (action, target) => { log.audit.push(`${action}: ${target}`); },
   });
@@ -129,7 +136,7 @@ describe("removing an issue from a plan", () => {
   });
 });
 
-const input = (over: Partial<IssueInput> = {}): IssueInput => ({ title: "Task", body: "Do it.", blockedBy: [], estimate: 5000, priority: "P1", ...over });
+const input = (over: Partial<IssueInput> = {}): IssueInput => ({ title: "Task", body: "Do it.", blockedBy: [], priority: "P1", ...over });
 
 /** A plan with issues A and B, where B depends on A. */
 async function withPlan() {
@@ -149,9 +156,10 @@ describe("creating", () => {
     const { ops, log, a, b, view, plans, id } = await withPlan();
     expect(ops.views()[0]).toMatchObject({ title: "Plan", workbench: "wb", scheduler: "paused", parent: { repo: REPO, number: 1 } });
     expect(log.made).toEqual(["wb"]);
-    expect(view(a)).toMatchObject({ state: "ready", approval: "approved", priority: "P1", estimate: 5000, origin: { by: "you" } });
+    expect(view(a)).toMatchObject({ state: "ready", approval: "approved", priority: "P1", origin: { by: "you" } });
+    expect(view(a)).not.toHaveProperty("estimate");
     expect(view(b)).toMatchObject({ state: "waiting", approval: "approved", blockedBy: [a] });
-    expect(plans.get(id).records[a]!.approved!.content).toEqual({ title: "A", body: "Do it.", blockedBy: [], estimate: 5000 });
+    expect(plans.get(id).records[a]!.approved!.content).toEqual({ title: "A", body: "Do it.", blockedBy: [] });
   });
 
   it("says what is already on GitHub when creating a plan fails halfway", async () => {
@@ -171,7 +179,6 @@ describe("creating", () => {
     await expect(make({ workbench: { name: "pair", create: false } })).rejects.toThrow("headless");
     await expect(make({ project: { id: "PVT_other" } })).rejects.toThrow("no such Project");
     await expect(s.ops.createIssue(EMAIL, s.id, "O/other", input())).rejects.toThrow("isn't in the plan's setup");
-    await expect(s.ops.createIssue(EMAIL, s.id, REPO, input({ estimate: 0 }))).rejects.toThrow("estimate");
     await expect(s.ops.createIssue(EMAIL, s.id, REPO, input({ blockedBy: ["O/r#99"] }))).rejects.toThrow("can't be a dependency");
     expect(s.gh.calls).toEqual([]);
   });
@@ -202,8 +209,8 @@ describe("editing", () => {
 
   it("saves and approves the user's version", async () => {
     const { gh, ops, id, a, b, view } = await withPlan();
-    await ops.editIssue(EMAIL, id, b, view(b).hash, input({ title: " B2 ", body: "New", blockedBy: [], estimate: 7000, priority: "P0" }));
-    expect(view(b)).toMatchObject({ title: "B2", body: "New", blockedBy: [], estimate: 7000, priority: "P0", approval: "approved", state: "ready" });
+    await ops.editIssue(EMAIL, id, b, view(b).hash, input({ title: " B2 ", body: "New", blockedBy: [], priority: "P0" }));
+    expect(view(b)).toMatchObject({ title: "B2", body: "New", blockedBy: [], priority: "P0", approval: "approved", state: "ready" });
     gh.calls = [];
     await ops.editIssue(EMAIL, id, a, view(a).hash, input({ title: "A" }));
     expect(gh.calls).toEqual([]); // nothing changed
@@ -213,7 +220,7 @@ describe("editing", () => {
     for (const fail of ["setDependencies", "updateIssue", "setFields"]) {
       const { gh, ops, id, b, view, current, plans } = await withPlan();
       gh.fail = fail;
-      await expect(ops.editIssue(EMAIL, id, b, view(b).hash, input({ title: "B2", blockedBy: [], estimate: 7000 }))).rejects.toThrow(fail);
+      await expect(ops.editIssue(EMAIL, id, b, view(b).hash, input({ title: "B2", blockedBy: [], priority: "P0" }))).rejects.toThrow(fail);
       expect(contentHash(plans.get(id).records[b]!.approved!.content)).not.toBe(fail === "setDependencies" ? "" : await current(b));
       expect(plans.get(id).records[b]!.approved!.content.title).toBe("B");
     }
@@ -225,11 +232,11 @@ describe("editing", () => {
 
   it("reverts everything that was approved", async () => {
     const { ops, id, a, b, view, stored, current } = await withPlan();
-    Object.assign(stored(b), { title: "X", body: "Y", deps: [], estimate: 1 });
+    Object.assign(stored(b), { title: "X", body: "Y", deps: [] });
     const changed = await current(b);
     expect(ops.views()[0]!.issues.find((i) => i.ref === b)!.approval).toBe("changed");
     await ops.revert(EMAIL, id, b, changed);
-    expect(view(b)).toMatchObject({ title: "B", body: "Do it.", blockedBy: [a], estimate: 5000, approval: "approved", state: "waiting" });
+    expect(view(b)).toMatchObject({ title: "B", body: "Do it.", blockedBy: [a], approval: "approved", state: "waiting" });
   });
 
   it("edits the plan's text only if the user saw the current one", async () => {
@@ -279,7 +286,10 @@ describe("unplanned", () => {
     expect((await s.ops.unplanned(0)).map((u) => [u.title, u.origin.by])).toEqual([["Found a bug", "boopernet-workbench[bot]"]]);
     s.plans.add({ parent: { id: "I_50", repo: REPO, number: 50 }, projectId: "PVT", fields: FIELDS, setup: SETUP, workbench: "" });
     expect(await s.ops.unplanned(0)).toEqual([]);
-    expect(await setup().ops.unplanned(0)).toEqual([]);
+    // Without plans too: an issue can still run on its own.
+    const none = setup();
+    none.add("Lonely");
+    expect((await none.ops.unplanned(0)).map((u) => u.title)).toEqual(["Lonely"]);
   });
 
   it("works again once a plan whose Project is gone is removed", async () => {
@@ -301,12 +311,6 @@ describe("unplanned", () => {
     s.github.openIssues = async () => { asked++; throw new Error("down"); };
     for (let i = 0; i < 3; i++) await expect(s.ops.unplanned()).rejects.toThrow("down");
     expect(asked).toBe(1);
-  });
-
-  it("says when an issue can never be scheduled", async () => {
-    const { ops, id, a, view } = await withPlan();
-    await ops.editIssue(EMAIL, id, a, view(a).hash, input({ title: "A", estimate: 150_000 }));
-    expect(view(a)).toMatchObject({ approval: "approved", state: "waiting", why: expect.stringContaining("Split it") });
   });
 
   it("adds and approves only the text the user saw", async () => {
@@ -381,7 +385,7 @@ describe("in the control plane", () => {
     json("rules.json", { rules: [{ host: "old.example.com", tier: "library" }] });
     json("workbenches/demo/workbench.json", { name: "demo", mode: "run", grants: SETUP.grants, allow: ["old.example.com"], credentials: [] });
     json(`workbenches/demo/runs/${RUN}/run.json`, { id: RUN, workbench: "demo", container: "c", started: "2026-11-29T10:00:00Z", finished: "2026-11-29T10:30:00Z",
-      status: "done", repo: REPO, issue: 4, plan: "pl-0123abcd", estimate: 5000, usage: { output_tokens: 900 } });
+      status: "done", repo: REPO, issue: 4, plan: "pl-0123abcd", usage: { output_tokens: 900 } });
     const calls: { cmd: string[]; input?: string }[] = [];
     const exec: Exec = async (cmd, o) => {
       if (cmd[0] === "podman") return { code: 0, stderr: "", stdout: JSON.stringify([{ Names: ["wb-demo-gw"], Labels: { "dev.boopernet.workbench": "demo" }, State: "running" }]) };
@@ -405,11 +409,11 @@ describe("in the control plane", () => {
   const deps = () => (s.control.plans as unknown as { deps: PlanDeps }).deps;
 
   it("starts runs with the approved text on stdin, never as arguments", async () => {
-    const start = { plan: s.plan.id, workbench: "demo", repo: REPO, number: 4, estimate: 5000, startedBy: "scheduler" as const,
-      content: { title: "--yes", body: "$(id)", blockedBy: ["O/r#2"], estimate: 5000 } };
+    const start = { plan: s.plan.id, workbench: "demo", repo: REPO, number: 4, startedBy: "scheduler" as const,
+      content: { title: "--yes", body: "$(id)", blockedBy: ["O/r#2"] } };
     await deps().start(start);
     expect(s.ran("run")).toEqual([{
-      cmd: ["run", "demo", "--issue=O/r#4", "--approved-stdin", `--plan=${s.plan.id}`, "--estimate=5000", "--by=scheduler", "--json"],
+      cmd: ["run", "demo", "--issue=O/r#4", "--approved-stdin", `--plan=${s.plan.id}`, "--by=scheduler", "--json"],
       input: JSON.stringify({ title: "--yes", body: "$(id)" }) }]);
     await expect(deps().start({ ...start, repo: "O/other" })).rejects.toThrow("not one of");
     expect(deps().runs("demo")).toEqual([expect.objectContaining({ id: RUN, plan: "pl-0123abcd", issue: 4, status: "done", outputTokens: 900 })]);
@@ -417,7 +421,7 @@ describe("in the control plane", () => {
   });
 
   it("keeps plan issues and setups under the plan's control", async () => {
-    s.control.plans.saveApproved(s.plan.id, "O/r#4", { title: "T", body: "", blockedBy: [], estimate: 1 });
+    s.control.plans.saveApproved(s.plan.id, "O/r#4", { title: "T", body: "", blockedBy: [] });
     await expect(s.control.startRun("demo", { repo: "o/R", issue: 4 })).rejects.toThrow("in a plan");
     await expect(s.control.setSetup("demo", { hosts: [] })).rejects.toThrow("from its plan");
     expect(s.calls).toEqual([]);
@@ -478,18 +482,30 @@ describe("in the control plane", () => {
     for (const bad of [{ ref: "--help", hash }, { ref: "O/r#0", hash }, { ref: "O/r#1", hash: "x" }, { ref: "O/r#1", hash, extra: 1 }]) {
       expect((await send("POST", `${base}/issues/approve`, bad)).statusCode, JSON.stringify(bad)).toBe(400);
     }
-    const quota = { reservePct: { five_hour: 101, seven_day: 20 }, tokensPerPct: { five_hour: 1, seven_day: 1 } };
+    const quota = { reservePct: { five_hour: 101, seven_day: 20 }, maxRuns: 2 };
     expect((await send("PUT", "/api/scheduler/usage", quota)).statusCode).toBe(400);
-    expect((await send("PUT", "/api/scheduler/usage", { ...quota, reservePct: { five_hour: 50, seven_day: 20 } })).statusCode).toBe(200);
+    for (const maxRuns of [0, 11, 1.5]) expect((await send("PUT", "/api/scheduler/usage", { reservePct: { five_hour: 50, seven_day: 20 }, maxRuns })).statusCode).toBe(400);
+    // Settings from before: estimates are gone.
+    expect((await send("PUT", "/api/scheduler/usage", { reservePct: { five_hour: 50, seven_day: 20 }, tokensPerPct: { five_hour: 1, seven_day: 1 } })).statusCode).toBe(400);
+    expect((await send("PUT", "/api/scheduler/usage", { ...quota, reservePct: { five_hour: 50, seven_day: 20 }, maxRuns: 3 })).statusCode).toBe(200);
+    for (const bad of [{ ref: "O/r#1", hash, reason: "duplicate" }, { ref: "O/r#1", hash }]) {
+      expect((await send("POST", `${base}/issues/close`, bad)).statusCode, JSON.stringify(bad)).toBe(400);
+    }
+    for (const to of [{ plan: "pl-nope", priority: "P1" }, { workbench: "../x", priority: "P1" }, { plan: s.plan.id, workbench: "demo", priority: "P1" }, { workbench: "demo" }]) {
+      expect((await send("POST", `${base}/issues/transfer`, { ref: "O/r#1", hash, to })).statusCode, JSON.stringify(to)).toBe(400);
+    }
+    expect((await send("POST", "/api/standalone", { ref: "O/r#1", hash, workbench: "demo", priority: "P4" })).statusCode).toBe(400);
+    expect(state.standalone).toEqual([]);
+    expect(state.usage).toMatchObject({ running: 0, settings: { maxRuns: 2 } });
     expect((await send("POST", "/api/plans/pl-nope/unlink", {})).statusCode).toBe(404);
     expect((await app.inject({ method: "DELETE", url: base })).statusCode).toBe(403); // no Origin
     expect((await app.inject({ method: "DELETE", url: "/api/plans/pl-nope", headers: { origin: ORIGIN } })).statusCode).toBe(404);
     // The longest issue GitHub takes gets past the size limit; other requests keep the small one.
-    const edit = { ref: "O/r#1", hash, title: "T", body: "\n".repeat(65_536), blockedBy: [], estimate: 1, priority: "P1" };
+    const edit = { ref: "O/r#1", hash, title: "T", body: "\n".repeat(65_536), blockedBy: [], priority: "P1" };
     expect((await send("POST", `${base}/issues/edit`, edit)).statusCode).not.toBe(413);
     expect((await send("POST", `${base}/issues/edit`, { ...edit, body: "x".repeat(65_537) })).statusCode).toBe(400);
     expect((await send("POST", "/api/rules", { host: "x".repeat(70_000) })).statusCode).toBe(413);
-    expect(JSON.parse(readFileSync(join(s.cfg.dataDir, "plans.json"), "utf8")).quota.reservePct.five_hour).toBe(50);
+    expect(JSON.parse(readFileSync(join(s.cfg.dataDir, "plans.json"), "utf8")).quota).toEqual({ reservePct: { five_hour: 50, seven_day: 20 }, maxRuns: 3 });
     await app.close();
   });
 });
@@ -501,4 +517,135 @@ it("never schedules a half-saved issue", async () => {
   gh.subs.push(4); // linked after all, for example by a late response
   const data = await readPlan("I_1");
   expect(pickNext([{ id, running: true, available: true, issues: data.issues, records: plans.get(id).records }], ME)!.issue.title).toBe("A");
+});
+
+describe("finishing issues", () => {
+  it("marks an issue done as the user, which lets what depends only on it start", async () => {
+    const { gh, ops, id, a, b, view } = await withPlan();
+    expect(view(b).state).toBe("waiting");
+    await ops.closeIssue(EMAIL, id, a, view(a).hash, "completed");
+    expect(gh.calls).toEqual(["close:completed"]);
+    expect(view(a).state).toBe("done");
+    expect(view(b).state).toBe("ready");
+  });
+
+  it("deletes: closes as not planned and takes it out, and what depends on it keeps waiting", async () => {
+    const { gh, ops, id, a, b, view, plans } = await withPlan();
+    await ops.closeIssue(EMAIL, id, a, view(a).hash, "not_planned");
+    expect(gh.calls).toEqual(["close:not_planned", "deleteItem", "removeSubIssue"]);
+    expect(plans.get(id).records[a]).toBeUndefined();
+    expect(ops.views()[0]!.issues.map((i) => i.ref)).toEqual([b]);
+    expect(view(b)).toMatchObject({ state: "waiting", why: expect.stringContaining("not planned") });
+    expect((await ops.unplanned(0)).map((u) => u.ref)).not.toContain(a); // closed, so not unplanned either
+  });
+
+  it("refuses an issue that changed, is closed, isn't there, or has a run going", async () => {
+    const s = await withPlan();
+    const seen = s.view(s.a).hash;
+    s.stored(s.a).body = "Edited by an agent";
+    await expect(s.ops.closeIssue(EMAIL, s.id, s.a, seen, "completed")).rejects.toMatchObject({ status: 409 });
+    await expect(s.ops.closeIssue(EMAIL, s.id, "O/r#99", seen, "completed")).rejects.toMatchObject({ status: 404 });
+    s.stored(s.a).body = "Do it.";
+    await s.ops.closeIssue(EMAIL, s.id, s.a, seen, "completed");
+    await expect(s.ops.closeIssue(EMAIL, s.id, s.a, seen, "completed")).rejects.toThrow("already closed");
+    for (const outcome of ["starting", "running", "blocked"] as const) {
+      const t = await withPlan();
+      t.plans.saveApproved(t.id, t.b, t.plans.get(t.id).records[t.b]!.approved!.content);
+      (t.plans as unknown as { update(f: (x: { plans: { records: Record<string, { attempt?: object }> }[] }) => void): void })
+        .update((x) => { x.plans[0]!.records[t.b]!.attempt = { at: new Date().toISOString(), outcome, workbench: "wb", startedBy: "user" }; });
+      await expect(t.ops.closeIssue(EMAIL, t.id, t.b, t.view(t.b).hash, "completed"), outcome).rejects.toThrow("hasn't ended");
+      expect(t.gh.calls).toEqual([]);
+    }
+  });
+});
+
+describe("moving issues", () => {
+  async function twoPlans() {
+    const s = await withPlan();
+    const { id: other } = await s.ops.createPlan(EMAIL, { title: "Other", body: "", repo: REPO, project: { title: "" }, workbench: { name: "wb2", create: true }, setup: SETUP });
+    s.gh.calls = [];
+    return { ...s, other };
+  }
+
+  it("moves to another plan, approved only if what's on GitHub is the approved version", async () => {
+    const s = await twoPlans();
+    const to = await s.ops.moveIssue(EMAIL, s.id, s.b, s.view(s.b).hash, { plan: s.other, priority: "P0" });
+    expect(to).toBe(s.other);
+    expect(s.ops.views()[0]!.issues.map((i) => i.ref)).toEqual([s.a]);
+    expect(s.ops.views()[1]!.issues.find((i) => i.ref === s.b)).toMatchObject({ approval: "approved", priority: "P0", blockedBy: [s.a] });
+    expect(s.stored(s.b).deps).toHaveLength(1); // its dependency stays on GitHub
+    expect(s.gh.calls).not.toContain("setDependencies");
+    // Changed since approval: it arrives unapproved.
+    s.stored(s.a).body = "Changed by an agent";
+    await s.plans.read(s.id);
+    await s.ops.moveIssue(EMAIL, s.id, s.a, s.view(s.a).hash, { plan: s.other, priority: "P1" });
+    expect(s.ops.views()[1]!.issues.find((i) => i.ref === s.a)).toMatchObject({ approval: "draft", state: "unapproved" });
+  });
+
+  it("moves to the standalone queue, in a workbench that can reach the repo", async () => {
+    const s = await withPlan();
+    await expect(s.ops.moveIssue(EMAIL, s.id, s.a, s.view(s.a).hash, { workbench: "elsewhere", priority: "P1" })).rejects.toThrow("can't reach");
+    await expect(s.ops.moveIssue(EMAIL, s.id, s.a, s.view(s.a).hash, { workbench: "pair", priority: "P1" })).rejects.toThrow("headless");
+    await expect(s.ops.moveIssue(EMAIL, s.id, s.a, s.view(s.a).hash, { workbench: "planner", priority: "P1" })).rejects.toThrow("planner");
+    await expect(s.ops.moveIssue(EMAIL, s.id, s.a, s.view(s.a).hash, { workbench: "gone", priority: "P1" })).rejects.toThrow("no workbench");
+    expect(s.gh.calls).toEqual([]);
+    const id = await s.ops.moveIssue(EMAIL, s.id, s.a, s.view(s.a).hash, { workbench: "solo", priority: "P2" });
+    expect(id).toMatch(/^si-/);
+    expect(s.ops.singles()).toEqual([expect.objectContaining({ id, workbench: "solo", priority: "P2", scheduler: "running",
+      issue: expect.objectContaining({ ref: s.a, approval: "approved", state: "ready" }) })]);
+    // And back into a plan.
+    const back = await s.ops.moveIssue(EMAIL, id, s.a, s.ops.singles()[0]!.issue!.hash, { plan: s.id, priority: "P1" });
+    expect(back).toBe(s.id);
+    expect(s.ops.singles()).toEqual([]);
+    expect(s.view(s.a)).toMatchObject({ approval: "approved" });
+  });
+
+  it("checks the target before changing anything", async () => {
+    const s = await twoPlans();
+    const h = s.view(s.a).hash;
+    await expect(s.ops.moveIssue(EMAIL, s.id, s.a, h, { plan: s.id, priority: "P1" })).rejects.toThrow("already in that plan");
+    s.plans.setSetup(s.other, { ...SETUP, grants: [] });
+    await expect(s.ops.moveIssue(EMAIL, s.id, s.a, h, { plan: s.other, priority: "P1" })).rejects.toThrow("isn't in that plan's setup");
+    await expect(s.ops.moveIssue(EMAIL, s.id, s.a, "0".repeat(64), { workbench: "solo", priority: "P1" })).rejects.toMatchObject({ status: 409 });
+    expect(s.gh.calls).toEqual([]);
+  });
+});
+
+describe("standalone issues", () => {
+  it("are added from unplanned, approving only the text the user saw", async () => {
+    const s = await withPlan();
+    const bug = s.add("Bug", { body: "Agent text", deps: [s.stored(s.a).databaseId] });
+    const ref = `${REPO}#${bug.number}`;
+    const [u] = await s.ops.unplanned(0);
+    bug.body = "Changed";
+    await expect(s.ops.addStandalone(ref, u!.hash, "solo", "P1")).rejects.toMatchObject({ status: 409 });
+    bug.body = "Agent text";
+    await expect(s.ops.addStandalone(ref, u!.hash, "elsewhere", "P1")).rejects.toThrow("can't reach");
+    const id = await s.ops.addStandalone(ref, u!.hash, "solo", "P1");
+    expect(s.ops.singles()[0]).toMatchObject({ id, issue: { ref, approval: "approved", state: "waiting", blockedBy: [s.a] } });
+    expect(await s.ops.unplanned(0)).toEqual([]);
+    await expect(s.ops.addStandalone(ref, u!.hash, "solo", "P1")).rejects.toThrow("already a standalone issue");
+    await expect(s.ops.triageAdd(EMAIL, ref, s.id, u!.hash, { blockedBy: [], priority: "P1" })).rejects.toThrow("already a standalone issue");
+    expect(s.gh.calls).toEqual([]); // nothing written to GitHub
+  });
+
+  it("can be edited, closed and taken out like plan issues", async () => {
+    const s = await withPlan();
+    const bug = s.add("Bug");
+    const ref = `${REPO}#${bug.number}`;
+    const id = await s.ops.addStandalone(ref, textHash("Bug", "B"), "solo", "P2");
+    const view = () => s.ops.singles()[0]!.issue!;
+    await s.ops.editIssue(EMAIL, id, ref, view().hash, input({ title: "Bug!", priority: "P0" }));
+    expect(s.ops.singles()[0]).toMatchObject({ priority: "P0", issue: { title: "Bug!", approval: "approved", priority: "P0" } });
+    await expect(s.ops.editIssue(EMAIL, id, ref, view().hash, input({ title: "Bug!", blockedBy: [s.a] }))).rejects.toThrow("can't be a dependency");
+    s.ops.setScheduler(id, "paused");
+    expect(s.ops.singles()[0]!.scheduler).toBe("paused");
+    await s.ops.removeIssue(EMAIL, id, ref);
+    expect(s.ops.singles()).toEqual([]);
+    expect((await s.ops.unplanned(0)).map((u) => u.ref)).toEqual([ref]);
+    const again = await s.ops.addStandalone(ref, textHash("Bug!", "Do it."), "solo", "P2");
+    await s.ops.closeIssue(EMAIL, again, ref, view().hash, "completed");
+    expect(s.ops.singles()[0]!.issue).toMatchObject({ state: "done" });
+    expect(s.log.audit.at(-1)).toContain("marked issue as done");
+  });
 });

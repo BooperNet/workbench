@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import type { WorkbenchSpec } from "../shared/types.ts";
 import { CommandError } from "./exec.ts";
 import type { PlanData, PlanGitHub, PlanIssueData, Priority, ProjectInfo } from "./plan-github.ts";
-import type { Attempt, Plans, StoredPlan } from "./plans.ts";
+import { isSingle, type Attempt, type Plans, type Queue, type StoredPlan } from "./plans.ts";
 import {
   approvalOf, contentHash, contentOf, queueOrder, statusOf,
   type Approval, type Content, type IssueRef, type QueueState, type QuotaSettings, type Reading,
@@ -27,7 +27,6 @@ export interface IssueView {
   title: string;
   body: string;
   blockedBy: IssueRef[];
-  estimate: number;
   priority: Priority;
   state: QueueState;
   why?: string;
@@ -59,6 +58,22 @@ export interface PlanView {
   issues: IssueView[]; // in queue order
 }
 
+/** An issue outside any plan, queued for a workbench the user picked. */
+export interface StandaloneView {
+  id: string;
+  workbench: string;
+  scheduler: "running" | "paused";
+  note?: string;
+  /** Set if GitHub couldn't be read. The issue is then old or missing. */
+  error?: string;
+  updated?: string;
+  /** Missing until it has been read once. */
+  issue?: IssueView;
+  repo: string;
+  number: number;
+  priority: Priority;
+}
+
 export interface UnplannedView {
   ref: IssueRef;
   repo: string;
@@ -73,7 +88,8 @@ export interface UnplannedView {
 export interface UsageView {
   reading?: Reading;
   settings: QuotaSettings;
-  factor: number;
+  /** Scheduled and user-started runs starting or going now. */
+  running: number;
   holding?: string;
 }
 
@@ -81,9 +97,11 @@ export interface IssueInput {
   title: string;
   body: string;
   blockedBy: IssueRef[];
-  estimate: number;
   priority: Priority;
 }
+
+/** Where to move an issue: another plan, or the standalone queue with a workbench. */
+export type MoveTarget = { plan: string; priority: Priority } | { workbench: string; priority: Priority };
 
 export interface OpenIssueData {
   id: string; databaseId: number; repo: string; number: number;
@@ -94,8 +112,9 @@ export interface OpenIssueData {
 
 export interface OpsDeps {
   plans: Plans;
-  github: Pick<PlanGitHub, "createIssue" | "updateIssue" | "closeNotPlanned" | "addSubIssue" | "removeSubIssue" | "deleteItem" | "dependencies" | "setDependencies"
-    | "createProject" | "listProjects" | "ensureFields" | "addItem" | "setFields" | "moveItem" | "issue" | "openIssues">;
+  github: Pick<PlanGitHub, "createIssue" | "updateIssue" | "closeNotPlanned" | "closeIssue" | "addSubIssue" | "removeSubIssue" | "deleteItem"
+    | "dependencies" | "setDependencies" | "createProject" | "listProjects" | "ensureFields" | "addItem" | "setFields" | "moveItem" | "issue"
+    | "openIssues" | "readIssue">;
   userLogin: string;
   owner(): Promise<string>;
   repos(): Promise<string[]>;
@@ -103,6 +122,8 @@ export interface OpsDeps {
   /** Make a workbench's setup exactly this. */
   applySetup(name: string, setup: WorkbenchSpec): Promise<void>;
   isHeadless(name: string): boolean;
+  /** The repositories a workbench can reach, or undefined if there is no such workbench. */
+  workbenchRepos(name: string): string[] | undefined;
   /** The planner workbench: it only reads, and is never a plan's workbench. */
   isPlanner(name: string): boolean;
   actor(login: string, at: string, repo: string, number: number): Actor;
@@ -150,14 +171,24 @@ export class PlanOps {
     });
   }
 
-  private issueView(p: StoredPlan, i: PlanIssueData): IssueView {
+  singles(): StandaloneView[] {
+    return this.d.plans.singles().map((q) => {
+      const c = this.d.plans.cachedSingle(q.id);
+      return {
+        id: q.id, workbench: q.workbench, scheduler: q.scheduler, note: q.note, error: c?.error, repo: q.issue.repo, number: q.issue.number,
+        priority: q.priority, updated: c?.issue ? new Date(c.at).toISOString() : undefined,
+        ...(c?.issue ? { issue: this.issueView(q, c.issue) } : {}),
+      };
+    });
+  }
+
+  private issueView(p: Queue, i: PlanIssueData): IssueView {
     const r = p.records[i.ref];
     const content = contentOf(i);
     const status = statusOf(i, r, this.d.userLogin, (ref) => this.d.plans.isMerged(ref));
-    const tooBig = status.state === "ready" ? this.d.plans.tooBig(i.estimate) : undefined;
     return {
       ref: i.ref, repo: i.repo, number: i.number, ...content, priority: i.priority,
-      ...(tooBig ? { state: "waiting" as const, why: tooBig } : status), approval: approvalOf(i, r), approved: r?.approved, hash: contentHash(content),
+      ...status, approval: approvalOf(i, r), approved: r?.approved, hash: contentHash(content),
       origin: this.d.actor(i.author, i.created, i.repo, i.number),
       lastEdit: i.edited ? this.d.actor(i.editor ?? "", i.edited, i.repo, i.number) : undefined,
       attempt: r?.attempt, pr: r?.attempt?.runId ? this.d.prOf(r.attempt.workbench, r.attempt.runId) : undefined,
@@ -166,15 +197,14 @@ export class PlanOps {
 
   usage(): UsageView {
     return {
-      reading: this.d.reading(), settings: this.d.plans.quota(), factor: this.d.plans.factor(), holding: this.d.plans.holding,
+      reading: this.d.reading(), settings: this.d.plans.quota(), running: this.d.plans.inProgress(), holding: this.d.plans.holding,
     };
   }
 
-  /** Open issues in no plan. Empty until every plan has been read once. */
+  /** Open issues in no plan and not standalone. Empty until every plan has been read once. */
   async unplanned(maxAgeMs = 60_000): Promise<UnplannedView[]> {
     const plans = this.d.plans.list();
-    if (!plans.length) return [];
-    const planned = new Set(plans.map((p) => key(p.parent)));
+    const planned = new Set([...plans.map((p) => key(p.parent)), ...this.d.plans.singles().map((q) => key(q.issue))]);
     for (const p of plans) {
       const data = this.d.plans.cached(p.id)?.data;
       if (!data) return []; // its issues would look unplanned
@@ -301,13 +331,14 @@ export class PlanOps {
 
   setScheduler(id: string, scheduler: "running" | "paused"): void {
     this.d.plans.setScheduler(id, scheduler);
-    this.d.audit(scheduler === "running" ? "resumed plan" : "paused plan", this.title(id));
+    const what = isSingle(this.d.plans.queue(id)) ? "standalone issue" : "plan";
+    this.d.audit(scheduler === "running" ? `resumed ${what}` : `paused ${what}`, this.title(id));
   }
 
   setQuota(q: QuotaSettings): void {
     this.d.plans.setQuota(q);
     this.d.audit("changed usage settings", "scheduler",
-      `reserve ${q.reservePct.five_hour}% and ${q.reservePct.seven_day}%, ${q.tokensPerPct.five_hour} and ${q.tokensPerPct.seven_day} tokens per 1%`);
+      `reserve ${q.reservePct.five_hour}% and ${q.reservePct.seven_day}%, ${q.maxRuns} run${q.maxRuns === 1 ? "" : "s"} at once`);
   }
 
   // --- issues ---------------------------------------------------------------------------
@@ -315,6 +346,7 @@ export class PlanOps {
   async approve(id: string, ref: IssueRef, hash: string): Promise<void> {
     await this.d.plans.approve(id, ref, hash);
     this.d.audit("approved issue", ref, this.title(id));
+    await this.refresh(id);
   }
 
   async createIssue(email: string, id: string, repo: string, input: IssueInput): Promise<IssueRef> {
@@ -323,7 +355,7 @@ export class PlanOps {
       throw new CommandError(`${repo} isn't in the plan's setup`);
     }
     const data = await this.d.plans.read(id);
-    checkDependencies(data, want.blockedBy);
+    checkDependencies(data.issues, want.blockedBy);
     const deps = await this.ids(want.blockedBy);
     const made = await this.d.github.createIssue(email, repo, want.title, want.body);
     const ref = `${made.repo}#${made.number}`;
@@ -338,24 +370,28 @@ export class PlanOps {
     return ref;
   }
 
-  /** Put an issue in the plan with these details, and approve exactly that. */
+  /**
+   * Put an issue in the plan with these details, and approve exactly that.
+   * Without `deps`, its dependencies stay as they are; without `approve`, it
+   * arrives unapproved.
+   */
   private async place(email: string, id: string, data: PlanData, issue: { id: string; databaseId: number; repo: string; number: number },
-    want: Content & { priority: Priority }, deps: number[], move = false): Promise<void> {
+    want: Content & { priority: Priority }, deps: number[] | undefined, move = false, approve = true): Promise<void> {
     const plan = this.d.plans.get(id);
-    await this.d.github.setDependencies(email, issue, deps);
+    if (deps) await this.d.github.setDependencies(email, issue, deps);
     const item = await this.d.github.addItem(email, plan.projectId, issue.id);
-    await this.d.github.setFields(email, plan.projectId, item, plan.fields, { priority: want.priority, estimate: want.estimate });
+    await this.d.github.setFields(email, plan.projectId, item, plan.fields, { priority: want.priority });
     await this.d.github.addSubIssue(email, data.parent, issue.databaseId, move);
     const { priority: _, ...content } = want;
-    this.d.plans.saveApproved(id, `${issue.repo}#${issue.number}`, content);
+    if (approve) this.d.plans.saveApproved(id, `${issue.repo}#${issue.number}`, content);
   }
 
   /** Save the user's version to GitHub and approve it. */
   async editIssue(email: string, id: string, ref: IssueRef, hash: string, input: IssueInput): Promise<void> {
     const want = clean(input);
-    const { data, issue } = await this.seen(id, ref, hash);
+    const { issues, issue } = await this.seen(id, ref, hash);
     // Dependencies from outside the plan can stay, but not be added here.
-    checkDependencies(data, want.blockedBy, issue);
+    checkDependencies(issues, want.blockedBy, issue);
     await this.write(email, id, issue, want, want.priority);
     this.d.audit("edited issue", ref, `${this.title(id)}, approved`);
     await this.refresh(id);
@@ -363,7 +399,7 @@ export class PlanOps {
 
   /** Put the approved version back on GitHub. `hash` is the version it undoes. */
   async revert(email: string, id: string, ref: IssueRef, hash: string): Promise<void> {
-    const approved = this.d.plans.get(id).records[ref]?.approved?.content;
+    const approved = this.d.plans.queue(id).records[ref]?.approved?.content;
     if (!approved) throw new CommandError("there is no approved version");
     const { issue } = await this.seen(id, ref, hash);
     await this.write(email, id, issue, approved);
@@ -372,22 +408,23 @@ export class PlanOps {
   }
 
   private async write(email: string, id: string, issue: PlanIssueData, want: Content, priority?: Priority): Promise<void> {
-    const plan = this.d.plans.get(id);
+    const q = this.d.plans.queue(id);
     const now = contentOf(issue);
-    if (contentHash({ ...now, title: "", body: "", estimate: 0 }) !== contentHash({ ...want, title: "", body: "", estimate: 0 })) {
+    if (contentHash({ ...now, title: "", body: "" }) !== contentHash({ ...want, title: "", body: "" })) {
       await this.d.github.setDependencies(email, issue, await this.ids(want.blockedBy));
     }
     if (now.title !== want.title || now.body !== want.body) {
       await this.d.github.updateIssue(email, issue.repo, issue.number, { title: want.title, body: want.body });
     }
-    const item = issue.itemId ?? await this.d.github.addItem(email, plan.projectId, issue.id);
-    const set = {
-      ...(now.estimate !== want.estimate ? { estimate: want.estimate } : {}),
-      ...(priority && (priority !== issue.priority || !issue.itemId) ? { priority } : {}),
-    };
-    if (Object.keys(set).length) await this.d.github.setFields(email, plan.projectId, item, plan.fields, set);
-    const { title, body, blockedBy, estimate } = want;
-    this.d.plans.saveApproved(id, issue.ref, { title, body, blockedBy, estimate });
+    if (isSingle(q)) {
+      // A standalone issue's priority is ours, not a Project field.
+      if (priority && priority !== q.priority) this.d.plans.setPriority(id, priority);
+    } else {
+      const item = issue.itemId ?? await this.d.github.addItem(email, q.projectId, issue.id);
+      if (priority && (priority !== issue.priority || !issue.itemId)) await this.d.github.setFields(email, q.projectId, item, q.fields, { priority });
+    }
+    const { title, body, blockedBy } = want;
+    this.d.plans.saveApproved(id, issue.ref, { title, body, blockedBy });
   }
 
   /** Move an issue past its neighbour with the same priority. */
@@ -411,6 +448,10 @@ export class PlanOps {
    * and this can be tried again.
    */
   async removeIssue(email: string, id: string, ref: IssueRef): Promise<void> {
+    if (isSingle(this.d.plans.queue(id))) {
+      this.removeStandalone(id);
+      return;
+    }
     const data = await this.d.plans.read(id);
     const issue = find(data, ref);
     const plan = this.d.plans.get(id);
@@ -425,8 +466,112 @@ export class PlanOps {
 
   async runNow(id: string, ref: IssueRef): Promise<{ id: string }> {
     const run = await this.d.plans.runNow(id, ref);
-    this.d.audit("started run", `${this.d.plans.get(id).workbench} · ${ref}`, `approved version, run ${run.id}`);
+    this.d.audit("started run", `${this.d.plans.queue(id).workbench} · ${ref}`, `approved version, run ${run.id}`);
     return run;
+  }
+
+  /**
+   * Close an issue as the user (never the App, so isDone recognises it).
+   * "completed" marks it done, and issues that depend only on it can start.
+   * "not_planned" deletes it from the queue as well: it can be reopened on GitHub.
+   */
+  async closeIssue(email: string, id: string, ref: IssueRef, hash: string, reason: "completed" | "not_planned"): Promise<void> {
+    this.d.plans.checkNotRunning(id, ref);
+    const { issue } = await this.seen(id, ref, hash, true);
+    if (issue.closed) throw new CommandError("the issue is already closed", 409);
+    // Checked again: a run could have started while GitHub was read.
+    this.d.plans.checkNotRunning(id, ref);
+    await this.d.github.closeIssue(email, issue.repo, issue.number, reason);
+    this.d.audit(reason === "completed" ? "marked issue as done" : "deleted issue", ref,
+      reason === "completed" ? `${this.title(id)}, closed as completed` : `${this.title(id)}, closed as not planned and taken out`);
+    if (reason === "not_planned") {
+      try {
+        await this.removeIssue(email, id, ref);
+      } catch (e) {
+        await this.refresh(id);
+        throw new CommandError(`${ref} was closed as not planned, but is still in the queue: ${(e as Error).message}. Remove it again.`, 424);
+      }
+    }
+    await this.refresh(id);
+  }
+
+  /**
+   * Move an issue to another plan, or to the standalone queue. It keeps its
+   * approval only if the version the user saw is the approved one, and keeps
+   * its dependencies on GitHub. The target is checked before anything changes.
+   */
+  async moveIssue(email: string, from: string, ref: IssueRef, hash: string, to: MoveTarget): Promise<string> {
+    this.d.plans.checkNotRunning(from, ref);
+    const source = this.d.plans.queue(from);
+    const { issue } = await this.seen(from, ref, hash, true);
+    if (issue.closed) throw new CommandError("the issue is closed", 409);
+    const approved = approvalOf(issue, source.records[ref]) === "approved";
+    let target: PlanData | undefined;
+    if ("plan" in to) {
+      if (to.plan === from) throw new CommandError("it is already in that plan", 409);
+      if (!this.d.plans.get(to.plan).setup.grants.some((g) => g.repo.toLowerCase() === issue.repo.toLowerCase())) {
+        throw new CommandError(`${issue.repo} isn't in that plan's setup`);
+      }
+      target = await this.d.plans.read(to.plan);
+    } else {
+      this.standaloneWorkbench(to.workbench, issue.repo);
+      if (isSingle(source)) throw new CommandError("it is already a standalone issue", 409);
+    }
+    this.d.plans.checkNotRunning(from, ref);
+    await this.removeIssue(email, from, ref);
+    let id: string;
+    try {
+      if (target && "plan" in to) {
+        await this.place(email, to.plan, target, issue, { ...contentOf(issue), priority: to.priority }, undefined, false, approved);
+        id = to.plan;
+      } else {
+        const w = to as { workbench: string; priority: Priority };
+        id = this.d.plans.addSingle({ issue: { id: issue.id, repo: issue.repo, number: issue.number }, workbench: w.workbench, priority: w.priority },
+          approved ? contentOf(issue) : undefined).id;
+      }
+    } catch (e) {
+      this.unplannedCache = undefined;
+      throw new CommandError(`${ref} was taken out of ${this.title(from)}, but not added to its new place, so it's unplanned now: ${(e as Error).message}`, 424);
+    }
+    this.unplannedCache = undefined;
+    this.d.audit("moved issue", ref, `from ${this.title(from)} to ${"plan" in to ? this.title(to.plan) : `standalone in ${to.workbench}`}${approved ? ", still approved" : ""}`);
+    await this.refresh(from).catch(() => undefined);
+    await this.refresh(id);
+    return id;
+  }
+
+  // --- standalone issues -------------------------------------------------------------------
+
+  /** A workbench a standalone issue can run in. */
+  private standaloneWorkbench(name: string, repo: string): void {
+    this.notPlanner(name);
+    const repos = this.d.workbenchRepos(name);
+    if (!repos) throw new CommandError(`no workbench named ${name}`, 404);
+    if (!this.d.isHeadless(name)) throw new CommandError(`${name} isn't a headless workbench`);
+    if (!repos.some((r) => r.toLowerCase() === repo.toLowerCase())) throw new CommandError(`${name} can't reach ${repo}: add it to its setup first`);
+  }
+
+  /** Run an unplanned issue on its own. Approves the text the user saw, and queues it. */
+  async addStandalone(ref: IssueRef, hash: string, workbench: string, priority: Priority): Promise<string> {
+    const seen = await this.unseen(ref, hash);
+    this.standaloneWorkbench(workbench, seen.repo);
+    const issue = await this.d.github.readIssue(seen.id, priority);
+    // The approval covers what GitHub has now, which must be what the user saw.
+    if (textHash(issue.title, issue.body) !== hash || issue.closed) throw new CommandError(CHANGED, 409);
+    if (!issue.complete) throw new CommandError("GitHub returned only part of this issue, so it can't be approved", 409);
+    const q = this.d.plans.addSingle({ issue: { id: issue.id, repo: issue.repo, number: issue.number }, workbench, priority }, contentOf(issue));
+    this.unplannedCache = undefined;
+    this.d.audit("added standalone issue", ref, `runs in ${workbench}, ${priority}, approved`);
+    await this.refresh(q.id);
+    return q.id;
+  }
+
+  /** Back to unplanned. GitHub isn't changed. */
+  removeStandalone(id: string): void {
+    const q = this.d.plans.single(id);
+    this.d.plans.removeSingle(id);
+    this.unplannedCache = undefined;
+    this.d.audit("removed standalone issue", `${q.issue.repo}#${q.issue.number}`, "and its approval");
   }
 
   // --- unplanned --------------------------------------------------------------------------
@@ -439,7 +584,7 @@ export class PlanOps {
       throw new CommandError(`${issue.repo} isn't in the plan's setup`);
     }
     const data = await this.d.plans.read(id);
-    checkDependencies(data, want.blockedBy);
+    checkDependencies(data.issues, want.blockedBy);
     // Agents split up an issue by adding sub-issues to it. Only issues directly
     // under the plan's parent are in the plan, so those move up. An issue from
     // anywhere else isn't taken from its parent. Checked before any change.
@@ -468,18 +613,21 @@ export class PlanOps {
 
   // --- helpers --------------------------------------------------------------------------
 
-  private async seen(id: string, ref: IssueRef, hash: string): Promise<{ data: PlanData; issue: PlanIssueData }> {
-    const data = await this.d.plans.read(id);
-    const issue = find(data, ref);
-    if (!issue.complete) throw new CommandError("GitHub returned only part of this issue, so it can't be changed here", 409);
+  /** The issue, still as the user saw it. `partial`: allowed if GitHub returned only part of it. */
+  private async seen(id: string, ref: IssueRef, hash: string, partial = false): Promise<{ issues: PlanIssueData[]; issue: PlanIssueData }> {
+    const { issues } = await this.d.plans.readQueue(id);
+    const issue = issues.find((i) => i.ref === ref);
+    if (!issue) throw new CommandError(`${ref.slice(0, 100)} isn't in this ${id.startsWith("si-") ? "queue" : "plan"}`, 404);
+    if (!partial && !issue.complete) throw new CommandError("GitHub returned only part of this issue, so it can't be changed here", 409);
     if (contentHash(contentOf(issue)) !== hash) throw new CommandError(CHANGED, 409);
-    return { data, issue };
+    return { issues, issue };
   }
 
   /** An unplanned issue, still as the user saw it and still in no plan. */
   private async unseen(ref: IssueRef, hash: string): Promise<OpenIssueData> {
     const { repo, number } = parseRef(ref);
     await this.managed(repo);
+    if (this.d.plans.singles().some((q) => key(q.issue) === key({ repo, number }))) throw new CommandError(`${ref} is already a standalone issue`, 409);
     for (const p of this.d.plans.list()) {
       const data = await this.d.plans.read(p.id);
       if (key(p.parent) === key({ repo, number }) || data.issues.some((i) => key(i) === key({ repo, number }))) {
@@ -510,12 +658,17 @@ export class PlanOps {
   }
 
   private title(id: string): string {
+    if (id.startsWith("si-")) {
+      const q = this.d.plans.singles().find((x) => x.id === id);
+      return q ? `${q.issue.repo}#${q.issue.number}` : id;
+    }
     return this.d.plans.cached(id)?.data?.parent.title ?? id;
   }
 
   /** After a change. If it fails, the UI shows the read error. */
   private async refresh(id: string): Promise<void> {
-    await this.d.plans.read(id).catch(() => undefined);
+    if (!this.d.plans.queues().some((q) => q.id === id)) return;
+    await this.d.plans.readQueue(id).catch(() => undefined);
   }
 }
 
@@ -531,13 +684,12 @@ function find(data: PlanData, ref: IssueRef): PlanIssueData {
 function clean(i: IssueInput, trim = true): Content & { priority: Priority } {
   const title = trim ? i.title.trim() : i.title;
   if (!title.trim()) throw new CommandError("give the issue a title");
-  if (!Number.isInteger(i.estimate) || i.estimate < 1) throw new CommandError("give the issue an estimate");
-  return { title, body: i.body, blockedBy: [...new Set(i.blockedBy)], estimate: i.estimate, priority: i.priority };
+  return { title, body: i.body, blockedBy: [...new Set(i.blockedBy)], priority: i.priority };
 }
 
 /** New dependencies must be issues in the plan. GitHub refuses loops. */
-function checkDependencies(data: PlanData, refs: IssueRef[], issue?: PlanIssueData): void {
-  const known = new Set([...data.issues.map((i) => i.ref), ...(issue?.blockedBy ?? []).map((d) => d.ref)]);
+function checkDependencies(issues: PlanIssueData[], refs: IssueRef[], issue?: PlanIssueData): void {
+  const known = new Set([...issues.map((i) => i.ref), ...(issue?.blockedBy ?? []).map((d) => d.ref)]);
   const bad = refs.find((r) => !known.has(r) || r === issue?.ref);
   if (bad) throw new CommandError(`${bad.slice(0, 100)} can't be a dependency: pick another issue in this plan`);
 }

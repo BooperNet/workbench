@@ -10,10 +10,10 @@ import { Plans, type PlanDeps } from "../src/server/plans.ts";
 import type { ProposalContent, RawProposal } from "../src/server/state.ts";
 
 const ME = "bjornarfl", EMAIL = "me@x", REPO = "O/r";
-const FIELDS = { priority: { id: "p", options: { P0: "a", P1: "b", P2: "c" } }, estimate: { id: "e" } };
+const FIELDS = { priority: { id: "p", options: { P0: "a", P1: "b", P2: "c" } } };
 const GRANT = { repo: REPO, contents: "write", pullRequests: "write", issues: "write", actions: "read", checks: "read" } as const;
 
-interface Stored { databaseId: number; number: number; title: string; body: string; open: boolean; deps: number[]; parent?: string; priority?: Priority; estimate?: number }
+interface Stored { databaseId: number; number: number; title: string; body: string; open: boolean; deps: number[]; parent?: string; priority?: Priority }
 
 function setup() {
   const issues = new Map<number, Stored>();
@@ -33,6 +33,8 @@ function setup() {
     deleteItem: async () => undefined, removeSubIssue: async () => undefined,
     updateIssue: async () => undefined,
     closeNotPlanned: async () => undefined,
+    closeIssue: async () => undefined,
+    readIssue: async () => { throw new Error("not used"); },
     addSubIssue: async (_e, p, db) => { write("addSubIssue"); byDb(db).parent = `${p.repo}#${p.number}`; gh.subs.push(byDb(db).number); },
     dependencies: async () => [],
     setDependencies: async (_e, i, want) => { write("setDependencies"); issues.get(i.number)!.deps = want; },
@@ -54,7 +56,7 @@ function setup() {
         const i = issues.get(n)!;
         return {
           ref: `${REPO}#${n}`, id: `I_${n}`, databaseId: i.databaseId, repo: REPO, number: n, title: i.title, body: i.body, complete: true,
-          blockedBy: i.deps.map((d) => ({ ref: `${REPO}#${byDb(d).number}` })), closed: undefined, priority: i.priority ?? "P2", estimate: i.estimate ?? 0,
+          blockedBy: i.deps.map((d) => ({ ref: `${REPO}#${byDb(d).number}` })), closed: undefined, priority: i.priority ?? "P2",
           position: gh.items.indexOf(n), itemId: `PI_${n}`, author: ME, created: "2026-11-29T10:00:00Z",
         };
       }),
@@ -62,14 +64,14 @@ function setup() {
   };
   const log = { made: [] as string[], linked: [] as string[], rules: [] as string[], creds: [] as { name: string; value: string }[], audit: [] as string[], existing: new Set<string>(["pair"]), credsStored: new Set<string>(["stored"]) };
   const planDeps: PlanDeps = {
-    userLogin: ME, github: { readPlan }, runs: () => [], available: async () => true, start: async () => ({ id: "run" }),
+    userLogin: ME, github: { readPlan, readIssue: async () => { throw new Error("not used"); } }, runs: () => [], available: async () => true, start: async () => ({ id: "run" }),
     reading: () => undefined, checkUsage: async () => undefined, audit: () => undefined, now: () => Date.now(),
   };
   const plans = new Plans(mkdtempSync(join(tmpdir(), "wbp-")), planDeps);
   const opsDeps: OpsDeps = {
     plans, github, userLogin: ME, owner: async () => "O", repos: async () => [REPO],
     createWorkbench: async () => undefined, applySetup: async (name) => { log.linked.push(name); },
-    isHeadless: (name) => log.existing.has(name) || name !== "planner", isPlanner: (name) => name === "planner",
+    isHeadless: (name) => log.existing.has(name) || name !== "planner", isPlanner: (name) => name === "planner", workbenchRepos: () => [REPO],
     actor: (login, at) => ({ by: login, at }), prOf: () => undefined, reading: () => undefined, audit: () => undefined,
   };
   const ops = new PlanOps(opsDeps);
@@ -91,9 +93,9 @@ type PlannerGitHub = OpsDeps["github"];
 const content = (): ProposalContent => ({
   title: "Cache", summary: "S",
   issues: [
-    { key: "c", title: "C last", body: "c", repo: REPO, priority: "P0", estimateTokens: 3000, dependsOn: ["b"] },
-    { key: "b", title: "B middle", body: "b", repo: REPO, priority: "P1", estimateTokens: 2000, dependsOn: ["a"] },
-    { key: "a", title: "A first", body: "a", repo: REPO, priority: "P2", estimateTokens: 1000, dependsOn: [] },
+    { key: "c", title: "C last", body: "c", repo: REPO, priority: "P0", dependsOn: ["b"] },
+    { key: "b", title: "B middle", body: "b", repo: REPO, priority: "P1", dependsOn: ["a"] },
+    { key: "a", title: "A first", body: "a", repo: REPO, priority: "P2", dependsOn: [] },
   ],
   workbench: {}, needs: { credentials: [], hosts: [], manual: [], outside: [] }, risks: [], questions: [],
 });
@@ -106,7 +108,7 @@ function propose(s: ReturnType<typeof setup>, id = "pp-00000001", revision = 1, 
 function input(p: { hash: string; revision: number }, over: Partial<AcceptInput> = {}): AcceptInput {
   return {
     revision: p.revision, hash: p.hash, title: "Cache plan", body: "Why", repo: REPO, project: { title: "" },
-    issues: content().issues.map((i) => ({ key: i.key, title: i.title, body: i.body, repo: i.repo, priority: i.priority, estimate: i.estimateTokens, dependsOn: i.dependsOn })),
+    issues: content().issues.map((i) => ({ key: i.key, title: i.title, body: i.body, repo: i.repo, priority: i.priority, dependsOn: i.dependsOn })),
     setup: { grants: [GRANT], hosts: ["a.example.com"], credentials: [], variables: [], logOnly: false },
     workbench: { name: "cachewb", create: true }, hosts: ["a.example.com"], credentials: [], ...over,
   };
@@ -123,12 +125,12 @@ describe("accepting a proposal", () => {
     expect(s.gh.created.map((t) => t.slice(0, 7))).toEqual(["Cache p", "A first", "B middl", "C last"]);
     const a = s.issues.get(2)!, b = s.issues.get(3)!, c = s.issues.get(4)!;
     expect([a.deps, b.deps, c.deps]).toEqual([[], [a.databaseId], [b.databaseId]]);
-    expect([a.priority, a.estimate, c.priority, c.estimate]).toEqual(["P2", 1000, "P0", 3000]);
+    expect([a.priority, c.priority]).toEqual(["P2", "P0"]);
     expect(s.gh.subs).toEqual([2, 3, 4]);
     expect(s.gh.items).toEqual([2, 3, 4]);
     const stored = s.plans.get(plan);
     expect(Object.keys(stored.records)).toEqual([`${REPO}#2`, `${REPO}#3`, `${REPO}#4`]);
-    expect(stored.records[`${REPO}#3`]!.approved!.content).toMatchObject({ title: "B middle", blockedBy: [`${REPO}#2`], estimate: 2000 });
+    expect(stored.records[`${REPO}#3`]!.approved!.content).toEqual({ title: "B middle", blockedBy: [`${REPO}#2`], body: s.issues.get(3)!.body });
     expect(stored.records[`${REPO}#3`]!.approved!.content.body).toBe(s.issues.get(3)!.body);
     expect(stored).toMatchObject({ workbench: "cachewb", scheduler: "paused", parent: { repo: REPO, number: 1 } });
     expect(s.log.made).toEqual(["cachewb"]);

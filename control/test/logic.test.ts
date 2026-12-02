@@ -61,19 +61,20 @@ describe("decisions", () => {
   });
 
   it("counts what is waiting on the user", () => {
-    // 5 pending requests, 1 blocked run, 3 PRs, 1 deployment, 1 changed issue, 3 unplanned
-    expect(inboxCount(getState())).toBe(14);
+    // 1 plan proposal, 5 pending requests, 1 blocked run, 3 PRs, 1 deployment, 1 changed issue, 1 finished without a PR, 3 unplanned
+    expect(inboxCount(getState())).toBe(16);
   });
 });
 
 describe("quota", () => {
-  it("defers when the next estimate doesn't fit above the reserve", () => {
+  it("waits once a window is into the reserve, or enough runs are going", () => {
     const u = initialState().usage;
     expect(quotaCheck(u).ok).toBe(true);
-    const tight = { ...u, windows: u.windows.map((w) => ({ ...w, usedPct: 65 })) };
+    const tight = { ...u, windows: u.windows.map((w) => ({ ...w, usedPct: 70 })) };
     const r = quotaCheck(tight);
     expect(r.ok).toBe(false);
-    expect(r.reason).toContain("5-hour window");
+    expect(r.reason).toContain("5-hour window is 70% used");
+    expect(quotaCheck({ ...u, running: 2 }).reason).toContain("2 of 2 runs");
   });
 });
 

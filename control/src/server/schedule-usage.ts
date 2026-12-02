@@ -11,18 +11,31 @@ export interface Reading {
 }
 
 export interface QuotaSettings {
-  /** Share of each window kept for the user, in percent. */
+  /** Share of each window kept for the user, in percent. No new run starts once usage is in it. */
   reservePct: Record<WindowName, number>;
-  /** Output tokens that use 1% of each window. Lower is more careful. */
-  tokensPerPct: Record<WindowName, number>;
+  /** Scheduled runs in progress at once, across plans and standalone issues. Interactive sessions don't count. */
+  maxRuns: number;
 }
+
+export const MAX_RUNS_LIMIT = 10;
 
 export const DEFAULT_QUOTA: QuotaSettings = {
   reservePct: { five_hour: 30, seven_day: 20 },
-  // Deliberately low. Recorded runs of 1,600 to 5,200 tokens moved the 5-hour
-  // reading by about 1%, rounded, including any other use at the time.
-  tokensPerPct: { five_hour: 2_000, seven_day: 10_000 },
+  maxRuns: 2,
 };
+
+/** Settings saved before estimates were removed have tokensPerPct and no maxRuns. */
+export function normalQuota(q: Partial<QuotaSettings> | undefined): QuotaSettings {
+  const r = q?.reservePct;
+  const max = q?.maxRuns;
+  return {
+    reservePct: {
+      five_hour: typeof r?.five_hour === "number" ? r.five_hour : DEFAULT_QUOTA.reservePct.five_hour,
+      seven_day: typeof r?.seven_day === "number" ? r.seven_day : DEFAULT_QUOTA.reservePct.seven_day,
+    },
+    maxRuns: Number.isInteger(max) && max! >= 1 && max! <= MAX_RUNS_LIMIT ? max! : DEFAULT_QUOTA.maxRuns,
+  };
+}
 
 export const MAX_READING_AGE_MS = 10 * 60_000;
 const CLOCK_SKEW_MS = 60_000;
@@ -43,37 +56,6 @@ export function readingProblem(r: Reading | undefined, now: number): "missing" |
   return undefined;
 }
 
-/**
- * How far over their estimates recent runs went (median, never below 1), so
- * low estimates count for more. Runs under their estimate don't earn extra.
- */
-export function overrunFactor(history: { estimate: number; actual: number }[]): number {
-  const ratios = history.filter((h) => h.estimate > 0 && h.actual > 0).slice(-10).map((h) => h.actual / h.estimate).sort((a, b) => a - b);
-  if (ratios.length < 3) return 1;
-  const mid = Math.floor(ratios.length / 2);
-  return Math.max(1, ratios.length % 2 ? ratios[mid]! : (ratios[mid - 1]! + ratios[mid]!) / 2);
-}
-
-/** Percent of a window that an estimate is expected to use. */
-export function quotaNeed(estimate: number, factor: number, tokensPerPct: number): number {
-  return (estimate * factor) / tokensPerPct;
-}
-
-/**
- * Why a run with this estimate can't start however empty the windows are, or
- * undefined. Such an issue must not hold up the ones behind it.
- */
-export function neverFits(estimate: number, s: QuotaSettings, factor: number): string | undefined {
-  for (const name of WINDOWS) {
-    const need = quotaNeed(estimate, factor, s.tokensPerPct[name]);
-    const most = 100 - s.reservePct[name];
-    if (need > most) {
-      return `It needs about ${Math.ceil(need)}% of the ${name === "five_hour" ? "5-hour" : "weekly"} window, more than the ${most}% above your reserve. Split it or change the usage settings.`;
-    }
-  }
-  return undefined;
-}
-
 export interface QuotaResult {
   ok: boolean;
   why?: string;
@@ -81,33 +63,31 @@ export interface QuotaResult {
   retryAt?: number;
 }
 
-/** Whether a run with this estimate fits above the reserve in both windows. */
-export function quotaCheck(r: Reading | undefined, estimate: number, s: QuotaSettings, factor: number, now: number): QuotaResult {
+const LABEL: Record<WindowName, string> = { five_hour: "5-hour", seven_day: "weekly" };
+
+/**
+ * Whether a new run may start: every window is below its reserve. A run that
+ * is already going may use some of the reserve; only new starts wait.
+ */
+export function quotaCheck(r: Reading | undefined, s: QuotaSettings, now: number): QuotaResult {
   const problem = readingProblem(r, now);
   if (problem === "limited") return { ok: false, why: "Claude's usage limit is reached.", retryAt: nextReset(r!, now) };
   if (problem) return { ok: false, why: `The usage reading is ${problem}.` };
-  if (!(estimate > 0) || !Number.isFinite(estimate) || !(factor >= 1)) return { ok: false, why: "It has no usable estimate." };
-  const tight: { why: string; resetsAt: number }[] = [];
+  const full: { why: string; resetsAt: number }[] = [];
   for (const name of WINDOWS) {
-    const perPct = s.tokensPerPct[name];
     const reserve = s.reservePct[name];
-    if (!(perPct > 0) || !(reserve >= 0 && reserve <= 100)) return { ok: false, why: "The usage settings aren't valid." };
-    const w = r!.windows[name];
-    const need = quotaNeed(estimate, factor, perPct);
-    const free = 100 - reserve - w.used * 100;
-    if (need > free) {
-      const label = name === "five_hour" ? "5-hour" : "weekly";
-      tight.push({
-        resetsAt: Date.parse(w.resetsAt),
-        why: `It needs about ${Math.ceil(need)}% of the ${label} window, and ${Math.max(0, Math.floor(free))}% is free above your reserve.`,
+    if (!(reserve >= 0 && reserve <= 100)) return { ok: false, why: "The usage settings aren't valid." };
+    const used = r!.windows[name].used * 100;
+    if (used >= 100 - reserve) {
+      full.push({
+        resetsAt: Date.parse(r!.windows[name].resetsAt),
+        why: `The ${LABEL[name]} window is ${Math.floor(used)}% used, into the ${reserve}% kept for you.`,
       });
     }
   }
-  if (!tight.length) return { ok: true };
-  const never = neverFits(estimate, s, factor);
-  if (never) return { ok: false, why: never };
+  if (!full.length) return { ok: true };
   // Every window that's too full has to reset first.
-  const last = tight.reduce((a, b) => (b.resetsAt > a.resetsAt ? b : a));
+  const last = full.reduce((a, b) => (b.resetsAt > a.resetsAt ? b : a));
   return { ok: false, why: last.why, retryAt: last.resetsAt };
 }
 

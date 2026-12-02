@@ -1,4 +1,4 @@
-// Merges the PRs of approved plan runs. It is off for every repository that
+// Merges the PRs of approved runs, in plans and standalone issues. It is off for every repository that
 // isn't listed in config.json (`automerge.repos`).
 //
 // An agent writes its PR's text and names the PR in its last message, so
@@ -10,8 +10,8 @@
 // own "update branch" may change it. Anything unexpected waits for the user.
 import { CommandError } from "./exec.ts";
 import type { MergeApi, MergePull } from "./merge-github.ts";
-import type { MergeState, Plans, StoredPlan } from "./plans.ts";
-import { approvalOf, contentHash, type IssueRef } from "./schedule.ts";
+import type { MergeState, Plans, Queue } from "./plans.ts";
+import { approvalOf, attemptHashes, type IssueRef } from "./schedule.ts";
 
 export interface MergeConfig {
   /** The merge bot's login, "name[bot]". */
@@ -56,7 +56,7 @@ class Wait extends Error {
 }
 const needsYou = (message: string) => new Wait(message, true);
 
-interface Candidate { plan: StoredPlan; ref: IssueRef; repo: string; check: string; login: string; agent: string }
+interface Candidate { plan: Queue; ref: IssueRef; repo: string; check: string; login: string; agent: string }
 
 export class Merger {
   private d: MergerDeps;
@@ -81,7 +81,7 @@ export class Merger {
   /** Still allowed for this issue: read again before every change on GitHub. */
   private allowed(plan: string, ref: IssueRef): Candidate | undefined {
     const cfg = this.d.config();
-    const p = this.d.plans.list().find((x) => x.id === plan);
+    const p = this.d.plans.queues().find((x) => x.id === plan);
     const a = p?.records[ref]?.attempt;
     const repo = ref.slice(0, ref.lastIndexOf("#"));
     const check = cfg && Object.hasOwn(cfg.repos, repo.toLowerCase()) ? cfg.repos[repo.toLowerCase()] : undefined;
@@ -91,13 +91,13 @@ export class Merger {
   }
 
   private candidates(): Candidate[] {
-    return this.d.plans.list().flatMap((p) => Object.keys(p.records)
+    return this.d.plans.queues().flatMap((p) => Object.keys(p.records)
       .filter((ref) => !this.d.plans.isMerged(ref))
       .flatMap((ref) => this.allowed(p.id, ref) ?? []));
   }
 
   private state(c: Pick<Candidate, "plan" | "ref">): MergeState | undefined {
-    return this.d.plans.get(c.plan.id).records[c.ref]?.merge;
+    return this.d.plans.queue(c.plan.id).records[c.ref]?.merge;
   }
 
   private save(c: Candidate, patch: Partial<MergeState>): MergeState {
@@ -247,12 +247,12 @@ export class Merger {
 
   /** The issue is open, and is still the version that was approved and run. */
   private async checkApproval(c: Candidate): Promise<void> {
-    const issue = (await this.d.plans.read(c.plan.id)).issues.find((i) => i.ref === c.ref);
-    const r = this.d.plans.get(c.plan.id).records[c.ref];
+    const issue = (await this.d.plans.readQueue(c.plan.id)).issues.find((i) => i.ref === c.ref);
+    const r = this.d.plans.queue(c.plan.id).records[c.ref];
     if (!issue) throw needsYou("The issue is no longer in the plan.");
     if (issue.closed) throw needsYou("The issue was closed before its pull request was merged.");
     if (approvalOf(issue, r) !== "approved") throw needsYou("The issue has changed since you approved it.");
-    if (!r?.attempt?.content || r.attempt.content !== contentHash(r.approved!.content)) {
+    if (!r?.attempt?.content || !attemptHashes(r.approved!.content).includes(r.attempt.content)) {
       throw needsYou("Its run used another version of the issue than the one that's approved now.");
     }
   }
@@ -285,14 +285,16 @@ export class Merger {
 
   private async sendBack(c: Candidate, reason: "ci" | "conflict", head: string): Promise<boolean> {
     const problem = reason === "ci" ? `${c.check} failed` : "It has conflicts with main";
-    const attempt = this.d.plans.get(c.plan.id).records[c.ref]!.attempt!;
+    const attempt = this.d.plans.queue(c.plan.id).records[c.ref]!.attempt!;
     const m = this.state(c)!;
     if (m.sentBack?.round === m.round) throw needsYou(`${problem}, and sending it back to its agent didn't work. Send it back yourself.`);
     const times = m.sentBack?.times ?? 0;
     if (times >= MAX_SEND_BACKS) throw needsYou(`${problem}, also after ${times} tries by its agent.`);
     if (!(await this.d.available(attempt.workbench))) throw new Wait(`${problem}. Waiting for ${attempt.workbench} to be free.`);
     const now = this.allowed(c.plan.id, c.ref);
-    if (!now || now.plan.records[c.ref]!.attempt!.at !== attempt.at || this.d.plans.active()) return false;
+    if (!now || now.plan.records[c.ref]!.attempt!.at !== attempt.at) return false;
+    // A resumed run counts as one going.
+    if (this.d.plans.atCapacity()) throw new Wait(`${problem}. Waiting until fewer runs are going.`);
     // Saved first, so a crash can't send it back more often.
     this.save(c, { sentBack: { round: m.round!, times: times + 1 }, why: `${problem}. Sent back to its agent.`, needsUser: false });
     this.d.audit("sent PR back", `${c.ref} · #${m.pr}`, `${problem} at ${head.slice(0, 7)}, try ${times + 1} of ${MAX_SEND_BACKS}`, "merge bot");

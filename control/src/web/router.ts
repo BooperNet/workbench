@@ -13,6 +13,8 @@ export type Route =
   | { name: "console"; wb: string }
   | { name: "issue"; plan: string; ref: string }
   | { name: "new-plan" }
+  | { name: "ask-planner"; run?: string }
+  | { name: "proposal"; id: string }
   | { name: "plan-settings"; id: string }
   | { name: "unplanned" }
   | { name: "access"; tab: "network" | "credentials" }
@@ -35,6 +37,8 @@ export function parse(hash: string): Route {
     case "plans": {
       if (b === "unplanned") return { name: "unplanned" };
       if (b === "new") return { name: "new-plan" };
+      if (b === "ask") return c ? { name: "ask-planner", run: c } : { name: "ask-planner" };
+      if (b === "proposals" && c) return { name: "proposal", id: c };
       if (b && c === "settings") return { name: "plan-settings", id: b };
       if (b && c === "issues" && /^[^/]+\/[^/]+#[1-9]\d*$/.test(parts[3] ?? "")) return { name: "issue", plan: b, ref: parts[3]! };
       return b ? { name: "plan", id: b } : { name: "plans" };
@@ -65,6 +69,8 @@ export function href(r: Route): string {
     case "issue": return `#/plans/${encodeURIComponent(r.plan)}/issues/${encodeURIComponent(r.ref)}`;
     case "unplanned": return "#/plans/unplanned";
     case "new-plan": return "#/plans/new";
+    case "ask-planner": return r.run ? `#/plans/ask/${encodeURIComponent(r.run)}` : "#/plans/ask";
+    case "proposal": return `#/plans/proposals/${encodeURIComponent(r.id)}`;
     case "plan-settings": return `#/plans/${encodeURIComponent(r.id)}/settings`;
     case "access": return `#/access/${r.tab}`;
     case "credential": return `#/access/credentials/${encodeURIComponent(r.id)}`;

@@ -6,9 +6,11 @@ import { useRef, useSyncExternalStore } from "react";
 import type {
   AgentRequest, AllowEntry, AuditEntry, Credential, CredentialBinding, Decision, EnvVariable, IssueContent, ManagedRepo, NetworkRule, NotifyInfo, ProjectInfo, UsageSettings,
   PlanIssue, UnplannedIssue, WorkbenchSpec, Deployment, EgressEntry, Plan, PullRequest,
-  RepoGrant, Run, RunEvent, UsageReading, Workbench, WorkbenchMode, GithubAuth,
+  RepoGrant, Run, RunEvent, StandaloneIssue, UsageReading, Workbench, WorkbenchMode, GithubAuth,
 } from "../shared/types";
+import type { AcceptInput, ProposalView } from "../server/planner";
 import { sameContent } from "./diff";
+import { remember, type ProposalHistory } from "./proposal";
 import { shortRef } from "./format";
 import { summary } from "./grants";
 import * as mock from "./mock";
@@ -21,6 +23,8 @@ export interface State {
   pulls: PullRequest[];
   deployments: Deployment[];
   plans: Plan[];
+  /** Issues outside any plan, each run in a workbench you picked. */
+  standalone: StandaloneIssue[];
   usage: UsageReading;
   egress: EgressEntry[];
   audit: AuditEntry[];
@@ -30,6 +34,12 @@ export interface State {
   repos: ManagedRepo[];
   /** Open issues per repo (loaded on demand when live). */
   openIssues: Record<string, { number: number; title: string }[]>;
+  /** Plan proposals from the planner, newest revision of each run. */
+  proposals: ProposalView[];
+  /** Revisions this page has seen, by run (the server keeps only the newest). */
+  proposalHistory: ProposalHistory;
+  /** The planner workbench's name and the repos it can read. */
+  planner: { workbench: string; exists: boolean; repos: string[] };
   /** Open GitHub Projects, loaded on demand (live only). */
   projects?: ProjectInfo[];
   /** Push notifications (live only). */
@@ -59,6 +69,7 @@ export function initialState(): State {
     pulls: clone(mock.pulls),
     deployments: clone(mock.deployments),
     plans: clone(mock.plans),
+    standalone: clone(mock.standalone),
     usage: clone(mock.usage),
     egress: clone(mock.egress),
     audit: clone(mock.audit),
@@ -67,14 +78,20 @@ export function initialState(): State {
     unplanned: clone(mock.UNPLANNED),
     repos: clone(mock.MANAGED_REPOS),
     openIssues: clone(mock.OPEN_ISSUES),
+    proposals: clone(mock.proposals),
+    proposalHistory: remember({}, clone(mock.proposals)),
+    planner: { workbench: "planner", exists: true, repos: ["BooperNet/phone-remote", "BooperNet/docs"] },
   };
 }
 
 const contentOf = (i: IssueContent): IssueContent =>
-  ({ title: i.title, body: i.body, blockedBy: [...i.blockedBy], estimate: i.estimate });
+  ({ title: i.title, body: i.body, blockedBy: [...i.blockedBy] });
 
-/** Apply a change to one plan issue. */
+/** Apply a change to one issue in a plan, or a standalone issue (`si-…`). */
 function mapIssue(s: State, planId: string, ref: string, f: (i: PlanIssue) => PlanIssue): State {
+  if (planId.startsWith("si-")) {
+    return { ...s, standalone: s.standalone.map((q) => (q.id === planId && q.issue?.ref === ref ? { ...q, issue: f(q.issue) } : q)) };
+  }
   return { ...s, plans: s.plans.map((p) => (p.id === planId ? { ...p, issues: p.issues.map((i) => (i.ref === ref ? f(i) : i)) } : p)) };
 }
 
@@ -256,6 +273,96 @@ export const actions = {
       next = startResume(next, pr.runId, comment || "Address the review comments on the PR.");
     }
     set(toast(next, `${label[0]!.toUpperCase()}${label.slice(1)} ${repo.split("/")[1]}#${number}`));
+  },
+
+  /** Start the planner on a brief. Resolves to the run's ID. */
+  startPlanner(brief: string, repos: string[]): Promise<string | undefined> {
+    const id = `r-${100 + state.runs.length + 1}`;
+    const first = brief.trim().split("\n")[0]!.slice(0, 120);
+    const run: Run = {
+      id, workbench: state.planner.workbench, repo: repos[0] ?? "", issueTitle: `Plan: ${first}`, prompt: brief, kind: "plan",
+      status: "running", startedBy: "user", started: nowIso(), model: "claude-sonnet-5-5", turns: 0,
+    };
+    const events: RunEvent[] = [
+      { t: nowIso(), type: "workbench", msg: `cloning ${repos.join(", ")} (read-only)` },
+      { t: nowIso(), type: "text", text: "Reading the repositories and the brief." },
+    ];
+    let next: State = {
+      ...state, runs: [run, ...state.runs], runEvents: { ...state.runEvents, [id]: events },
+      planner: { ...state.planner, exists: true, repos },
+    };
+    next = withAudit(next, "you", "started planner run", state.planner.workbench, `${repos.join(", ")} · brief: ${first}`);
+    set(toast(next, "Planner started"));
+    return Promise.resolve(id);
+  },
+
+  /** Ask the planner for changes. The agent stores a new revision. */
+  refineProposal(id: string, feedback: string): Promise<boolean> {
+    const p = state.proposals.find((x) => x.id === id);
+    if (!p || p.status !== "draft") return Promise.resolve(false);
+    const revised: ProposalView = {
+      ...clone(p), id: `pp-${(parseInt(p.id.slice(3), 16) + 1).toString(16).padStart(8, "0").slice(-8)}`, revision: p.revision + 1,
+      ts: nowIso(), hash: `${p.revision + 1}`.repeat(64).slice(0, 64),
+    };
+    revised.content.summary = `${p.content.summary}\n\nRevised after your feedback: ${feedback.trim().slice(0, 200)}`;
+    revised.content.issues = revised.content.issues.map((i, n) => (n === 0 ? { ...i, body: `${i.body}\n- Covers: ${feedback.trim().slice(0, 100)}` } : i));
+    let next: State = {
+      ...state, proposals: state.proposals.map((x) => (x.id === id ? revised : x)),
+      proposalHistory: remember(state.proposalHistory, [revised]),
+    };
+    next = withAudit(next, "you", "refined plan proposal", p.content.title, `${id}: ${feedback.trim().slice(0, 200)}`);
+    set(toast(next, "The planner is revising the proposal"));
+    return Promise.resolve(true);
+  },
+
+  /** Create everything accepted. Resolves to the new plan's ID. */
+  acceptProposal(id: string, input: AcceptInput): Promise<string | undefined> {
+    const p = state.proposals.find((x) => x.id === id);
+    if (!p || p.status !== "draft") return Promise.resolve(undefined);
+    // Credentials first, as the server does: the new workbench's setup uses them.
+    const made = input.credentials.filter((c) => c.value);
+    set({
+      ...state, credentials: [...state.credentials, ...made.map((c): Credential => ({
+        name: c.name, description: c.description, envVar: c.envVar, delivery: c.delivery, hosts: c.hosts, scope: c.scope, created: nowIso(), usedBy: [],
+      }))],
+    });
+    const planId = actions.createPlan({
+      title: input.title, body: input.body, repo: input.repo,
+      project: "title" in input.project ? input.project.title : "Existing project",
+      workbench: input.workbench.name, newWorkbench: input.workbench.create, setup: input.setup,
+    }) as string;
+    // Every accepted issue is a new, approved sub-issue, numbered after the parent.
+    const plan = state.plans.find((x) => x.id === planId)!;
+    const numbers = new Map<string, number>();
+    let last = plan.parent.number;
+    for (const i of input.issues) numbers.set(i.key, ++last);
+    const ref = (key: string) => { const i = input.issues.find((x) => x.key === key)!; return `${i.repo}#${numbers.get(key)}`; };
+    const issues: PlanIssue[] = [];
+    for (const i of input.issues) {
+      const content: IssueContent = { title: i.title, body: i.body, blockedBy: i.dependsOn.map(ref) };
+      issues.push({
+        ...contentOf(content), ref: ref(i.key), repo: i.repo, number: numbers.get(i.key)!, state: "ready", priority: i.priority,
+        origin: { by: "you", at: nowIso() }, approved: { by: "you", at: nowIso(), content: contentOf(content) },
+      });
+    }
+    for (const i of issues) i.state = readiness(i, issues);
+    let next: State = {
+      ...state, plans: state.plans.map((x) => (x.id === planId ? { ...x, issues } : x)),
+      proposals: state.proposals.map((x) => (x.id === id ? { ...x, status: "accepted", plan: planId } : x)),
+    };
+    for (const h of input.hosts) next = ensureRule(next, h, "plan");
+    next = withAudit(next, "you", "accepted plan proposal", input.title, `${id} revision ${input.revision}; ${input.issues.length} issues`);
+    set(next);
+    return Promise.resolve(planId);
+  },
+
+  rejectProposal(id: string): Promise<boolean> {
+    const p = state.proposals.find((x) => x.id === id);
+    if (!p || p.status !== "draft") return Promise.resolve(false);
+    let next: State = { ...state, proposals: state.proposals.map((x) => (x.id === id ? { ...x, status: "rejected" } : x)) };
+    next = withAudit(next, "you", "rejected plan proposal", p.content.title, id);
+    set(toast(next, "Proposal rejected"));
+    return Promise.resolve(true);
   },
 
   decideDeployment(id: number, approve: boolean) {
@@ -459,12 +566,14 @@ export const actions = {
 
 
   setScheduler(planId: string, scheduler: Plan["scheduler"]) {
+    const note = scheduler === "paused" ? "Paused by you." : undefined;
     let next: State = {
       ...state,
-      plans: state.plans.map((p) => (p.id === planId ? { ...p, scheduler, note: scheduler === "paused" ? "Paused by you." : undefined } : p)),
+      plans: state.plans.map((p) => (p.id === planId ? { ...p, scheduler, note } : p)),
+      standalone: state.standalone.map((q) => (q.id === planId ? { ...q, scheduler, note } : q)),
     };
-    const plan = state.plans.find((p) => p.id === planId);
-    next = withAudit(next, "you", scheduler === "running" ? "resumed plan" : "paused plan", plan?.title ?? planId);
+    const what = planId.startsWith("si-") ? "standalone issue" : "plan";
+    next = withAudit(next, "you", scheduler === "running" ? `resumed ${what}` : `paused ${what}`, queueById(state, planId)?.title ?? planId);
     set(toast(next, scheduler === "running" ? "Scheduler running" : "Scheduler paused"));
   },
 
@@ -479,6 +588,8 @@ export const actions = {
 
   /** Append the next scripted event to the running run (live streaming demo). */
   tick() {
+    const planning = state.runs.find((r) => r.kind === "plan" && r.status === "running");
+    if (planning) { finishMockPlanner(planning); return; }
     const run = state.runs.find((r) => r.id === "r-104" && r.status === "running");
     if (!run) return;
     const events = state.runEvents[run.id] ?? [];
@@ -529,12 +640,92 @@ export const actions = {
     set(toast(next, `${shortRef(ref)} approved`));
   },
 
-  /** Take an issue out of a plan. Resolves to false if that failed. */
+  /** Take an issue out of a plan, or out of the standalone queue. Resolves to false if that failed. */
   removeIssue(planId: string, ref: string): Maybe<boolean> {
-    let next: State = { ...state, plans: state.plans.map((p) => (p.id === planId ? { ...p, issues: p.issues.filter((i) => i.ref !== ref) } : p)) };
-    next = withAudit(next, "you", "removed issue from plan", shortRef(ref));
-    set(toast(next, `${shortRef(ref)} removed from the plan`));
+    const issue = queueById(state, planId)?.issues.find((i) => i.ref === ref);
+    if (!issue) return false;
+    let next: State = {
+      ...state,
+      plans: state.plans.map((p) => (p.id === planId ? { ...p, issues: p.issues.filter((i) => i.ref !== ref) } : p)),
+      standalone: state.standalone.filter((q) => q.id !== planId),
+      unplanned: [{ repo: issue.repo, number: issue.number, title: issue.title, body: issue.body, origin: issue.origin, labels: [] }, ...state.unplanned],
+    };
+    const single = planId.startsWith("si-");
+    next = withAudit(next, "you", single ? "removed standalone issue" : "removed issue from plan", shortRef(ref));
+    set(toast(next, `${shortRef(ref)} ${single ? "is unplanned again" : "removed from the plan"}`));
     return true;
+  },
+
+  /**
+   * Close an issue as you. "completed" marks it done; "not_planned" deletes
+   * it from its plan or the standalone queue too. Resolves to false if it failed.
+   */
+  closeIssue(planId: string, ref: string, reason: "completed" | "not_planned", _hash?: string): Maybe<boolean> {
+    const issue = queueById(state, planId)?.issues.find((i) => i.ref === ref);
+    if (!issue || isClosed(issue) || ["running", "blocked"].includes(issue.state)) return false;
+    let next: State;
+    if (reason === "completed") {
+      next = mapIssue(state, planId, ref, (i) => ({ ...i, state: "done", result: undefined, why: undefined }));
+      // What waited only on it can start now.
+      next = { ...next, plans: next.plans.map((p) => (p.id === planId ? { ...p, issues: p.issues.map((i) => ({ ...i, state: i.state === "waiting" ? readiness(i, p.issues) : i.state })) } : p)) };
+    } else {
+      next = {
+        ...state,
+        plans: state.plans.map((p) => (p.id === planId ? { ...p, issues: p.issues.filter((i) => i.ref !== ref) } : p)),
+        standalone: state.standalone.filter((q) => q.id !== planId),
+      };
+    }
+    next = withAudit(next, "you", reason === "completed" ? "marked issue as done" : "deleted issue", shortRef(ref),
+      reason === "completed" ? "closed as completed" : "closed as not planned and taken out");
+    set(toast(next, reason === "completed" ? `${shortRef(ref)} is done` : `${shortRef(ref)} closed as not planned`));
+    return true;
+  },
+
+  /** Move an issue to another plan, or to the standalone queue. Resolves to the queue it's in now. */
+  moveIssue(from: string, ref: string, to: MoveTarget, _hash?: string): Maybe<string | undefined> {
+    const issue = queueById(state, from)?.issues.find((i) => i.ref === ref);
+    if (!issue || ["running", "blocked"].includes(issue.state) || isClosed(issue)) return undefined;
+    const approved = approvalOf(issue) === "approved";
+    const moved: PlanIssue = {
+      ...issue, priority: to.priority, approved: approved ? issue.approved : undefined, approval: undefined,
+      state: approved ? "ready" : "unapproved", why: approved ? undefined : "Not approved yet.",
+    };
+    let next: State = {
+      ...state,
+      plans: state.plans.map((p) => (p.id === from ? { ...p, issues: p.issues.filter((i) => i.ref !== ref) } : p)),
+      standalone: state.standalone.filter((q) => q.id !== from),
+    };
+    let id: string;
+    if ("plan" in to) {
+      id = to.plan;
+      next = { ...next, plans: next.plans.map((p) => (p.id === to.plan ? { ...p, issues: [...p.issues, { ...moved, state: approved ? readiness(moved, p.issues) : moved.state }] } : p)) };
+    } else {
+      id = `si-${Math.random().toString(16).slice(2, 10).padEnd(8, "0")}`;
+      next = { ...next, standalone: [...next.standalone, { id, repo: issue.repo, number: issue.number, workbench: to.workbench, priority: to.priority, scheduler: "running", issue: moved }] };
+    }
+    next = withAudit(next, "you", "moved issue", shortRef(ref), `to ${queueById(next, id)?.title ?? id}`);
+    set(toast(next, `${shortRef(ref)} moved`));
+    return id;
+  },
+
+  /** Unplanned → standalone. Adding it approves the version you see and queues it. */
+  addStandalone(repo: string, number: number, workbench: string, priority: PlanIssue["priority"], _hash?: string): Maybe<string | undefined> {
+    const u = state.unplanned.find((x) => x.repo === repo && x.number === number);
+    if (!u) return undefined;
+    const content: IssueContent = { title: u.title, body: u.body, blockedBy: [] };
+    const id = `si-${Math.random().toString(16).slice(2, 10).padEnd(8, "0")}`;
+    const issue: PlanIssue = {
+      ...contentOf(content), ref: `${repo}#${number}`, repo, number, state: "ready", priority, origin: u.origin,
+      approved: { by: "you", at: nowIso(), content: contentOf(content) },
+    };
+    let next: State = {
+      ...state,
+      unplanned: state.unplanned.filter((x) => x !== u),
+      standalone: [...state.standalone, { id, repo, number, workbench, priority, scheduler: "running", issue }],
+    };
+    next = withAudit(next, "you", "added standalone issue", `${repo.split("/")[1]}#${number}`, `runs in ${workbench}, ${priority}, approved`);
+    set(toast(next, `#${number} queued in ${workbench}`));
+    return id;
   },
 
   /** Write the approved version back to GitHub (as you). */
@@ -576,11 +767,11 @@ export const actions = {
   },
 
   /** Unplanned → plan. Adding it approves the version you see. */
-  triageAdd(repo: string, number: number, planId: string, priority: PlanIssue["priority"], blockedBy: string[], estimate: number, _hash?: string) {
+  triageAdd(repo: string, number: number, planId: string, priority: PlanIssue["priority"], blockedBy: string[], _hash?: string) {
     const u = state.unplanned.find((x) => x.repo === repo && x.number === number);
     const plan = state.plans.find((p) => p.id === planId);
     if (!u || !plan) return;
-    const content: IssueContent = { title: u.title, body: u.body, blockedBy, estimate };
+    const content: IssueContent = { title: u.title, body: u.body, blockedBy };
     const issue: PlanIssue = {
       ...contentOf(content), ref: `${repo}#${number}`, repo, number, state: "ready", priority, origin: u.origin,
       approved: { by: "you", at: nowIso(), content: contentOf(content) },
@@ -678,7 +869,10 @@ export const actions = {
   loadProjects() {},
 
   /** Live only: the scheduler's reserve and token settings. */
-  setUsageSettings(_s: UsageSettings) {},
+  setUsageSettings(settings: UsageSettings) {
+    const usage = { ...state.usage, settings, windows: state.usage.windows.map((w) => ({ ...w, reservePct: w.label === "Weekly" ? settings.reservePct.seven_day : settings.reservePct.five_hour })) };
+    set(toast({ ...state, usage }, "Usage settings saved"));
+  },
 
   /** Save the plan's setup and apply it to the plan's workbench (live). */
   updatePlanSetup(planId: string, setup: WorkbenchSpec) {
@@ -721,12 +915,12 @@ export const actions = {
     set(toast(next, `${wb} is standalone now`));
   },
 
-  /** Run an issue now in its plan's workbench, with the approved version. */
+  /** Run an issue now in its queue's workbench, with the approved version. */
   runIssue(planId: string, ref: string): Maybe<string | undefined> {
-    const plan = state.plans.find((p) => p.id === planId);
-    const issue = plan?.issues.find((i) => i.ref === ref);
-    if (!plan || !issue?.approved || !plan.workbench) return undefined;
-    const id = mockStartRun(plan.workbench, issue.repo, issue.number, issue.approved.content.title);
+    const q = queueById(state, planId);
+    const issue = q?.issues.find((i) => i.ref === ref);
+    if (!q || !issue?.approved || !q.workbench) return undefined;
+    const id = mockStartRun(q.workbench, issue.repo, issue.number, issue.approved.content.title);
     set(mapIssue(state, planId, ref, (i) => ({ ...i, state: "running", runId: id })));
     return id;
   },
@@ -738,6 +932,30 @@ export const actions = {
 
 /** Mock actions answer at once, and live ones after the server does. */
 export type Maybe<T> = T | Promise<T>;
+
+/** The mock planner ends its run with a proposal, a few ticks after it starts. */
+function finishMockPlanner(run: Run): void {
+  const events = state.runEvents[run.id] ?? [];
+  if (events.length < 4) {
+    set({ ...state, runEvents: { ...state.runEvents, [run.id]: [...events, { t: nowIso(), type: "tool", name: "Read", arg: "README.md" }, { t: nowIso(), type: "tool_result", ok: true, summary: "120 lines" }] } });
+    return;
+  }
+  const pid = `pp-${(0x2b3c4d5e + state.proposals.length).toString(16).padStart(8, "0")}`;
+  const proposal: ProposalView = {
+    ...clone(mock.proposals[0]!), id: pid, run: run.id, revision: 1, ts: nowIso(), hash: pid.slice(3).repeat(8),
+  };
+  proposal.content.title = (run.prompt ?? "New plan").trim().split("\n")[0]!.slice(0, 80);
+  let next: State = {
+    ...state,
+    proposals: [proposal, ...state.proposals], proposalHistory: remember(state.proposalHistory, [proposal]),
+    runs: state.runs.map((r) => (r.id === run.id ? { ...r, status: "done", finished: nowIso(), turns: 12, detail: `PROPOSED: ${pid}` } : r)),
+    runEvents: { ...state.runEvents, [run.id]: [...events,
+      { t: nowIso(), type: "tool", name: "mcp__workbench__propose_plan", arg: proposal.content.title },
+      { t: nowIso(), type: "result", status: "done", text: `PROPOSED: ${pid}` }] },
+  };
+  next = withAudit(next, `agent:${run.workbench}`, "proposed plan", proposal.content.title, pid);
+  set(toast(next, "The planner has a proposal ready"));
+}
 
 export interface CreateInput {
   name: string; mode: WorkbenchMode; grants: RepoGrant[]; github: GithubAuth; allow: string[]; logOnly: boolean;
@@ -872,12 +1090,52 @@ export function approvalOf(i: PlanIssue): Approval {
 }
 
 export function issueOf(s: State, planId: string, ref: string): PlanIssue | undefined {
-  return s.plans.find((p) => p.id === planId)?.issues.find((i) => i.ref === ref);
+  return queueById(s, planId)?.issues.find((i) => i.ref === ref);
+}
+
+/** Where to move an issue: another plan, or the standalone queue with a workbench. */
+export type MoveTarget = { plan: string; priority: PlanIssue["priority"] } | { workbench: string; priority: PlanIssue["priority"] };
+
+/** A plan, or a standalone issue as a queue of one: what the issue page needs. */
+export interface IssueQueue {
+  id: string;
+  kind: "plan" | "standalone";
+  title: string;
+  workbench: string;
+  scheduler: "running" | "paused";
+  issues: PlanIssue[];
+  plan?: Plan;
+  standalone?: StandaloneIssue;
+}
+
+export function queueById(s: State, id: string): IssueQueue | undefined {
+  if (id.startsWith("si-")) {
+    const q = s.standalone.find((x) => x.id === id);
+    return q && {
+      id: q.id, kind: "standalone", title: "Standalone issues", workbench: q.workbench, scheduler: q.scheduler,
+      issues: q.issue ? [q.issue] : [], standalone: q,
+    };
+  }
+  const p = s.plans.find((x) => x.id === id);
+  return p && { id: p.id, kind: "plan", title: p.title, workbench: p.workbench, scheduler: p.scheduler, issues: p.issues, plan: p };
+}
+
+/** Every issue in a plan or the standalone queue, with its queue's ID. */
+export function queuedIssues(s: State): { queue: string; issue: PlanIssue }[] {
+  return [
+    ...s.plans.flatMap((p) => p.issues.map((issue) => ({ queue: p.id, issue }))),
+    ...s.standalone.flatMap((q) => (q.issue ? [{ queue: q.id, issue: q.issue }] : [])),
+  ];
 }
 
 /** Issues whose GitHub version differs from what you approved. */
 export function changedIssues(s: State): { plan: string; issue: PlanIssue }[] {
-  return s.plans.flatMap((p) => p.issues.filter((i) => !isClosed(i) && approvalOf(i) === "changed").map((issue) => ({ plan: p.id, issue })));
+  return queuedIssues(s).filter(({ issue: i }) => !isClosed(i) && approvalOf(i) === "changed").map(({ queue, issue }) => ({ plan: queue, issue }));
+}
+
+/** Runs that ended without a PR, on issues that are still open: you check them and mark them done. */
+export function finishedIssues(s: State): { plan: string; issue: PlanIssue }[] {
+  return queuedIssues(s).filter(({ issue: i }) => i.state === "review" && i.result === "done").map(({ queue, issue }) => ({ plan: queue, issue }));
 }
 
 /** Closed on GitHub, whether or not that counts as done. */
@@ -899,23 +1157,28 @@ export function schedulable(i: PlanIssue): { ok: boolean; why?: string } {
   return { ok: true };
 }
 
+/** Proposals waiting for you: not accepted or rejected yet. */
+export const openProposals = (s: State): ProposalView[] => s.proposals.filter((p) => p.status === "draft");
+
 export function inboxCount(s: State): number {
   return s.requests.filter((r) => r.state === "pending").length
-    + changedIssues(s).length + s.unplanned.length
+    + changedIssues(s).length + finishedIssues(s).length + s.unplanned.length
+    + openProposals(s).length
     + s.pulls.filter((p) => p.reviewState === "review-needed").length
     + s.deployments.filter((d) => d.state === "waiting").length
     + s.runs.filter((r) => r.status === "blocked").length;
 }
 
-/** Whether the scheduler may start an issue now: quota left above the reserve. */
+/**
+ * Whether the scheduler may start another run now: fewer than the maximum
+ * are going, and every window is below its reserve.
+ */
 export function quotaCheck(u: UsageReading): { ok: boolean; reason: string } {
   if (u.holding) return { ok: false, reason: u.holding.replace(/\.$/, "") };
+  const max = u.settings.maxRuns;
+  if (u.running >= max) return { ok: false, reason: `${u.running} of ${max} runs are going. The next one starts when one ends` };
   if (u.source === "unknown") return { ok: false, reason: "No current usage reading. It's checked when an issue is ready" };
-  for (const w of u.windows) {
-    const free = 100 - w.usedPct - w.reservePct;
-    if (w.nextEstimatePct > free) {
-      return { ok: false, reason: `${w.label}: next estimate ${w.nextEstimatePct}% > ${Math.max(0, free)}% free above the reserve` };
-    }
-  }
-  return { ok: true, reason: "Enough quota above the interactive reserve" };
+  const full = u.windows.find((w) => w.usedPct >= 100 - w.reservePct);
+  if (full) return { ok: false, reason: `${full.label} is ${full.usedPct}% used, into the ${full.reservePct}% kept for you` };
+  return { ok: true, reason: `Below the reserve, and ${u.running} of ${max} runs going` };
 }

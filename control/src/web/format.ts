@@ -57,6 +57,10 @@ export function withinPattern(host: string, pattern: string): boolean {
 /** "hello#4" for "BooperNet/hello#4". */
 export const shortRef = (ref: string): string => ref.slice(ref.indexOf("/") + 1);
 
+/** The issue's page on GitHub. Repo names are checked where they come from (OWNER/NAME). */
+export const githubIssue = (repo: string, number: number): string =>
+  `https://github.com/${repo.split("/").map(encodeURIComponent).join("/")}/issues/${number}`;
+
 // Control, format, private-use and unassigned characters and lone surrogates,
 // plus other characters that show up as nothing or as plain space. Tabs, line
 // breaks and the joiner used in emoji are fine.

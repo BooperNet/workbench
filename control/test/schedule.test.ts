@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  approvalOf, contentHash, contentOf, DEFAULT_QUOTA, isDone, neverFits, overrunFactor, pickNext, queueOrder, quotaCheck,
+  approvalOf, attemptHashes, contentHash, contentOf, DEFAULT_QUOTA, isDone, normalQuota, pickNext, queueOrder, quotaCheck,
   readingProblem, statusOf, type IssueRecord, type PlanQueue, type QueueIssue, type Reading, type RunOutcome,
 } from "../src/server/schedule.ts";
 
@@ -11,7 +11,7 @@ const iso = (ms: number) => new Date(ms).toISOString();
 const byMe = { reason: "COMPLETED", by: ME };
 
 const issue = (n: number, over: Partial<QueueIssue> = {}): QueueIssue => ({
-  ref: `O/r#${n}`, title: `Issue ${n}`, body: "Do it.", blockedBy: [], estimate: 10_000,
+  ref: `O/r#${n}`, title: `Issue ${n}`, body: "Do it.", blockedBy: [],
   priority: "P1", position: n, complete: true, ...over,
 });
 const approve = (i: QueueIssue, outcome?: RunOutcome): IssueRecord => ({
@@ -25,7 +25,7 @@ describe("approval", () => {
     const r = approve(i);
     expect(approvalOf(i, undefined)).toBe("draft");
     expect(approvalOf(i, r)).toBe("approved");
-    for (const change of [{ title: "x" }, { body: "Do it. " }, { estimate: 1 }, { blockedBy: [{ ref: "O/r#2" }] }, { complete: false }]) {
+    for (const change of [{ title: "x" }, { body: "Do it. " }, { blockedBy: [{ ref: "O/r#2" }] }, { complete: false }]) {
       expect(approvalOf({ ...i, ...change }, r), JSON.stringify(change)).toBe("changed");
     }
   });
@@ -39,6 +39,17 @@ describe("approval", () => {
   it("can't be confused by text moving between fields", () => {
     const c = contentOf(issue(1));
     expect(contentHash({ ...c, title: "a", body: "b" })).not.toBe(contentHash({ ...c, title: 'a","b', body: "" }));
+  });
+
+  it("still matches versions approved and run when estimates existed", () => {
+    const c = contentOf(issue(1));
+    // Saved approvals may still have an estimate: it isn't part of the version any more.
+    expect(contentHash({ ...c, estimate: 5 } as typeof c)).toBe(contentHash(c));
+    const old = attemptHashes({ ...c, estimate: 5 });
+    expect(old).toHaveLength(2);
+    expect(old[0]).toBe(contentHash(c));
+    expect(old[1]).not.toBe(contentHash(c));
+    expect(attemptHashes(c)).toEqual([contentHash(c)]);
   });
 });
 
@@ -55,10 +66,9 @@ describe("done", () => {
 });
 
 describe("status", () => {
-  it("is ready only when approved, estimated and unblocked", () => {
+  it("is ready only when approved and unblocked", () => {
     expect(state(issue(1))).toBe("ready");
     expect(statusOf(issue(1), undefined, ME).state).toBe("unapproved");
-    expect(state(issue(1, { estimate: 0 }))).toBe("unapproved");
     expect(state(issue(1, { complete: false }))).toBe("unapproved");
     const edited = issue(1);
     expect(statusOf({ ...edited, body: "Something else" }, approve(edited), ME)).toMatchObject({ state: "unapproved", why: "Changed since you approved it." });
@@ -84,6 +94,14 @@ describe("status", () => {
     expect(state(edited, approve(edited, "review"))).toBe("review");
   });
 
+  it("tells a run that opened a PR from one that ended without one", () => {
+    const r = approve(issue(1), "review");
+    expect(statusOf(issue(1), { ...r, attempt: { ...r.attempt!, result: "done" } }, ME).why).toContain("Finished without a PR");
+    expect(statusOf(issue(1), { ...r, attempt: { ...r.attempt!, result: "pr" } }, ME).why).toContain("pull request");
+    // Older attempts have no result: not called done.
+    expect(statusOf(issue(1), r, ME).why).not.toContain("without a PR");
+  });
+
   it("doesn't run closed issues, whoever closed them", () => {
     expect(state(issue(1, { closed: byMe }))).toBe("done");
     expect(state(issue(1, { closed: { reason: "COMPLETED", by: BOT } }))).toBe("closed");
@@ -98,7 +116,7 @@ const reading = (five: number, seven: number, over: Partial<Reading> = {}): Read
     seven_day: { used: seven, resetsAt: iso(NOW + 86_400_000), status: "allowed" },
   }, ...over,
 });
-const check = (r: Reading | undefined, estimate = 10_000, factor = 1) => quotaCheck(r, estimate, DEFAULT_QUOTA, factor, NOW);
+const check = (r: Reading | undefined, settings = DEFAULT_QUOTA) => quotaCheck(r, settings, NOW);
 
 describe("usage", () => {
   it("never starts anything without a usable reading", () => {
@@ -117,38 +135,30 @@ describe("usage", () => {
     for (const bad of [undefined, { ...r, at: iso(NOW - 600_001) }, { ...r, status: "rejected" }]) expect(check(bad).ok).toBe(false);
   });
 
-  it("keeps the reserve free in both windows", () => {
-    // 10,000 tokens: 5% of the 5-hour window and 1% of the weekly one.
-    expect(check(reading(0.65, 0.79))).toEqual({ ok: true });
-    expect(check(reading(0.66, 0))).toMatchObject({ ok: false, retryAt: NOW + 3_600_000 });
+  it("starts nothing new once a window is into the reserve", () => {
+    // Reserves: 30% of the 5-hour window, 20% of the weekly one.
+    expect(check(reading(0.69, 0.79))).toEqual({ ok: true });
+    expect(check(reading(0.7, 0))).toMatchObject({ ok: false, retryAt: NOW + 3_600_000 });
     expect(check(reading(0, 0.8))).toMatchObject({ ok: false, retryAt: NOW + 86_400_000 });
     expect(check(reading(0.9, 0.9)).retryAt).toBe(NOW + 86_400_000);
-    expect(check(reading(1.2, 0)).why).toContain("0% is free");
+    expect(check(reading(0.75, 0)).why).toContain("into the 30% kept for you");
+    // A run may go on into the reserve; no estimate is needed to start one.
+    expect(check(reading(0, 0), { reservePct: { five_hour: 0, seven_day: 0 }, maxRuns: 1 })).toEqual({ ok: true });
+    expect(check(reading(1, 0), { reservePct: { five_hour: 0, seven_day: 0 }, maxRuns: 1 }).ok).toBe(false);
   });
 
-  it("says when an issue can never fit, instead of waiting for a reset", () => {
-    const r = check(reading(0, 0), 150_000);
-    expect(r.why).toContain("75% of the 5-hour window, more than the 70%");
-    expect(r.retryAt).toBeUndefined();
+  it("refuses bad settings", () => {
+    for (const five_hour of [-50, 101, Number.NaN]) {
+      expect(check(reading(0, 0), { ...DEFAULT_QUOTA, reservePct: { five_hour, seven_day: 20 } }).ok).toBe(false);
+    }
   });
 
-  it("refuses bad estimates and settings", () => {
-    for (const bad of [0, -1, Number.NaN, Infinity]) expect(check(reading(0, 0), bad).ok).toBe(false);
-    for (const factor of [0, 0.5, Number.NaN]) expect(check(reading(0, 0), 10_000, factor).ok).toBe(false);
-    const tokensPerPct = { five_hour: 0, seven_day: 10_000 };
-    expect(quotaCheck(reading(0, 0), 1, { ...DEFAULT_QUOTA, tokensPerPct }, 1, NOW).ok).toBe(false);
-    const reservePct = { five_hour: -50, seven_day: 20 };
-    expect(quotaCheck(reading(0, 0), 1, { ...DEFAULT_QUOTA, reservePct }, 1, NOW).ok).toBe(false);
-  });
-
-  it("counts low estimates for more, and high ones for no less", () => {
-    const runs = (...ratios: number[]) => ratios.map((x) => ({ estimate: 1000, actual: x * 1000 }));
-    expect(overrunFactor(runs(5, 5))).toBe(1); // too few to say
-    expect(overrunFactor(runs(1, 2, 4))).toBe(2);
-    expect(overrunFactor(runs(1, 2, 3, 4))).toBe(2.5);
-    expect(overrunFactor(runs(0.1, 0.2, 0.3))).toBe(1);
-    expect(overrunFactor([...runs(9, 9, 9), ...runs(...Array<number>(10).fill(1))])).toBe(1); // last ten only
-    expect(check(reading(0.62, 0), 10_000, 2).ok).toBe(false);
+  it("reads settings saved with estimates, and fills in the number of runs", () => {
+    const old = { reservePct: { five_hour: 40, seven_day: 10 }, tokensPerPct: { five_hour: 2000, seven_day: 10_000 } };
+    expect(normalQuota(old)).toEqual({ reservePct: { five_hour: 40, seven_day: 10 }, maxRuns: DEFAULT_QUOTA.maxRuns });
+    expect(normalQuota(undefined)).toEqual(DEFAULT_QUOTA);
+    for (const maxRuns of [0, 11, 1.5, Number.NaN]) expect(normalQuota({ ...old, maxRuns }).maxRuns).toBe(DEFAULT_QUOTA.maxRuns);
+    expect(normalQuota({ ...old, maxRuns: 4 }).maxRuns).toBe(4);
   });
 });
 
@@ -173,13 +183,11 @@ describe("choosing", () => {
     expect(pick(plan("a", [issue(1)], { records: {} }))).toBeUndefined();
   });
 
-  it("allows one scheduled run at a time, counting paused plans too", () => {
-    for (const outcome of ["starting", "running"] as const) {
-      const busy = plan("a", [issue(1)], { running: false, records: { "O/r#1": approve(issue(1), outcome) } });
-      expect(pick(busy, plan("b", [issue(2)])), outcome).toBeUndefined();
+  it("picks in other queues while one runs: the limit is the caller's", () => {
+    for (const outcome of ["starting", "running", "blocked"] as const) {
+      const busy = plan("a", [issue(1)], { available: false, records: { "O/r#1": approve(issue(1), outcome) } });
+      expect(pick(busy, plan("b", [issue(2)])), outcome).toBe("b:O/r#2");
     }
-    const blocked = plan("a", [issue(1)], { records: { "O/r#1": approve(issue(1), "blocked") } });
-    expect(pick(blocked, plan("b", [issue(2)]))).toBe("b:O/r#2");
   });
 
   it("keeps issues with the same number in different repos apart", () => {
@@ -187,14 +195,6 @@ describe("choosing", () => {
     expect(pick(plan("a", [a, b], { records: { "O/other#1": approve(b) } }))).toBe("a:O/other#1");
   });
 
-  it("skips only issues that could never start", () => {
-    const list = [issue(1, { estimate: 150_000 }), issue(2)];
-    const tooBig = (i: QueueIssue) => !!neverFits(i.estimate, DEFAULT_QUOTA, 1);
-    expect(pickNext([plan("a", list)], ME, tooBig)!.issue.ref).toBe("O/r#2");
-    expect(neverFits(140_000, DEFAULT_QUOTA, 1)).toBeUndefined();
-    expect(neverFits(140_000, DEFAULT_QUOTA, 1.1)).toContain("5-hour");
-    expect(neverFits(10_000, { ...DEFAULT_QUOTA, reservePct: { five_hour: 0, seven_day: 100 } }, 1)).toContain("weekly");
-  });
 
   it("starts nothing if it doesn't know who the user is", () => {
     expect(pickNext([plan("a", [issue(1)])], "")).toBeUndefined();
