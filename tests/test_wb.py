@@ -326,6 +326,116 @@ class WithState(unittest.TestCase):
         self.assertEqual(p.secrets[1].header, "authorization")
 
 
+class Seccomp(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old = wb.WB_HOME
+        wb.WB_HOME = wb.Path(self.tmp.name)
+
+    def tearDown(self):
+        wb.WB_HOME = self.old
+        self.tmp.cleanup()
+
+    def test_denies_namespaces_mounts_tracing_and_the_keyring(self):
+        p = wb.seccomp_profile()
+        self.assertEqual((p["defaultAction"], p["defaultErrnoRet"]), ("SCMP_ACT_ERRNO", 38))
+        allowed = {n for r in p["syscalls"] if r["action"] == "SCMP_ACT_ALLOW" for n in r["names"]}
+        for name in [*wb.SECCOMP_DENY, "clone3", "bpf", "perf_event_open", "userfaultfd",
+                     "io_uring_setup", "init_module", "kexec_load", "open_by_handle_at"]:
+            self.assertNotIn(name, allowed, name)
+        eperm = next(r for r in p["syscalls"] if r.get("errnoRet") == 1 and "unshare" in r["names"])
+        self.assertLessEqual(set(wb.SECCOMP_DENY), set(eperm["names"]))
+        [clone] = [r for r in p["syscalls"] if r["names"] == ["clone"]]
+        self.assertEqual(clone["args"], [{"index": 0, "value": 0x7E020000, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ"}])
+        [clone3] = [r for r in p["syscalls"] if r["names"] == ["clone3"]]
+        self.assertEqual((clone3["action"], clone3["errnoRet"]), ("SCMP_ACT_ERRNO", 38))
+        # What programs need is still there.
+        for name in ("read", "write", "openat", "execve", "futex", "socket", "connect", "mmap", "wait4"):
+            self.assertIn(name, allowed, name)
+        # A name allowed by an earlier rule would make a later deny useless.
+        names = [n for r in p["syscalls"] if not r.get("args") and not r.get("includes") for n in r["names"]]
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_every_container_gets_it(self):
+        h = wb.hardening()
+        path = wb.WB_HOME / "seccomp.json"
+        self.assertIn(f"seccomp={path}", h)
+        self.assertEqual(json.loads(path.read_text()), wb.seccomp_profile())
+        mtime = path.stat().st_mtime_ns
+        wb.hardening()
+        self.assertEqual(path.stat().st_mtime_ns, mtime)  # not rewritten when unchanged
+        path.write_text("{}")
+        wb.hardening()
+        self.assertEqual(json.loads(path.read_text()), wb.seccomp_profile())
+
+
+class Decoys(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old = wb.WB_HOME
+        wb.WB_HOME = wb.Path(self.tmp.name)
+
+    def tearDown(self):
+        wb.WB_HOME = self.old
+        self.tmp.cleanup()
+
+    def test_made_once_per_workbench_and_kept_private(self):
+        doc = wb.decoys_of("t")
+        path = wb.wb_dir("t") / "gateway" / wb.DECOYS_FILE
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(wb.decoys_of("t"), doc)
+        self.assertNotEqual(wb.decoys_of("other")["needles"], doc["needles"])
+        path.write_text("{broken")
+        self.assertNotEqual(wb.decoys_of("t")["needles"], doc["needles"])  # made again
+
+    def test_the_gateway_can_read_them_and_every_needle_is_in_a_file(self):
+        import base64
+        import decoys  # the gateway's module; no mitmproxy needed
+        doc = wb.decoys_of("t")
+        path = wb.wb_dir("t") / "gateway" / wb.DECOYS_FILE
+        needles = decoys.parse(path.read_bytes())
+        self.assertGreaterEqual(len(needles), 5)
+        auth = json.loads(doc["files"][".docker/config.json"])["auths"]["ghcr.io"]["auth"]
+        # The password is also a needle once decoded, in case that's what gets sent.
+        text = "".join(doc["files"].values()) + base64.b64decode(auth).decode()
+        for n in needles:
+            self.assertIn(n.decode(), text)
+        self.assertEqual(sorted(doc["files"]), [".aws/credentials", ".docker/config.json", ".ssh/id_ed25519"])
+        # Not where tools would pick them up by themselves.
+        for rel in doc["files"]:
+            self.assertNotIn(rel, (".npmrc", ".netrc", ".git-credentials", ".config/gh/hosts.yml"))
+
+    def test_planted_by_a_throwaway_container_as_the_agent(self):
+        calls = []
+        orig = wb.podman
+        wb.podman = lambda *a, **kw: calls.append((a, kw))
+        try:
+            wb.plant_decoys({"name": "t"})
+        finally:
+            wb.podman = orig
+        [(args, kw)] = calls
+        self.assertEqual(args[:3], ("run", "--rm", "-i"))
+        self.assertIn("none", args)
+        self.assertIn("10001:10001", args)
+        self.assertIn("wb-t-home:/home/agent", args)
+        self.assertEqual(json.loads(kw["input"]), wb.decoys_of("t")["files"])
+
+    def test_plant_script_writes_missing_or_changed_files_only(self):
+        home = wb.Path(self.tmp.name) / "home"
+        (home / ".ssh").mkdir(parents=True)
+        (home / "keep.txt").write_text("mine")
+        files = wb.decoys_of("t")["files"]
+        script = wb._PLANT.replace('"/home/agent"', repr(str(home)))
+        for _ in range(2):
+            proc = subprocess.run([sys.executable, "-I", "-c", script], input=json.dumps(files),
+                                  text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        for rel, text in files.items():
+            self.assertEqual((home / rel).read_text(), text)
+            self.assertEqual((home / rel).stat().st_mode & 0o777, 0o600)
+        self.assertEqual((home / "keep.txt").read_text(), "mine")
+
+
 class RunArgs(unittest.TestCase):
     """wb run: an issue, a prompt, or both (start_run stubbed out)."""
 
@@ -1025,7 +1135,7 @@ class ClaudeToken(unittest.TestCase):
                     mock.patch.object(wb, "save_wb"), mock.patch.object(wb.time, "sleep"), \
                     mock.patch.object(wb, "run_containers", return_value=[]):
                 wb.start_run(CFG, dict(WB), "r1", ["x"], {})
-            [run] = [c for c in calls if c[0] == "run"]
+            [run] = [c for c in calls if c[0] == "run" and "-d" in c]
             self.assertFalse(any(wb.SECRET_CLAUDE in a for a in run))
             self.assertIn(f"CLAUDE_CODE_OAUTH_TOKEN={wb.CLAUDE_PLACEHOLDER}", run)
 
@@ -1133,6 +1243,8 @@ class Releases(unittest.TestCase):
             name = a[a.index("--name") + 1]
             if name.endswith("-check"):
                 return self.test_result
+            if "-decoys-" in name:  # planting the decoys: gone at once
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
             if name in self.broken:
                 raise wb.WbError("no")
             self.containers[name] = ["running", a[-1]]

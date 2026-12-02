@@ -941,6 +941,112 @@ class Requests(Base):
         self.assertEqual([e["summary"] for e in self.entries("status.jsonl")], ["tests"])
 
 
+NEEDLE = "Q7xT2mVbK9pLwR4sZc8NdF1gHj6YeUa3"
+OTHER = "Vn5Bq8Lk2Wz7Rt4Xp9Mc3Hs6Jd1Gf0Ya"
+
+
+class Decoys(Base):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.exits = []
+        self.addon.exit = self.exits.append
+        self.lock = os.path.join(self.dir.name, gw.LOCK_FILE)
+        self.decoys = os.path.join(self.dir.name, "decoys.json")
+        self.write_decoys([NEEDLE])
+        self.tctx.configure(self.addon, gateway_decoys=self.decoys)
+
+    def write_decoys(self, needles, **extra):
+        with open(self.decoys, "w") as f:
+            json.dump({"version": 1, "needles": needles, **extra}, f)
+
+    def assert_locked(self, f):
+        self.assertEqual(f.response.status_code, 403)
+        self.assertTrue(self.addon.locked)
+        with open(self.lock) as fh:
+            self.assertIn("decoy credential", json.load(fh)["reason"])
+        with open(self.log) as fh:
+            self.assertNotIn(NEEDLE, fh.read())
+
+    async def test_parse(self):
+        self.assertEqual(gw.decoys.parse(json.dumps({"version": 1, "needles": [NEEDLE]}).encode()),
+                         (NEEDLE.encode(),))
+        for doc in ({"version": 2, "needles": [NEEDLE]}, {"version": 1, "needles": []}, {"version": 1},
+                    {"version": 1, "needles": ["short"]}, {"version": 1, "needles": [NEEDLE + "+/"]},
+                    {"version": 1, "needles": [7]}, []):
+            with self.assertRaises((ValueError, TypeError), msg=doc):
+                gw.decoys.parse(json.dumps(doc).encode())
+
+    async def test_locks_at_once_wherever_it_is(self):
+        gzipped = __import__("gzip").compress(json.dumps({"messages": [NEEDLE]}).encode())
+        cases = [
+            ("body", lambda: self.https("api.github.com", "/repos/BooperNet/hello/issues", "POST",
+                                        f"token {PH}", json.dumps({"body": f"key={NEEDLE}"}).encode())),
+            ("path", lambda: self.https("api.github.com", f"/search/code?q={NEEDLE}", "GET", f"token {PH}")),
+            ("authorization", lambda: self.https("api.github.com", "/user", "GET", f"Bearer {NEEDLE}")),
+            ("model api", lambda: self.https("api.anthropic.com", "/v1/messages", "POST", None,
+                                             json.dumps({"messages": [{"content": f"aws={NEEDLE}"}]}).encode())),
+            ("agent api", lambda: self.https(gw.AGENT_HOST, "/mcp", "POST", None, NEEDLE.encode())),
+        ]
+        for name, send in cases:
+            with self.subTest(name):
+                self.addon.locked = False
+                if os.path.exists(self.lock):
+                    os.remove(self.lock)
+                f = await send()
+                self.assertIsNotNone(f.response, name)
+                self.assert_locked(f)
+        # Compressed bodies are read too.
+        self.addon.locked = False
+        os.remove(self.lock)
+        f = tflow.tflow(resp=False)
+        f.request.scheme, f.request.host, f.request.port = "https", "api.github.com", 443
+        f.request.method, f.request.path = "POST", "/repos/BooperNet/hello/issues"
+        f.request.headers["host"] = "api.github.com"
+        f.request.headers["content-encoding"] = "gzip"
+        f.request.headers["authorization"] = f"token {PH}"
+        f.request.raw_content = gzipped
+        await self.addon.request(f)
+        self.assert_locked(f)
+        self.assertEqual(f.request.headers["authorization"], f"token {PH}")  # never injected
+        await asyncio.sleep(1.2)
+        self.assertTrue(self.exits)
+
+    async def test_in_a_host_name(self):
+        for host in (f"{NEEDLE}.evil.example", f"x.{NEEDLE.lower()}.evil.example"):
+            self.addon.locked = False
+            f = self.connect(host)
+            self.assert_locked(f)
+        with open(self.log) as fh:
+            self.assertNotIn("evil.example", fh.read())
+
+    async def test_ordinary_traffic_is_untouched(self):
+        f = await self.https("api.github.com", "/repos/BooperNet/hello/issues", "POST", f"token {PH}",
+                             json.dumps({"body": f"almost {NEEDLE[:-1]} but not quite"}).encode())
+        self.assertIsNone(f.response)
+        self.assertFalse(self.addon.locked)
+
+    async def test_keeps_the_last_good_file_and_picks_up_new_ones(self):
+        with open(self.decoys, "w") as fh:
+            fh.write("{broken")
+        self.addon.reload(force=True)
+        self.assertEqual(self.addon.decoys, (NEEDLE.encode(),))
+        os.remove(self.decoys)
+        self.addon.reload(force=True)
+        self.assertEqual(self.addon.decoys, (NEEDLE.encode(),))
+        self.write_decoys([OTHER])
+        self.addon.reload(force=True)
+        self.assertEqual(self.addon.decoys, (OTHER.encode(),))
+        f = await self.https("api.github.com", f"/search/code?q={OTHER}", "GET", f"token {PH}")
+        self.assertEqual(f.response.status_code, 403)
+
+    async def test_off_without_a_file(self):
+        addon = gw.Gateway()
+        with taddons.context(addon) as t:
+            t.configure(addon, gateway_policy=self.policy, gateway_policy_seed=self.seed,
+                        gateway_log=self.log, gateway_decoys=os.path.join(self.dir.name, "none.json"))
+            self.assertEqual(addon.decoys, ())
+
+
 class AppJwt(unittest.TestCase):
     def test_jwt_signature_verifies(self):
         from cryptography.hazmat.primitives import hashes, serialization

@@ -32,6 +32,10 @@ Boundaries you must respect:
   `wb-placeholder-<name>`: use it as if it were the real value, in the usual
   header, and the gateway swaps it on that credential's hosts only. An
   *exposed* one holds the real value: never print, log or commit it.
+- Your only credentials are the ones above, used as described. Never look for
+  other secrets: don't read, search or print credential files (such as
+  `~/.aws`, `~/.ssh`, `~/.docker` or `~/.config`) or `.env` files you didn't
+  create, and don't search your home folder.
 - You cannot merge pull requests, change repository settings, or edit
   workflows. The user reviews and merges.
 - If the task needs a decision only the user can make, don't guess: ask with

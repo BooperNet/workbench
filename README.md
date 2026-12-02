@@ -71,6 +71,15 @@ run approved issues in order, within your Claude usage limits (Phase 5).
 
   If the leak check blocked a real credential, rotate it: it may also have been
   sent somewhere the check can't see.
+- **System calls.** Every container gets `wb`'s own seccomp profile (written to
+  `seccomp.json` in `WB_HOME`): Podman's default without the rules that need
+  capabilities, minus `SECCOMP_DENY`. That blocks creating namespaces and
+  mounting (`unshare`, `setns`, `mount` and the newer mount calls), tracing
+  other processes (`ptrace`, `process_vm_*`), and the kernel keyring and log.
+  Podman's default allows all of these, and container escapes usually start
+  there. `clone` works without namespace flags only, and `clone3` answers
+  "not implemented", so programs fall back to `clone`. Tools that need user
+  namespaces, such as browser sandboxes or `bwrap`, don't work in workbenches.
 - **Outside content.** Once a repo is public, anyone can open issues and PRs
   and comment.
   - A run started on an issue only works if a **trusted author** opened it, and
