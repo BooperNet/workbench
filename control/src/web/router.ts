@@ -5,7 +5,7 @@ export type Route =
   | { name: "inbox" }
   | { name: "workbenches" }
   | { name: "new-workbench" }
-  | { name: "workbench"; wb: string; tab: "overview" | "runs" | "settings" }
+  | { name: "workbench"; wb: string; tab: "overview" | "actions" | "runs" | "settings" }
   | { name: "run"; id: string }
   | { name: "plans" }
   | { name: "plan"; id: string }
@@ -28,7 +28,7 @@ export function parse(hash: string): Route {
       if (b === "new") return { name: "new-workbench" };
       if (b) {
         // network/credentials were tabs once; they live in settings now.
-        const tab = c === "runs" ? "runs" : c === "settings" || c === "network" || c === "credentials" ? "settings" : "overview";
+        const tab = c === "runs" ? "runs" : c === "actions" ? "actions" : c === "settings" || c === "network" || c === "credentials" ? "settings" : "overview";
         return { name: "workbench", wb: b, tab };
       }
       return { name: "workbenches" };
