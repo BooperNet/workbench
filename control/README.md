@@ -212,9 +212,33 @@ What else it does:
 
 ## Deploy
 
-Changes to the agent tools or the gateway also need new images: run
-`bin/wb build`, then `bin/wb recreate <name>` for each workbench (not while a
-run is in progress).
+The control plane, the gateway and workbench images, and `wb` are released
+together, from one approved commit in
+[BooperNet/deploy](https://github.com/BooperNet/deploy). The deployer runs
+`wb release <step>` from that commit:
+
+- `test` runs the egress tests with the new images. It never uses a secret.
+- `busy` stops the deployment if a run is active. The deployer asks before and
+  after it stops the control plane.
+- `backup` copies plans, settings and the audit log to `$WB_HOME/backups/`. It
+  leaves out your GitHub sign-in, CA keys and other logs. **Nothing restores
+  these copies by itself.** Older copies aren't removed.
+- `switch` replaces the gateways of running workbenches, and **restarts
+  interactive sessions that are running**. Their volumes are kept. Stopped and
+  locked workbenches move when they're next started.
+- `check` runs inside the new control plane. `/healthz` also works without
+  Podman, so this checks Podman, `$WB_HOME` and the images.
+
+A release must be able to read the state that the earlier one saved. Going back
+doesn't restore it, so the earlier one must also be able to read the new state.
+If it can't, say so in the release PR.
+
+**The control plane can still change the deployer**, because its Podman access
+reaches files on the Mac. Releases keep unapproved code out of it, but they
+can't contain it if it's compromised while running.
+
+The steps below are only for the first setup. Don't use `compose.yaml` here to
+update a released control plane: that would run unapproved code.
 
 `compose.yaml` runs the image (`Containerfile`, built from the repo root)
 read-only, with no capabilities, on `boopernet-tunnel` as
