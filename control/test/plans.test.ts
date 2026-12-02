@@ -162,6 +162,24 @@ describe("scheduling", () => {
     expect((await ready()).w.started).toEqual([]);
   });
 
+  it("waits, without pausing, when a run's container is gone but its result isn't saved yet", async () => {
+    const { w, deps, plans, id, outcome } = await ready(A, B);
+    await plans.schedule();
+    expect(outcome(A)).toBe("running");
+    // The containers say the workbench is free, while the records still say running.
+    const real = deps.available;
+    deps.available = async () => true;
+    w.now += 60_000;
+    await plans.schedule();
+    expect(w.started).toHaveLength(1);
+    expect(plans.get(id)).toMatchObject({ scheduler: "running" });
+    expect(plans.get(id).note).toBeUndefined();
+    deps.available = real;
+    w.runs[0]!.status = "pr-opened";
+    await plans.schedule();
+    expect(w.started.map((s) => s.number)).toEqual([1, 2]);
+  });
+
   it("reads paused plans too, about once a minute, without running them", async () => {
     const { w, plans } = setup();
     const { id } = plans.add(NEW);
