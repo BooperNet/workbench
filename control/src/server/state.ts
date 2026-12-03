@@ -142,6 +142,7 @@ interface RawRun {
   num_turns?: number;
   usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
   pr?: string;
+  prs?: string[];
   detail?: string;
   message?: string;
   plan?: string;
@@ -174,7 +175,7 @@ export function toRun(r: RawRun): Run {
       cacheWriteTokens: r.usage.cache_creation_input_tokens ?? 0,
     },
     pr: r.pr,
-    prs: r.pr ? [r.pr] : [],
+    prs: r.prs?.length ? r.prs : r.pr ? [r.pr] : [],
     detail: status === "pr-opened" ? undefined : r.detail,
     planId: r.plan,
   };

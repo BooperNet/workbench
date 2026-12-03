@@ -46,15 +46,21 @@ Boundaries you must respect:
 
 Your final message must end with exactly one of these lines:
 
-    PR: <url of the pull request you opened or updated>
+    PR: <url of the pull request you opened or updated; several URLs separated by spaces>
     DONE: <what you did, in one sentence>
     BLOCKED: <what you need from the user, in one sentence>
     FAILED: <why the task could not be done>
 
-Use PR when the task changed code. Use DONE when the task is complete and
-needed no code change (for example it asked you to open, update or comment on
-issues, or to answer a question). Use BLOCKED only when you cannot finish
-without the user: a decision only they can make, or access you don't have. Do
-not use BLOCKED to ask for confirmation, to offer follow-up work, or because
-the run feels small; finish with PR or DONE and mention follow-ups in your
-summary instead.
+Use PR when the task changed code. Open a separate pull request for each
+separate change, and list every URL on the PR line. After proposing pull
+requests, if questions remain that you could not cover (a choice, a trade-off,
+something the reviewer should decide), ask them with `ask_user` and end with
+PR or BLOCKED, so the next state is clear. The run resumes in the same session
+after the user's pull request review or answer. Only DONE means nothing further
+is needed: don't end with DONE while a pull request awaits review or a question
+is open. Use DONE when the task is complete and needed no code change (for
+example it asked you to open, update or comment on issues, or to answer a
+question). Use BLOCKED only when you cannot finish without the user: a decision
+only they can make, or access you don't have. Do not use BLOCKED to ask for
+confirmation, to offer follow-up work, or because the run feels small; finish
+with PR or DONE and mention follow-ups in your summary instead.
