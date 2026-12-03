@@ -196,6 +196,23 @@ describe("resumed runs", () => {
   });
 });
 
+describe("PR, question, answer, second PR, DONE", () => {
+  it("is one run whose status and PRs follow each round", () => {
+    const ctx = setup();
+    const d2 = join(ctx.home, "workbenches", "demo", "runs");
+    const r = (id: string, extra: object) => { mkdirSync(join(d2, id), { recursive: true }); writeFileSync(join(d2, id, "run.json"), JSON.stringify({ id, workbench: "demo", container: "c", started: "2026-11-28T22:00:00Z", repo: "O/hello", issue: 8, session_id: "s", ...extra })); };
+    const get = () => ctx.control.state.runs("demo").find((x) => x.issue === 8)!;
+    r("20261128-220000-aaaa", { status: "pr-opened", pr: "https://github.com/O/hello/pull/1" });
+    expect(get()).toMatchObject({ status: "pr-opened", rounds: 1, prs: ["https://github.com/O/hello/pull/1"] });
+    r("20261128-220100-bbbb", { status: "blocked", kind: "resume", resumes: "20261128-220000-aaaa", detail: "Which colour?" });
+    expect(get()).toMatchObject({ status: "blocked", detail: "Which colour?", rounds: 2, prs: ["https://github.com/O/hello/pull/1"] });
+    r("20261128-220200-cccc", { status: "pr-opened", kind: "resume", resumes: "20261128-220100-bbbb", pr: "https://github.com/O/hello/pull/2" });
+    expect(get()).toMatchObject({ status: "pr-opened", pr: "https://github.com/O/hello/pull/2", rounds: 3, prs: ["https://github.com/O/hello/pull/1", "https://github.com/O/hello/pull/2"] });
+    r("20261128-220300-dddd", { status: "done", kind: "resume", resumes: "20261128-220200-cccc", detail: "all merged" });
+    expect(get()).toMatchObject({ status: "done", detail: "all merged", rounds: 4, prs: ["https://github.com/O/hello/pull/1", "https://github.com/O/hello/pull/2"] });
+  });
+});
+
 describe("run streams", () => {
   it("parses stream-json into run events", () => {
     const lines = [

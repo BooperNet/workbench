@@ -108,7 +108,10 @@ export function RunDetail({ id }: { id: string }) {
         <Card className="outcome ok"><Untrusted label="Done">{run.detail}</Untrusted></Card>
       )}
       {run.status === "failed" && (
-        <Card className="outcome bad"><p><Icon name="alert" size={15} /> {run.detail}</p></Card>
+        <Card className="outcome bad">
+          <p><Icon name="alert" size={15} /> Run failed</p>
+          {run.detail && <Untrusted label="The agent's result">{run.detail}</Untrusted>}
+        </Card>
       )}
 
       <Section title="Usage">

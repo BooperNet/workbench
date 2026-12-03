@@ -143,7 +143,9 @@ read-only **planner** agent turns a brief into a proposal you review and accept
   (`VAR_RESERVED` and `VAR_PREFIXES` in `bin/wb`), because an approval can
   outlive the run that asked.
 - **Questions** (`ask_user`) come with 2 to 6 ready-made answers. You pick one
-  or write your own. An answer never gives access to anything.
+  or write your own. An answer never gives access to anything. A run may ask
+  after it has opened a PR and may open several PRs; only `DONE:` finishes it
+  (see the [run check](control/README.md#run-end-to-end-check)).
 - **Approved requests are additions** on top of the setup. An approval can only
   be what was asked or narrower, and always has an expiry: the end of the run,
   1h, 24h, 7d or never. Changing the setup doesn't change them. Run-only
