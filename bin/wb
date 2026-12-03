@@ -1249,6 +1249,7 @@ MAX_JOB_BRIEF = 60_000  # a job's brief also carries data, such as approved issu
 # A plan (pl-) or a standalone issue (si-) in the control plane.
 PLAN_RE = re.compile(r"^(pl|si)-[0-9a-f]{8}$")
 FINAL_RE = re.compile(r"^(PR|DONE|BLOCKED|FAILED|PROPOSED|SUBMITTED):\s*(.+)$", re.MULTILINE)
+PR_URL_RE = re.compile(r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/pull/[0-9]+")
 
 
 def summarize_stream(lines: list[str]) -> dict:
@@ -1293,7 +1294,10 @@ def summarize_stream(lines: list[str]) -> dict:
             summary["kind"] = "job"
             summary["job_result"] = detail.strip()
         if kind == "PR":
-            summary["pr"] = detail.strip()
+            # Several pull requests may be listed; `pr` is the first, `prs` all of them.
+            urls = PR_URL_RE.findall(detail) or [detail.strip()]
+            summary["pr"] = urls[0]
+            summary["prs"] = urls
     else:
         summary["status"] = "done"
     summary["result"] = text[-2000:]

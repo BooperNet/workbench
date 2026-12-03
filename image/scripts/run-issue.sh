@@ -151,7 +151,7 @@ issue)
     "2. Make the change, with tests where the repo has them, and run the checks.\n" +
     "3. Commit, `git push -u origin HEAD`, and open a pull request with `gh pr create` " +
     "whose body says what changed and how it was verified, and includes \"Closes #\(.number)\".\n" +
-    "4. End with PR.\n\n" +
+    "4. End with PR. A separate change may get its own pull request; list every URL on the PR line.\n\n" +
     "If it needs no code change (for example it asks you to open or update issues, or to answer a question): " +
     "do it, comment on #\(.number) with what you did (leave it open; the user closes it), and end with DONE.\n" +
     "Other repositories cloned for this run are next to this one in \(env.PWD | sub("/[^/]+$"; "")).\n"
@@ -170,7 +170,7 @@ prompt)
     "2. Make the change, with tests where the repo has them, and run the checks.\n" +
     "3. Commit, `git push -u origin HEAD`, and open a pull request with `gh pr create` " +
     "whose body says what changed and how it was verified.\n" +
-    "4. End with PR.\n\n" +
+    "4. End with PR. A separate change may get its own pull request; list every URL on the PR line.\n\n" +
     "If it needs no code change, do it and end with DONE.\n"
   ')
   note "starting claude"

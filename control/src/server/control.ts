@@ -438,7 +438,7 @@ export class Control {
 
   prOrigin = (url: string) => {
     for (const n of this.state.workbenchNames()) {
-      const t = this.state.threads(n).find((rounds) => rounds.some((x) => x.pr === url));
+      const t = this.state.threads(n).find((rounds) => rounds.some((x) => x.pr === url || x.prs?.includes(url)));
       if (t) return { workbench: n, runId: t[0]!.id };
     }
     return undefined;
