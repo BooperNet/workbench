@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { IssueContent, PlanIssue } from "../../shared/types";
 import { TextDiff } from "../components/Diff";
 import { Markdown, MarkdownEditor } from "../components/Markdown";
-import { IssuePill } from "../components/status";
+import { PlanIssuePill } from "../components/status";
 import { Card, Empty, Icon, Pill, Section, Segmented, Sheet, Untrusted, type Tone } from "../components/ui";
 import { githubIssue, hiddenCount, relTime, removeHidden, shortRef, shortRepo, showHidden, tokens } from "../format";
 import { go, href } from "../router";
@@ -59,7 +59,7 @@ export function IssueDetail({ planId, issueRef }: { planId: string; issueRef: st
             {shortRepo(issue.repo)}#{issue.number} <Icon name="external" size={12} />
           </a>
           {standalone && <Pill tone="neutral">standalone</Pill>}
-          {!(issue.state === "unapproved" && approval !== "approved") && <IssuePill state={issue.state} />}<ApprovalPill issue={issue} /><span className="prio">{issue.priority}</span>
+          {!(issue.state === "unapproved" && approval !== "approved") && <PlanIssuePill issue={issue} paused={queue.scheduler === "paused"} />}<ApprovalPill issue={issue} /><span className="prio">{issue.priority}</span>
         </div>
         <p className="muted tiny">
           Created by {actorLabel(issue.origin.by)} {relTime(issue.origin.at)}
