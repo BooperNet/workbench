@@ -9,7 +9,7 @@ import { Card, Empty, Icon, KeyVal, Pill, Section, Segmented, Sheet, Untrusted }
 import { hiddenCount, narrowings, relTime, removeHidden, shortRepo, showHidden } from "../format";
 import { summary as grantSummary } from "../grants";
 import {
-  addIssue, askedLogOnly, buildAccept, changedFields, isWildcard, checklist, diffRevisions, draftFromProposal, dropIssue, FIELD_LABEL, groupByPhase, mergeIssue,
+  addIssue, askedLogOnly, buildAccept, buildAcceptEdits, refineDraft, refineIgnored, refineProblems, type EditDraft, type NewDraft, type RefineDraft, changedFields, isWildcard, checklist, diffRevisions, draftFromProposal, dropIssue, FIELD_LABEL, groupByPhase, mergeIssue,
   PRIORITIES, previousRevision, problems, resetField, setNeededHost, proposedSetup, slug, specOfProposal, type Draft, type DraftIssue,
   type Priority,
 } from "../proposal";
@@ -49,7 +49,9 @@ export function ProposalCard({ p }: { p: ProposalView }) {
         <Pill tone="accent">revision {p.revision}</Pill>
       </div>
       <span className="small muted">
-        Plan proposal from the planner · {plural(p.content.issues.length, "issue")} · {relTime(p.ts)}. Review it, change what you like, then create the plan.
+        {p.target
+          ? <>Changes to {p.target.ref} from the planner · {plural(p.content.issues.length, "issue")} · {relTime(p.ts)}. Review them, change what you like, then apply them.</>
+          : <>Plan proposal from the planner · {plural(p.content.issues.length, "issue")} · {relTime(p.ts)}. Review it, change what you like, then create the plan.</>}
       </span>
     </Card>
   );
@@ -161,7 +163,7 @@ export function ProposalReview({ id }: { id: string }) {
       </div>
     );
   }
-  return <Review p={p} />;
+  return p.target ? <RefineReview p={p} /> : <Review p={p} />;
 }
 
 function Review({ p }: { p: ProposalView }) {
@@ -212,12 +214,7 @@ function Review({ p }: { p: ProposalView }) {
           : "Make the same choices as last time; the server only finishes it with those."} Type the credential values again and press Create plan to continue.</p>
       )}
 
-      <Section title="What the planner says">
-        <Untrusted label="Summary">{content.summary}</Untrusted>
-        {content.risks.length > 0 && <Untrusted label="Risks">{content.risks.map((r) => `• ${r}`).join("\n")}</Untrusted>}
-        {content.questions.length > 0 && <Untrusted label="Open questions">{content.questions.map((r) => `• ${r}`).join("\n")}</Untrusted>}
-        <p className="fine">Written by the agent from what it read in your repositories. It can't give access to anything: only what you tick, type and create below does.</p>
-      </Section>
+      <PlannerSays p={p} />
 
       {prev && <Revisions prev={prev} p={p} />}
 
@@ -584,5 +581,211 @@ function Contents({ p, d }: { p: ProposalView; d: Draft }) {
         )}
       </Card>
     </Section>
+  );
+}
+
+function PlannerSays({ p }: { p: ProposalView }) {
+  const content = p.content;
+  return (
+    <Section title="What the planner says">
+      <Untrusted label="Summary">{content.summary}</Untrusted>
+      {content.risks.length > 0 && <Untrusted label="Risks">{content.risks.map((r) => `• ${r}`).join("\n")}</Untrusted>}
+      {content.questions.length > 0 && <Untrusted label="Open questions">{content.questions.map((r) => `• ${r}`).join("\n")}</Untrusted>}
+      <p className="fine">Written by the agent from what it read in your repositories. It can't give access to anything: only what you tick, type and {p.target ? "apply" : "create"} below does.</p>
+    </Section>
+  );
+}
+
+// --- Review a refinement ----------------------------------------------------------
+
+/**
+ * Changes to an existing plan or issue: edits shown as a diff against the
+ * approved version the planner was shown, and new issues. Applying them saves
+ * each edit to GitHub as you and approves exactly that version.
+ */
+function RefineReview({ p }: { p: ProposalView }) {
+  const [d, setD] = useState<RefineDraft>(() => refineDraft(p)!);
+  const [saving, setSaving] = useState(false);
+  const [asking, setAsking] = useState(false);
+  const [rejecting, setRejecting] = useState(false);
+  const [rejectBusy, setRejectBusy] = useState(false);
+  const history = useStore((s) => s.proposalHistory);
+  const prev = previousRevision(history, p);
+  const ignored = refineIgnored(p);
+  const issues = refineProblems(d);
+  const open = p.status === "draft";
+  const target = p.target!;
+  const setEdit = (e: EditDraft) => setD((x) => ({ ...x, edits: x.edits.map((y) => (y.ref === e.ref ? e : y)) }));
+  const setNew = (c: NewDraft) => setD((x) => ({ ...x, creates: x.creates.map((y) => (y.key === c.key ? c : y)) }));
+  const count = d.edits.filter((e) => e.include).length + d.creates.filter((c) => c.include).length;
+
+  return (
+    <div className="screen proposal">
+      <header className="screen-head">
+        <a className="back" href={href({ name: "plan", id: target.plan })}><Icon name="back" size={16} /> Plan</a>
+        <div className="row between gap-s wrap">
+          <h1>{showHidden(p.content.title)}</h1>
+          <Pill tone={p.status === "accepted" ? "ok" : p.status === "rejected" ? "neutral" : "accent"}>
+            {p.status === "draft" ? `revision ${p.revision}` : p.status === "accepted" ? "applied" : p.status}
+          </Pill>
+        </div>
+        <p className="muted small">Changes to <span className="mono">{target.ref}</span> from the planner · {relTime(p.ts)} · <a href={href({ name: "run", id: p.run })}>run {p.run}</a></p>
+      </header>
+
+      {p.status === "accepted" && <Card className="outcome ok"><a href={href({ name: "plan", id: target.plan })}>Open the plan</a></Card>}
+      {p.status === "rejected" && <p className="small muted">You rejected these changes.</p>}
+      {p.accepting && <p className="warn-line"><Icon name="alert" size={14} /> Applying these changes started but didn't finish. Make the same choices as last time and press Apply changes; finished edits are skipped.</p>}
+
+      <PlannerSays p={p} />
+      {prev && <Revisions prev={prev} p={p} />}
+      {ignored.length > 0 && (
+        <p className="warn-line"><Icon name="alert" size={14} /> The planner also proposed edits to {ignored.join(", ")}, which it wasn't shown. They're left out.</p>
+      )}
+
+      <fieldset className="review-body" disabled={!open}>
+        <Section title="Edits to existing issues" count={d.edits.length}>
+          {d.edits.length === 0 && <p className="small muted">None.</p>}
+          {d.edits.map((e) => <EditCard key={e.ref} e={e} onChange={setEdit} />)}
+          <p className="fine">Each edit you keep is saved to GitHub as you, and that version is approved. If the issue changed on GitHub since the planner read it, nothing is applied.</p>
+        </Section>
+        <Section title="New issues" count={d.creates.length}>
+          {d.creates.length === 0 && <p className="small muted">None.</p>}
+          {d.creates.map((c) => <NewCard key={c.key} c={c} onChange={setNew} />)}
+          <p className="fine">Created as you, added to the plan and approved as shown.</p>
+        </Section>
+      </fieldset>
+
+      {open && (
+        <div className="review-actions">
+          {issues.length > 0 && (
+            <details className="problems" open={issues.length === 1}>
+              <summary className="small warn-text">{plural(issues.length, "thing")} to fix before you can apply the changes</summary>
+              <ul className="plain tiny">{issues.map((x) => <li key={x}>{x}</li>)}</ul>
+            </details>
+          )}
+          <div className="actions">
+            {!p.accepting && <button className="btn danger" onClick={() => setRejecting(true)}>Reject</button>}
+            {!p.accepting && <button className="btn" onClick={() => setAsking(true)}>Ask for changes</button>}
+            <button className="btn primary" disabled={issues.length > 0 || saving} onClick={async () => {
+              setSaving(true);
+              const plan = await actions.acceptEdits(p.id, buildAcceptEdits(p, d));
+              setSaving(false);
+              if (plan) go({ name: "plan", id: plan });
+            }}>{saving ? "Applying…" : `Apply ${plural(count, "change")}`}</button>
+          </div>
+        </div>
+      )}
+
+      <FeedbackSheet open={asking} onClose={() => setAsking(false)} onSend={async (text) => {
+        if (await actions.refineProposal(p.id, text)) go({ name: "ask-planner", run: p.run });
+      }} />
+      <Sheet open={rejecting} title="Reject these changes?" onClose={() => setRejecting(false)}>
+        <p className="small">Nothing was changed, so nothing is undone.</p>
+        <div className="actions">
+          <button className="btn" onClick={() => setRejecting(false)}>Keep them</button>
+          <button className="btn danger" disabled={rejectBusy} onClick={async () => {
+            setRejectBusy(true);
+            const ok = await actions.rejectProposal(p.id);
+            setRejectBusy(false);
+            if (ok) go({ name: "plan", id: target.plan });
+          }}>{rejectBusy ? "Rejecting…" : "Reject"}</button>
+        </div>
+      </Sheet>
+    </div>
+  );
+}
+
+function EditCard({ e, onChange }: { e: EditDraft; onChange: (e: EditDraft) => void }) {
+  const [editing, setEditing] = useState(false);
+  const hidden = hiddenCount(e.title) + hiddenCount(e.body);
+  const depsBefore = e.base.blockedBy.join(", ") || "none";
+  const depsAfter = e.blockedBy.join(", ") || "none";
+  return (
+    <Card className={`draft-issue${e.include ? "" : " muted"}`}>
+      <label className="row gap-s"><input type="checkbox" checked={e.include} onChange={(x) => onChange({ ...e, include: x.target.checked })} />
+        <span className="small"><strong>Apply this edit to <span className="mono">{e.ref}</span></strong></span></label>
+      {e.include && (
+        <div className="form">
+          {hidden > 0 && (
+            <p className="warn-line"><Icon name="alert" size={14} /> Contains {hidden} invisible character{hidden > 1 ? "s" : ""}, shown as ⟨U+…⟩. Applying approves them too.{" "}
+              <button type="button" className="link tiny" onClick={() => onChange({ ...e, title: removeHidden(e.title), body: removeHidden(e.body) })}>Remove them</button></p>
+          )}
+          <div className="field"><span>Title</span>
+            {e.title !== e.base.title ? <TextDiff before={showHidden(e.base.title)} after={showHidden(e.title)} /> : <p className="small muted">Unchanged.</p>}
+            {editing && <input value={e.title} onChange={(x) => onChange({ ...e, title: x.target.value })} aria-label={`Title of ${e.ref}`} />}</div>
+          <div className="field">
+            <span className="row between gap-s">Description
+              <button type="button" className="link tiny" onClick={() => setEditing(!editing)}>{editing ? "Done editing" : "Edit"}</button></span>
+            {e.body !== e.base.body ? <TextDiff before={showHidden(e.base.body)} after={showHidden(e.body)} /> : <p className="small muted">Unchanged.</p>}
+            {editing && <MarkdownEditor value={e.body} onChange={(body) => onChange({ ...e, body })} label={`Description of ${e.ref}`} rows={8} />}
+            <small className="muted">Compared with the approved version the planner was shown. Applying approves the new text as shown.</small>
+          </div>
+          <div className="field"><span>Depends on</span>
+            {depsBefore !== depsAfter ? <TextDiff before={depsBefore} after={depsAfter} /> : <p className="small muted">{depsAfter}</p>}</div>
+          <div className="field"><span>Priority</span>
+            <Segmented<Priority> label="Priority" value={e.priority} onChange={(priority) => onChange({ ...e, priority })}
+              options={PRIORITIES.map((x) => ({ value: x, label: x }))} /></div>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+function NewCard({ c, onChange }: { c: NewDraft; onChange: (c: NewDraft) => void }) {
+  const [editing, setEditing] = useState(false);
+  const hidden = hiddenCount(c.title) + hiddenCount(c.body);
+  return (
+    <Card className={`draft-issue${c.include ? "" : " muted"}`}>
+      <label className="row gap-s"><input type="checkbox" checked={c.include} onChange={(x) => onChange({ ...c, include: x.target.checked })} />
+        <span className="small"><strong>Create this issue</strong> in <span className="mono">{shortRepo(c.repo)}</span></span></label>
+      {c.include && (
+        <div className="form">
+          <label className="field"><span>Title</span>
+            <input value={c.title} onChange={(x) => onChange({ ...c, title: x.target.value })} /></label>
+          <div className="field">
+            <span className="row between gap-s">Description
+              <button type="button" className="link tiny" onClick={() => setEditing(!editing)}>{editing ? "Done editing" : "Edit"}</button></span>
+            {hidden > 0 && (
+              <p className="warn-line"><Icon name="alert" size={14} /> Contains {hidden} invisible character{hidden > 1 ? "s" : ""}, shown as ⟨U+…⟩.{" "}
+                <button type="button" className="link tiny" onClick={() => onChange({ ...c, title: removeHidden(c.title), body: removeHidden(c.body) })}>Remove them</button></p>
+            )}
+            {editing
+              ? <MarkdownEditor value={c.body} onChange={(body) => onChange({ ...c, body })} label={`Description of ${c.title || c.key}`} rows={8} />
+              : hidden > 0 ? <figure className="source-text"><pre>{showHidden(c.body)}</pre></figure>
+              : <Untrusted md label="Description">{c.body}</Untrusted>}
+          </div>
+          {c.dependsOn.length > 0 && <p className="tiny muted">Depends on {c.dependsOn.join(", ")}.</p>}
+          <div className="field"><span>Priority</span>
+            <Segmented<Priority> label="Priority" value={c.priority} onChange={(priority) => onChange({ ...c, priority })}
+              options={PRIORITIES.map((x) => ({ value: x, label: x }))} /></div>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+/** Ask the planner to refine an existing plan (its parent issue) or one issue. */
+export function RefineButton({ refTo, label }: { refTo: string; label: string }) {
+  const [open, setOpen] = useState(false);
+  const [brief, setBrief] = useState("");
+  const [busy, setBusy] = useState(false);
+  return (
+    <>
+      <button className="btn" onClick={() => setOpen(true)}>Refine with the planner</button>
+      <Sheet open={open} title={`Refine ${label}`} onClose={() => setOpen(false)}>
+        <label className="field"><span>What should change?</span>
+          <textarea rows={5} maxLength={20000} value={brief} onChange={(e) => setBrief(e.target.value)} placeholder="e.g. Split the second issue in two, and add tests for the API." /></label>
+        <p className="fine">The planner reads the approved text, its sub-issues and the repositories (read-only), then proposes edits and new issues. Nothing changes until you apply them. Don't include secrets.</p>
+        <div className="actions">
+          <button className="btn" onClick={() => setOpen(false)}>Cancel</button>
+          <button className="btn primary" disabled={!brief.trim() || busy} onClick={async () => {
+            setBusy(true);
+            const id = await actions.startRefinement(brief.trim(), refTo);
+            setBusy(false);
+            if (id) { setOpen(false); go({ name: "ask-planner", run: id }); }
+          }}>{busy ? "Starting…" : "Start the planner"}</button>
+        </div>
+      </Sheet>
+    </>
   );
 }

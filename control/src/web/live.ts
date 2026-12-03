@@ -5,7 +5,7 @@
 // `?mock` in the URL keeps the mockup.
 import type { AgentRequest, AuditEntry, Credential, EgressEntry, IssueContent, ManagedRepo, NetworkRule, NotifyInfo, Plan, PlanIssue, ProjectInfo, PullRequest, StandaloneIssue, UsageReading, Run, RunEvent, Workbench, WorkbenchSpec } from "../shared/types";
 import type { IssueView, PlanView, StandaloneView, UnplannedView, UsageView } from "../server/plan-ops";
-import type { AcceptInput, ProposalView } from "../server/planner";
+import type { AcceptEditsInput, AcceptInput, ProposalView } from "../server/planner";
 import { remember } from "./proposal";
 import { readingProblem, WINDOWS } from "../server/schedule-usage";
 import { actions, getState, setState, toast, type CreateInput, type State } from "./store";
@@ -428,6 +428,15 @@ const liveActions: Partial<typeof actions> = {
   async acceptProposal(id, input: AcceptInput) {
     const r = await act("Creating the plan…", () => api<{ plan: string }>("POST", `/api/planner/proposals/${enc(id)}/accept`, input),
       () => `Plan created: ${input.title}`);
+    return r?.plan;
+  },
+  async startRefinement(brief, ref) {
+    const r = await act("Starting the planner…", () => api<Run>("POST", "/api/planner/refinements", { brief, ref }), () => "Planner started");
+    return r?.id;
+  },
+  async acceptEdits(id, input: AcceptEditsInput) {
+    const r = await act("Applying the changes…", () => api<{ plan: string }>("POST", `/api/planner/proposals/${enc(id)}/accept-edits`, input),
+      () => "Changes applied");
     return r?.plan;
   },
   async rejectProposal(id) {

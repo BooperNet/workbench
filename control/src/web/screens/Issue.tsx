@@ -3,6 +3,7 @@ import type { IssueContent, PlanIssue } from "../../shared/types";
 import { TextDiff } from "../components/Diff";
 import { Markdown, MarkdownEditor } from "../components/Markdown";
 import { PlanIssuePill } from "../components/status";
+import { RefineButton } from "./Proposals";
 import { Card, Empty, Icon, Pill, Section, Segmented, Sheet, Untrusted, type Tone } from "../components/ui";
 import { githubIssue, hiddenCount, relTime, removeHidden, shortRef, shortRepo, showHidden, tokens } from "../format";
 import { go, href } from "../router";
@@ -135,6 +136,7 @@ export function IssueDetail({ planId, issueRef }: { planId: string; issueRef: st
             <button className="btn primary" disabled={starting || !queue.workbench || !issue.approved || active(issue) || isClosed(issue)} onClick={runIt}>
               <Icon name="play" size={15} /> Run now
             </button>
+            {issue.approved && !isClosed(issue) && <RefineButton refTo={issue.ref} label={shortRef(issue.ref)} />}
             {standalone && !isClosed(issue) && (queue.scheduler === "running"
               ? <button className="btn" onClick={() => actions.setScheduler(queue.id, "paused")}><Icon name="pause" size={15} /> Hold</button>
               : <button className="btn" onClick={() => actions.setScheduler(queue.id, "running")}><Icon name="play" size={15} /> Queue again</button>)}

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { Plan, PlanIssue, StandaloneIssue, UnplannedIssue, UsageReading, UsageSettings, Workbench } from "../../shared/types";
 import { PlanIssuePill } from "../components/status";
+import { RefineButton } from "./Proposals";
 import { Card, Empty, Icon, Meter, Pill, Section, Segmented, Sheet, Untrusted } from "../components/ui";
 import { githubIssue, hiddenCount, relTime, shortRef, shortRepo, showHidden, tokens } from "../format";
 import { go, href } from "../router";
@@ -254,6 +255,7 @@ export function PlanDetail({ id }: { id: string }) {
           <h1>{plan.title}</h1>
           <div className="row gap-s">
             <a className="btn" href={href({ name: "plan-settings", id: plan.id })}>Settings</a>
+            <RefineButton refTo={`${plan.parent.repo}#${plan.parent.number}`} label="this plan" />
             {plan.scheduler === "running"
               ? <button className="btn" onClick={() => actions.setScheduler(plan.id, "paused")}><Icon name="pause" size={15} /> Pause</button>
               : <button className="btn primary" onClick={() => actions.setScheduler(plan.id, "running")}><Icon name="play" size={15} /> Resume</button>}
