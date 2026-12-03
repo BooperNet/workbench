@@ -95,6 +95,17 @@ won't start: without it, issues could run again.
   PR (the usual case) it is done when that PR is merged. A run that ends with
   DONE is done too, once the bot has merged every PR it named (right away if
   it named none). Until all its PRs are merged, the issue isn't done.
+- **Complete** (on the plan, or in its settings) closes the plan's open
+  issues and its parent issue as completed, as you, and removes the plan.
+  **Delete** does the same as not planned; issues already done stay
+  completed. Both pause the plan first, are refused while one of its runs is
+  going, and ask whether to keep or destroy its workbench. If an issue can't
+  be closed, the plan stays, paused, so you can try again. A plan whose
+  issues GitHub can't read can still be removed without changing GitHub.
+- **Model**: a headless workbench's runs use its model (Claude Code's default
+  unless you pick one, when you create it or in its settings). A run you start
+  by hand can use another, and keeps it when resumed. `wb model NAME MODEL`
+  sets it from the command line.
 - **The scheduler** starts the first ready issue across plans and standalone
   issues (priority, then plan order, then place), with the approved title and
   body on stdin. A workbench runs one issue at a time, so a plan's issues run
@@ -171,6 +182,9 @@ hash) when you press the button:
 
 Opening the diff doesn't show that it was read. Approvals made on GitHub don't
 get these extra checks.
+
+**Close…** closes a PR without merging it, as you, after an optional comment.
+Its branch, issue and run stay as they are.
 
 **Remove from plan…** (on the issue's page) takes an issue out of a plan. It
 clears its approval first, then removes it from the Project and unlinks it from
@@ -421,7 +435,7 @@ Access email list), `wb_github_app_key`, `wb_github_client_secret`,
 | `#/workbenches/<name>[/runs\|/settings]` | Overview, runs; settings: linked workbenches show the plan's setup plus additions from approved requests and can unlink; standalone ones edit their host and credential checklists and can link to a plan. Gateway mode, stop/start/destroy |
 | `#/runs/<id>` | Live run log (agent text, tool calls, gateway decisions), outcome, usage, resume |
 | `#/plans/ask[/<run>]` | Ask the planner: brief (Markdown), repos it may read, then the live run log; its questions arrive in the Inbox |
-| `#/plans/proposals/<id>` | Review a planner proposal (phone-first): summary, risks and questions as untrusted text; "What Create plan sets up" (every issue, repos and permissions, network limits and hosts with wildcards flagged, credentials and whether the agent can read them, variables with their values; nothing is active before Create plan); issues by phase with their full descriptions (edit, drop, merge, add); the workbench setup with "Changed from plan" and reset per field (log-only always starts off, and turning it on needs a confirmation); what it needs (write-only credential values or "I'll add it later", hosts you can narrow, checklists to tick); diff against the previous revision this page saw; Create plan, Ask for changes, Reject. A new proposal also shows in the Inbox and the Plans list |
+| `#/plans/proposals/<id>` | Review a planner proposal (phone-first): summary, risks and questions as untrusted text; "What Create plan sets up" (every issue, repos and permissions, network limits and hosts with wildcards flagged, credentials and whether the agent can read them, variables with their values; nothing is active before Create plan); issues by phase with their full descriptions (edit, drop, merge, add); the workbench setup with "Changed from plan" and reset per field (log-only always starts off, and turning it on needs a confirmation); what it needs (write-only credential values or "I'll add it later", hosts you can narrow, and steps for you outside the workbench, which go into the plan's description as a task list and needn't be done first); diff against the previous revision this page saw; Create plan, Ask for changes, Reject. A new proposal also shows in the Inbox and the Plans list |
 | `#/plans`, `#/plans/new` | Plans, standalone issues, the Unplanned list, usage (runs going, reserve, settings); new plan: parent issue (Markdown), GitHub Project, workbench (new or existing) and its setup |
 | `#/plans/<id>`, `#/plans/<id>/settings` | Queue (priority, then position, ↑↓, links to GitHub), new issue, description; settings: title, description, Project, setup (applied to the plan's workbench), scheduler |
 | `#/plans/<id>/issues/<owner%2Frepo%23n>` | Issue in a plan, or a standalone issue (`<id>` is `si-…`): link to GitHub, Markdown description, approval state, diff since your last approval (title, description source, dependencies) with who changed it; approve / revert / edit; run now; mark as done, move, remove, delete; hold (standalone) |

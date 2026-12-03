@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { Plan, PlanIssue, StandaloneIssue, UnplannedIssue, UsageReading, UsageSettings, Workbench } from "../../shared/types";
 import { PlanIssuePill } from "../components/status";
 import { RefineButton } from "./Proposals";
+import { ClosePlanForm } from "../components/ClosePlanForm";
 import { Card, Empty, Icon, Meter, Pill, Section, Segmented, Sheet, Untrusted } from "../components/ui";
 import { githubIssue, hiddenCount, relTime, shortRef, shortRepo, showHidden, tokens } from "../format";
 import { go, href } from "../router";
@@ -238,6 +239,7 @@ export function PlanDetail({ id }: { id: string }) {
   const plan = useStore((s) => s.plans.find((p) => p.id === id));
   const usage = useStore((s) => s.usage);
   const [newIssue, setNewIssue] = useState(false);
+  const [completing, setCompleting] = useState(false);
   if (!plan) return <div className="screen"><Empty>Plan not found.</Empty></div>;
   const { done, actual } = progress(plan);
   const repos = (plan.recommended?.grants ?? []).map((g) => g.repo);
@@ -256,6 +258,9 @@ export function PlanDetail({ id }: { id: string }) {
           <div className="row gap-s">
             <a className="btn" href={href({ name: "plan-settings", id: plan.id })}>Settings</a>
             <RefineButton refTo={`${plan.parent.repo}#${plan.parent.number}`} label="this plan" />
+            <button className={open.length === 0 && plan.issues.length > 0 ? "btn primary" : "btn"} onClick={() => setCompleting(true)}>
+              <Icon name="check" size={15} /> Complete…
+            </button>
             {plan.scheduler === "running"
               ? <button className="btn" onClick={() => actions.setScheduler(plan.id, "paused")}><Icon name="pause" size={15} /> Pause</button>
               : <button className="btn primary" onClick={() => actions.setScheduler(plan.id, "running")}><Icon name="play" size={15} /> Resume</button>}
@@ -268,6 +273,7 @@ export function PlanDetail({ id }: { id: string }) {
         </p>
         {plan.error && <p className="small error">GitHub couldn't be read, so this may be out of date and nothing is scheduled: {plan.error}</p>}
         {plan.note && <p className="small warn-text">{plan.note}</p>}
+        {open.length === 0 && plan.issues.length > 0 && <p className="small fine">Every issue is closed. Complete the plan to close it on GitHub too.</p>}
       </header>
       <details className="plan-body">
         <summary className="small">Description</summary>
@@ -287,6 +293,9 @@ export function PlanDetail({ id }: { id: string }) {
         </Section>
       )}
       <UsagePanel usage={usage} />
+      <Sheet open={completing} title="Complete this plan?" onClose={() => setCompleting(false)}>
+        {completing && <ClosePlanForm plan={plan} reason="completed" onCancel={() => setCompleting(false)} onDone={() => go({ name: "plans" })} />}
+      </Sheet>
       <Sheet open={newIssue} title={`New issue in ${plan.title}`} onClose={() => setNewIssue(false)}>
         <IssueForm plan={plan} submitLabel="Create on GitHub" repoPicker={repos}
           onCancel={() => setNewIssue(false)}

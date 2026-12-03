@@ -185,7 +185,7 @@ plan)
   prompt=$(jq -rn --arg brief "$WB_BRIEF" '
     "Plan the following. The brief is from the user.\n\n<brief>\n\($brief)\n</brief>\n\n" +
     "Repositories (read-only checkouts) are in \(env.PWD | sub("/[^/]+$"; "")); the first is \(env.PWD).\n" +
-    "Research, then call propose_plan exactly once and end with PROPOSED: <proposal id>.\n"
+    "Research, ask the user (ask_user) about decisions that are theirs and end with BLOCKED until they answer, then call propose_plan exactly once and end with PROPOSED: <proposal id>.\n"
   ')
   if [ -n "${WB_TARGET:-}" ]; then
     prompt=$(jq -rn --arg brief "$WB_BRIEF" '
@@ -195,7 +195,7 @@ plan)
       "<target ref=\"\($t.ref)\">\n\($t | {title, body} | tojson)\n</target>\n\n" +
       "<sub-issues>\n\($t.subIssues | tojson)\n</sub-issues>\n\n" +
       "Repositories (read-only checkouts) are in \(env.PWD | sub("/[^/]+$"; "")); the first is \(env.PWD).\n" +
-      "Propose edits: in propose_plan, an issue with `replaces` set to an issue ref above holds the complete new title and body of that issue. Issues without `replaces` are new. Issues you leave out stay as they are. dependsOn may name proposal keys or existing issue refs. Call propose_plan once and end with PROPOSED: <proposal id>.\n"
+      "Propose edits: in propose_plan, an issue with `replaces` set to an issue ref above holds the complete new title and body of that issue. Issues without `replaces` are new. Issues you leave out stay as they are. Keep the number of issues down: do not split an issue or add new ones unless the brief asks for it or the work really needs it (see your instructions on cutting work into issues); merging issues is fine too. dependsOn may name proposal keys or existing issue refs. Call propose_plan once and end with PROPOSED: <proposal id>.\n"
     ')
   fi
   note "starting claude"

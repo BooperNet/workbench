@@ -367,6 +367,16 @@ export class GitHub {
     return { author: p.user.login, fork: !inRepo(p, repo), head: p.head.sha, base: p.base.ref, open: p.state === "open" };
   }
 
+  /** Close without merging, as the user. The comment, if any, goes first. */
+  async closePull(email: string, repo: string, number: number, comment?: string): Promise<void> {
+    const token = await this.userToken(email);
+    if (comment) {
+      await this.call(`/repos/${repo}/issues/${number}/comments`, token, { method: "POST", body: JSON.stringify({ body: comment }) });
+    }
+    await this.call(`/repos/${repo}/pulls/${number}`, token, { method: "PATCH", body: JSON.stringify({ state: "closed" }) });
+    this.invalidate("pulls:");
+  }
+
   /** Merge one commit: GitHub refuses if the PR has changed. */
   async merge(email: string, repo: string, number: number, head: string): Promise<void> {
     await this.call(`/repos/${repo}/pulls/${number}/merge`, await this.userToken(email), {

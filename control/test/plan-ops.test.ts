@@ -299,7 +299,7 @@ describe("unplanned", () => {
     await expect(s.plans.read(gone.id)).rejects.toThrow();
     const before = s.gh.calls.length;
     expect(await s.ops.unplanned(0)).toEqual([]);
-    s.ops.removePlan(gone.id);
+    await s.ops.closePlan(EMAIL, gone.id, "forget");
     expect((await s.ops.unplanned(0)).map((u) => u.title)).toEqual(["Found a bug"]);
     expect(s.gh.calls).toHaveLength(before); // nothing changed on GitHub
     expect(s.log.audit.at(-1)).toContain("removed plan");
@@ -420,6 +420,26 @@ describe("in the control plane", () => {
     expect([await deps().available("demo"), await deps().available("gone")]).toEqual([true, false]);
   });
 
+  it("passes the model to wb as one argument, and only a valid one", async () => {
+    await s.control.setModel("demo", "claude-opus-5-5");
+    await s.control.setModel("demo", undefined);
+    expect(s.ran("model").map((c) => c.cmd)).toEqual([["model", "demo", "claude-opus-5-5", "--json"], ["model", "demo", "default", "--json"]]);
+    await expect(s.control.setModel("demo", "-x")).rejects.toThrow("model");
+    await expect(s.control.startRun("demo", { prompt: "go", model: "$(id)" })).rejects.toThrow("model");
+    await s.control.startRun("demo", { prompt: "go", model: "claude-haiku-5-5" }).catch(() => undefined);
+    expect(s.ran("run")[0]!.cmd).toContain("--model=claude-haiku-5-5");
+  });
+
+  it("completes a plan and destroys its workbench only when asked", async () => {
+    const closed: string[] = [];
+    vi.spyOn(s.control.ops, "closePlan").mockImplementation(async (_e, id, reason) => { closed.push(`${id} ${reason}`); return { workbench: "demo", closed: 3 }; });
+    expect(await s.control.closePlan(EMAIL, s.plan.id, "completed", false)).toEqual({ message: "Plan completed: closed 3 issues" });
+    expect(s.ran("destroy")).toEqual([]);
+    expect(await s.control.closePlan(EMAIL, s.plan.id, "not_planned", true)).toEqual({ message: "Plan deleted: closed 3 issues and destroyed demo" });
+    expect(s.ran("destroy").map((c) => c.cmd)).toEqual([["destroy", "demo", "-y", "--keep-logs"]]);
+    expect(closed).toEqual([`${s.plan.id} completed`, `${s.plan.id} not_planned`]);
+  });
+
   it("keeps plan issues and setups under the plan's control", async () => {
     s.control.plans.saveApproved(s.plan.id, "O/r#4", { title: "T", body: "", blockedBy: [] });
     await expect(s.control.startRun("demo", { repo: "o/R", issue: 4 })).rejects.toThrow("in a plan");
@@ -498,8 +518,15 @@ describe("in the control plane", () => {
     expect(state.standalone).toEqual([]);
     expect(state.usage).toMatchObject({ running: 0, settings: { maxRuns: 2 } });
     expect((await send("POST", "/api/plans/pl-nope/unlink", {})).statusCode).toBe(404);
-    expect((await app.inject({ method: "DELETE", url: base })).statusCode).toBe(403); // no Origin
-    expect((await app.inject({ method: "DELETE", url: "/api/plans/pl-nope", headers: { origin: ORIGIN } })).statusCode).toBe(404);
+    const close = { reason: "completed", destroyWorkbench: false };
+    expect((await app.inject({ method: "POST", url: `${base}/close`, payload: JSON.stringify(close), headers: { "content-type": "application/json" } })).statusCode).toBe(403); // no Origin
+    expect((await send("POST", "/api/plans/pl-0000beef/close", close)).statusCode).toBe(404);
+    for (const bad of [{ reason: "duplicate", destroyWorkbench: false }, { reason: "completed" }, { ...close, extra: 1 }]) {
+      expect((await send("POST", `${base}/close`, bad)).statusCode, JSON.stringify(bad)).toBe(400);
+    }
+    expect((await send("POST", "/api/plans/si-0123abcd/close", close)).statusCode).toBe(400); // only plans
+    expect((await send("POST", "/api/workbenches/demo/model", { model: "--help" })).statusCode).toBe(400);
+    expect((await send("POST", "/api/workbenches/demo/runs", { prompt: "x", model: "a b" })).statusCode).toBe(400);
     // The longest issue GitHub takes gets past the size limit; other requests keep the small one.
     const edit = { ref: "O/r#1", hash, title: "T", body: "\n".repeat(65_536), blockedBy: [], priority: "P1" };
     expect((await send("POST", `${base}/issues/edit`, edit)).statusCode).not.toBe(413);
@@ -556,6 +583,56 @@ describe("finishing issues", () => {
       await expect(t.ops.closeIssue(EMAIL, t.id, t.b, t.view(t.b).hash, "completed"), outcome).rejects.toThrow("hasn't ended");
       expect(t.gh.calls).toEqual([]);
     }
+  });
+});
+
+describe("completing and deleting plans", () => {
+  it("completes: closes open issues as completed, the parent last, and forgets the plan", async () => {
+    const s = await withPlan();
+    await s.ops.closeIssue(EMAIL, s.id, s.a, s.view(s.a).hash, "not_planned");
+    s.gh.calls = [];
+    s.plans.setScheduler(s.id, "running");
+    expect(await s.ops.closePlan(EMAIL, s.id, "completed")).toEqual({ workbench: "wb", closed: 2 });
+    expect(s.gh.calls).toEqual(["close:completed", "close:completed"]);
+    expect(s.stored(s.b)).toMatchObject({ open: false, reason: "COMPLETED" });
+    expect(s.gh.issues.get(1)).toMatchObject({ open: false, reason: "COMPLETED" }); // the parent
+    expect(s.stored(s.a)).toMatchObject({ reason: "NOT_PLANNED" }); // closed before: kept
+    expect(s.ops.views()).toEqual([]);
+    expect(s.log.audit.at(-1)).toContain("completed plan");
+  });
+
+  it("deletes: closes open issues as not planned, and leaves done ones done", async () => {
+    const s = await withPlan();
+    await s.ops.closeIssue(EMAIL, s.id, s.a, s.view(s.a).hash, "completed");
+    s.gh.calls = [];
+    await s.ops.closePlan(EMAIL, s.id, "not_planned");
+    expect(s.gh.calls).toEqual(["close:not_planned", "close:not_planned"]);
+    expect(s.stored(s.a)).toMatchObject({ reason: "COMPLETED" });
+    expect(s.stored(s.b)).toMatchObject({ reason: "NOT_PLANNED" });
+    expect(s.gh.issues.get(1)).toMatchObject({ reason: "NOT_PLANNED" });
+    expect(s.ops.views()).toEqual([]);
+  });
+
+  it("keeps the plan, paused, if an issue can't be closed", async () => {
+    const s = await withPlan();
+    s.plans.setScheduler(s.id, "running");
+    let n = 0;
+    s.gh.onWrite = (call) => { if (call.startsWith("close:") && ++n === 2) throw new CommandError("nope", 403); };
+    await expect(s.ops.closePlan(EMAIL, s.id, "completed")).rejects.toMatchObject({ status: 424, message: expect.stringContaining("Closed 2 of 3") });
+    expect(s.ops.views()[0]).toMatchObject({ scheduler: "paused" });
+    expect(s.gh.issues.get(1)!.open).toBe(false); // the others went on
+    s.gh.onWrite = undefined;
+    await s.ops.closePlan(EMAIL, s.id, "completed");
+    expect(s.ops.views()).toEqual([]);
+  });
+
+  it("refuses while a run is going, before anything changes", async () => {
+    const t = await withPlan();
+    (t.plans as unknown as { update(f: (x: { plans: { records: Record<string, { attempt?: object }> }[] }) => void): void })
+      .update((x) => { x.plans[0]!.records[t.b]!.attempt = { at: new Date().toISOString(), outcome: "blocked", workbench: "wb", startedBy: "user" }; });
+    await expect(t.ops.closePlan(EMAIL, t.id, "not_planned")).rejects.toThrow("hasn't ended");
+    expect(t.gh.calls).toEqual([]);
+    expect(t.ops.views()).toHaveLength(1);
   });
 });
 

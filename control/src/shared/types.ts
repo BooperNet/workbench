@@ -142,6 +142,8 @@ export interface Workbench {
    */
   additions?: Addition[];
   logOnly: boolean;
+  /** The model its runs use, or undefined for Claude Code's default. */
+  model?: string;
   gateway: "running" | "stopped" | "missing";
   memoryMb: number;
   created: Iso;
@@ -486,3 +488,12 @@ export interface AuditEntry {
   target: string;
   detail?: string;
 }
+
+/** Models offered in the UI. Any ID or alias `claude --model` takes also works. */
+export const MODELS: { id: string; label: string }[] = [
+  { id: "claude-fable-5-2", label: "Fable 5.2" },
+  { id: "claude-opus-5-5", label: "Opus 5.5" },
+  { id: "claude-sonnet-5-5", label: "Sonnet 5.5" },
+  { id: "claude-haiku-5-5", label: "Haiku 5.5" },
+];
+export const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._[\]-]{0,79}$/;

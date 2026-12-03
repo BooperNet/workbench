@@ -8,6 +8,7 @@ import { PRIORITIES } from "./plan-github.ts";
 import { MAX_RUNS_LIMIT } from "./schedule.ts";
 import { Control, CRED_RE, NAME_RE, REPO_RE } from "./control.ts";
 import { CommandError } from "./exec.ts";
+import { MODEL_RE } from "../shared/types.ts";
 
 declare module "fastify" {
   interface FastifyRequest { userEmail: string }
@@ -47,6 +48,8 @@ const text = z.string().max(65_536); // GitHub's limit
 const queue = { blockedBy: z.array(ref).max(50), priority: z.enum(PRIORITIES) };
 /** A plan (pl-…) or a standalone issue (si-…). */
 const queueId = z.string().regex(/^(pl|si)-[0-9a-f]{8}$/);
+/** A model ID or alias; null or "default" for Claude Code's default. */
+const model = z.string().max(80).regex(MODEL_RE);
 const windows = z.object({ five_hour: z.number(), seven_day: z.number() }).strict();
 
 const PlanBodies = {
@@ -57,6 +60,7 @@ const PlanBodies = {
   }).strict(),
   edit: z.object({ title, body: text, hash }).strict(),
   link: z.object({ workbench: z.string().regex(NAME_RE) }).strict(),
+  closePlan: z.object({ reason: z.enum(["completed", "not_planned", "forget"]), destroyWorkbench: z.boolean() }).strict(),
   scheduler: z.object({ scheduler: z.enum(["running", "paused"]) }).strict(),
   quota: z.object({ reservePct: windows, maxRuns: z.number().int().min(1).max(MAX_RUNS_LIMIT) }).strict(),
   newIssue: z.object({ repo: z.string().regex(REPO_RE), title, body: text, ...queue }).strict(),
@@ -111,16 +115,19 @@ const Bodies = {
   create: z.object({
     name: z.string().regex(NAME_RE),
     spec,
+    model: model.optional(),
     startIssue: z.object({ repo: z.string().regex(REPO_RE), number: z.number().int().positive() }).optional(),
     startPrompt: z.string().max(8000).optional(),
   }),
   setup: spec.partial(),
   power: z.object({ on: z.boolean() }),
   logOnly: z.object({ logOnly: z.boolean() }),
+  model: z.object({ model: model.nullable() }).strict(),
   run: z.object({
     repo: z.string().regex(REPO_RE).optional(),
     issue: z.number().int().positive().optional(),
     prompt: z.string().max(8000).optional(),
+    model: model.optional(),
   }).refine((b) => (b.issue !== undefined ? !!b.repo : !!b.prompt?.trim()), "pick an issue (with its repo) or write a prompt"),
   resume: z.object({ message: z.string().min(1).max(4000) }),
   rule: z.object({ host, tier: z.enum(["base", "library"]), note: z.string().max(300).optional() }),
@@ -139,6 +146,7 @@ const Bodies = {
     // wb checks these against the kind of request; only questions take answers.
   }).strict().refine((b) => !b.approve || !!b.expiry || b.option !== undefined || !!b.answer, "an approval needs an expiry"),
   notify: z.object({ action: z.enum(["on", "off", "new-topic", "test"]) }),
+  closePr: z.object({ comment: z.string().max(4000).optional() }).strict(),
   review: z.object({ kind: z.enum(["approve", "merge", "send-back"]), comment: z.string().max(4000).optional(),
     /** The commit the user looked at. Needed to approve or merge. */
     head: z.string().regex(/^[0-9a-f]{40}$/).optional() }),
@@ -204,7 +212,7 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
   // --- workbenches --------------------------------------------------------------
   app.post("/api/workbenches", async (req) => {
     const b = p(Bodies.create, req.body);
-    return control.createWorkbench({ name: b.name, spec: { ...b.spec, logOnly: !!b.spec.logOnly }, startIssue: b.startIssue, startPrompt: b.startPrompt });
+    return control.createWorkbench({ name: b.name, spec: { ...b.spec, logOnly: !!b.spec.logOnly }, model: b.model, startIssue: b.startIssue, startPrompt: b.startPrompt });
   });
   app.put("/api/workbenches/:wb/setup", async (req) => {
     const b = p(Bodies.setup, req.body);
@@ -217,6 +225,10 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
   });
   app.post("/api/workbenches/:wb/log-only", async (req) => {
     await control.setLogOnly(params(req).wb!, p(Bodies.logOnly, req.body).logOnly);
+    return { ok: true };
+  });
+  app.post("/api/workbenches/:wb/model", async (req) => {
+    await control.setModel(params(req).wb!, p(Bodies.model, req.body).model ?? undefined);
     return { ok: true };
   });
   app.delete("/api/workbenches/:wb", async (req) => {
@@ -291,9 +303,11 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
     await ops.editPlan(req.userEmail, params(req).id!, p(PlanBodies.edit, req.body));
     return { ok: true };
   });
-  app.delete("/api/plans/:id", async (req) => {
-    ops.removePlan(params(req).id!);
-    return { ok: true };
+  // Complete or delete: closes the plan's open issues on GitHub as the user.
+  app.post("/api/plans/:id/close", async (req) => {
+    const b = p(PlanBodies.closePlan, req.body);
+    const id = z.string().regex(/^pl-[0-9a-f]{8}$/).parse(params(req).id);
+    return control.closePlan(req.userEmail, id, b.reason, b.destroyWorkbench);
   });
   app.put("/api/plans/:id/setup", async (req) => {
     await ops.setSetup(params(req).id!, p(spec, req.body));
@@ -393,6 +407,11 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
   });
 
   // --- pull requests --------------------------------------------------------------
+  app.post("/api/pulls/:owner/:repo/:number/close", async (req) => {
+    const b = p(Bodies.closePr, req.body);
+    const pr = params(req);
+    return { message: await control.closePr(req.userEmail, `${pr.owner}/${pr.repo}`, Number(pr.number), b.comment) };
+  });
   app.post("/api/pulls/:owner/:repo/:number/review", async (req) => {
     const b = p(Bodies.review, req.body);
     const pr = params(req);

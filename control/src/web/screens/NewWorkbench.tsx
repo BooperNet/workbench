@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { Plan, WorkbenchMode, WorkbenchSpec } from "../../shared/types";
 import { SetupEditor } from "../components/SetupEditor";
+import { ModelPicker, modelLabel } from "../components/ModelPicker";
 import { variablesError } from "../components/VariableList";
 import { IssuePill } from "../components/status";
 import { credentialHosts } from "../credentials";
@@ -92,6 +93,7 @@ export function NewWorkbench() {
   const [name, setName] = useState("");
   const [nameEdited, setNameEdited] = useState(false);
   const [startNow, setStartNow] = useState(true);
+  const [model, setModelState] = useState<{ id?: string; ok: boolean }>({ ok: true });
   const [firstPrompt, setFirstPrompt] = useState("");
   const [creating, setCreating] = useState(false);
   const live = isLive();
@@ -129,6 +131,7 @@ export function NewWorkbench() {
     !plan && variablesError(spec.variables ?? [], spec.credentials.map((c) => c.envVar)),
     !plan && issue && !spec.grants.some((g) => g.repo === issue.repo) && "Include the issue's repository",
     plan && linkedSetup.grants.length === 0 && "The plan has no setup yet; set it up in plan settings first",
+    mode === "headless" && !model.ok && "Type a model ID or alias, or pick one from the list",
   ].filter(Boolean) as string[];
   const tokens = tokenGroups(effective.grants);
   const credHosts = credentialHosts(effective.credentials.map((c) => c.name), allCreds).filter((h) => !effective.hosts.includes(h)).length;
@@ -147,6 +150,7 @@ export function NewWorkbench() {
         void actions.createWorkbench({
           name, mode, grants: spec.grants, github: "app", allow: spec.hosts, logOnly: !!spec.logOnly,
           credentials: spec.credentials, variables: spec.variables ?? [], plan: planId || undefined,
+          model: mode === "headless" ? model.id : undefined,
           startIssue: !plan && mode === "headless" && startNow ? issue : undefined,
           startPrompt: !plan && mode === "headless" && startNow && firstPrompt.trim() ? firstPrompt.trim() : undefined,
         }).then((ok) => {
@@ -230,6 +234,14 @@ export function NewWorkbench() {
           <SetupEditor spec={spec} setSpec={setSpec} issueRepo={issue?.repo} />
         )}
 
+        {mode === "headless" && (
+          <div className="field">
+            <span>Model</span>
+            <ModelPicker value={model.id} onChange={(id, ok) => setModelState({ id, ok })} />
+            <small className="muted">For every run here, including the scheduler's. Change it later in the workbench's settings, or pick another for one run.</small>
+          </div>
+        )}
+
         {!plan && mode === "headless" && (issue || firstPrompt.trim()) && (
           <label className="setting">
             <div><strong>Start the run right away</strong><p className="muted small">Otherwise start it later from the workbench.</p></div>
@@ -245,6 +257,7 @@ export function NewWorkbench() {
             {tokens.map((t) => <li key={t.key}>Token: {t.repos.map(shortRepo).join(", ")} — {summary({ repo: "", ...t.grant })}</li>)}
             {effective.credentials.map((c) => <li key={c.name}>Env <span className="mono">{c.envVar}</span> ← {c.name}</li>)}
             {(effective.variables ?? []).map((v, i) => <li key={i}>Env <span className="mono">{v.name}={v.value}</span></li>)}
+            {mode === "headless" && <li>Model: {modelLabel(model.id)}</li>}
             {mode === "interactive" && <li>Interactive container, 1536 MB; log in from its console</li>}
             {!plan && mode === "headless" && (issue || firstPrompt.trim()) && <li>{startNow ? "Then runs" : "Ready to run"} {issue ? `${shortRepo(issue.repo)}#${issue.number}` : "your prompt"}{issue && firstPrompt.trim() ? " with your instructions" : ""}</li>}
             {plan && mode === "headless" && <li>Becomes the scheduler's workbench for {plan.title}</li>}

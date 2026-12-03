@@ -31,7 +31,7 @@ export interface Draft {
   hosts: DraftHost[];
   /** By credential name, for each one the proposal needs that isn't stored yet. */
   credentials: Record<string, CredentialChoice>;
-  /** Ticked checklist items, "manual:<n>" and "outside:<n>". */
+  /** Checklist items already done, "manual:<n>" and "outside:<n>". The rest stay open in the plan's description. */
   ticked: string[];
   /** The user confirmed turning off the workbench's network limits. Only they can. */
   logOnlyOk?: boolean;
@@ -277,7 +277,7 @@ export const checklist = (c: ProposalContent): { id: string; text: string; reaso
 ];
 
 /** What stops Create plan, in the order the screen shows things. Empty: ready. */
-export function problems(p: ProposalView, d: Draft, ctx: ReviewContext): string[] {
+export function problems(_p: ProposalView, d: Draft, ctx: ReviewContext): string[] {
   const out: string[] = [];
   if (!d.title.trim()) out.push("Give the plan a title");
   if (!d.repo) out.push("Pick the repository for the parent issue");
@@ -316,9 +316,26 @@ export function problems(p: ProposalView, d: Draft, ctx: ReviewContext): string[
       out.push(`The setup uses the credential ${c.name}, which isn't stored: remove it from the setup, or store it under Access → Credentials first`);
     }
   }
-  for (const c of checklist(p.content)) if (!d.ticked.includes(c.id)) out.push(`Tick “${c.text}” when it's done`);
   if (d.spec.logOnly && !d.logOnlyOk) out.push("Confirm that the workbench runs with its network limits off, or turn log-only mode off");
   return out;
+}
+
+/** One line of Markdown: agent text mustn't break the list or start new blocks. */
+const oneLine = (s: string): string => s.replace(/\s+/g, " ").trim();
+
+/**
+ * The steps for the user, as a task list for the plan's description: they
+ * often belong to later in the work, so they don't have to be done before
+ * the plan is created. Ticked ones are already done.
+ */
+export function stepsSection(c: ProposalContent, ticked: string[]): string {
+  const items = checklist(c);
+  if (!items.length) return "";
+  const lines = items.map((it) => {
+    const reason = oneLine(it.reason);
+    return `- [${ticked.includes(it.id) ? "x" : " "}] ${oneLine(it.text)}${reason ? ` (${reason})` : ""}`;
+  });
+  return `## Steps for you, outside the workbench\n\nProposed by the planner. Tick them here as they're done.\n\n${lines.join("\n")}`;
 }
 
 /** The request body for accept. Credentials the user adds later are left out of the setup. */
@@ -340,7 +357,8 @@ export function buildAccept(p: ProposalView, d: Draft): AcceptInput {
     };
   });
   return {
-    revision: p.revision, hash: p.hash, title: d.title.trim(), body: d.body, repo: d.repo,
+    revision: p.revision, hash: p.hash, title: d.title.trim(),
+    body: [d.body.replace(/\s+$/, ""), stepsSection(p.content, d.ticked)].filter(Boolean).join("\n\n"), repo: d.repo,
     project: d.project.mode === "existing" ? { id: d.project.id } : { title: d.project.title.trim() || d.title.trim() },
     issues: d.issues.map((i) => ({
       key: i.key, title: i.title.trim(), body: i.body, repo: i.repo, priority: i.priority, dependsOn: i.dependsOn,
@@ -443,4 +461,25 @@ export function buildAcceptEdits(p: ProposalView, d: RefineDraft): AcceptEditsIn
       key: c.key, title: c.title.trim(), body: c.body, repo: c.repo, priority: c.priority, dependsOn: c.dependsOn,
     })),
   };
+}
+
+/** The refine API's limit on feedback. */
+export const MAX_FEEDBACK = 4000;
+
+/**
+ * Answers to a proposal's open questions, as feedback for a new revision.
+ * Questions are quoted short so the answers fit; unanswered ones are left out.
+ */
+export function answersFeedback(questions: string[], answers: Record<number, string>): string {
+  const parts = questions.flatMap((q, n) => {
+    const a = answers[n]?.trim();
+    if (!a) return [];
+    const short = q.replace(/\s+/g, " ").trim();
+    return [`Q: ${short.length > 300 ? `${short.slice(0, 299)}…` : short}\nA: ${a}`];
+  });
+  if (!parts.length) return "";
+  const rest = questions.length - parts.length;
+  return `My answers to the open questions in your proposal:\n\n${parts.join("\n\n")}`
+    + (rest ? `\n\nThe other ${rest === 1 ? "question is" : `${rest} questions are`} still open: keep your assumption, and say so.` : "")
+    + "\n\nRevise the proposal with these answers.";
 }

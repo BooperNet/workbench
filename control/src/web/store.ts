@@ -275,6 +275,13 @@ export const actions = {
     set(toast(next, `${label[0]!.toUpperCase()}${label.slice(1)} ${repo.split("/")[1]}#${number}`));
   },
 
+  /** Close a PR without merging it, as you. */
+  closePr(repo: string, number: number, comment?: string) {
+    let next: State = { ...state, pulls: state.pulls.filter((p) => !(p.repo === repo && p.number === number)) };
+    next = withAudit(next, "you", "closed PR", `${repo.split("/")[1]}#${number}`, comment);
+    set(toast(next, `Closed ${repo.split("/")[1]}#${number}`));
+  },
+
   /** Start the planner on a brief. Resolves to the run's ID. */
   startPlanner(brief: string, repos: string[]): Promise<string | undefined> {
     const id = `r-${100 + state.runs.length + 1}`;
@@ -413,7 +420,7 @@ export const actions = {
   startRun(workbench: string, t: RunTarget): Promise<string | undefined> {
     const w = state.workbenches.find((x) => x.name === workbench);
     const firstLine = t.prompt?.trim().split("\n")[0]?.slice(0, 120) ?? "";
-    return Promise.resolve(mockStartRun(workbench, t.issue?.repo ?? w?.repos[0] ?? "", t.issue?.number, t.issue?.title ?? firstLine, t.prompt));
+    return Promise.resolve(mockStartRun(workbench, t.issue?.repo ?? w?.repos[0] ?? "", t.issue?.number, t.issue?.title ?? firstLine, t.prompt, t.model ?? w?.model));
   },
 
   createWorkbench(input: CreateInput): Promise<boolean> {
@@ -571,6 +578,13 @@ export const actions = {
     };
     next = withAudit(next, "you", "stored credential", c.name, `${c.delivery}, ${c.hosts.join(", ")}`);
     set(toast(next, `${c.name} stored`));
+  },
+
+  /** For the next runs. Undefined: Claude Code's default. */
+  setModel(name: string, model: string | undefined) {
+    let next: State = { ...state, workbenches: state.workbenches.map((w) => (w.name === name ? { ...w, model } : w)) };
+    next = withAudit(next, "you", "changed model", name, model ?? "Claude Code's default");
+    set(toast(next, `${name}: ${model ?? "default model"} from the next run`));
   },
 
   setLogOnly(name: string, logOnly: boolean) {
@@ -882,14 +896,24 @@ export const actions = {
     set(toast(next, "Plan saved"));
   },
 
-  /** Forget a plan; nothing changes on GitHub. False if it wasn't removed. */
-  removePlan(planId: string): Maybe<boolean> {
+  /**
+   * Complete ("completed") or delete ("not_planned") a plan: its open issues
+   * and its parent close on GitHub as you, and the plan is forgotten.
+   * "forget" changes nothing on GitHub. False if it failed.
+   */
+  closePlan(planId: string, reason: "completed" | "not_planned" | "forget", destroyWorkbench: boolean): Maybe<boolean> {
     const plan = state.plans.find((p) => p.id === planId);
-    const next = {
+    if (!plan || plan.issues.some((i) => ["running", "blocked"].includes(i.state))) return false;
+    const open = plan.issues.filter((i) => !isClosed(i)).length + 1;
+    const gone = destroyWorkbench ? plan.workbench : undefined;
+    let next: State = {
       ...state, plans: state.plans.filter((p) => p.id !== planId),
-      workbenches: state.workbenches.map((w) => (w.plan === planId ? { ...w, plan: undefined } : w)),
+      workbenches: state.workbenches.filter((w) => w.name !== gone).map((w) => (w.plan === planId ? { ...w, plan: undefined } : w)),
     };
-    set(toast(withAudit(next, "you", "removed plan", plan?.title ?? planId), "Plan removed"));
+    const what = reason === "completed" ? "completed plan" : reason === "not_planned" ? "deleted plan" : "removed plan";
+    next = withAudit(next, "you", what, plan.title, reason === "forget" ? "nothing changed on GitHub" : `closed ${open} issues as ${reason === "completed" ? "completed" : "not planned"}`);
+    if (gone) next = withAudit(next, "you", "destroyed workbench", gone, "logs archived");
+    set(toast(next, `${reason === "completed" ? "Plan completed" : reason === "not_planned" ? "Plan deleted" : "Plan removed"}${gone ? ` and ${gone} destroyed` : ""}`));
     return true;
   },
 
@@ -991,18 +1015,21 @@ export interface CreateInput {
   variables?: EnvVariable[];
   startIssue?: { repo: string; number: number; title: string };
   startPrompt?: string;
+  /** Undefined: Claude Code's default. Headless only. */
+  model?: string;
   /** Link to a plan: its setup is used, and a headless one becomes the scheduler's target. */
   plan?: string;
 }
 
-export interface RunTarget { issue?: { repo: string; number: number; title: string }; prompt?: string }
+/** `model`: this run only; undefined uses the workbench's. */
+export interface RunTarget { issue?: { repo: string; number: number; title: string }; prompt?: string; model?: string }
 
-function mockStartRun(workbench: string, repo: string, issue: number | undefined, title: string, prompt?: string): string {
+function mockStartRun(workbench: string, repo: string, issue: number | undefined, title: string, prompt?: string, model?: string): string {
   const id = `r-${100 + state.runs.length + 1}`;
 
   const run: Run = {
     id, workbench, repo, issue, issueTitle: title, prompt, kind: issue ? "issue" : "prompt", status: "running",
-    prs: [], startedBy: "user", started: nowIso(), model: "claude-sonnet-5-5", turns: 0,
+    prs: [], startedBy: "user", started: nowIso(), model: model ?? "claude-sonnet-5-5", turns: 0,
   };
   let next: State = {
     ...state,
@@ -1028,6 +1055,7 @@ function mockCreateWorkbench(input: CreateInput): void {
     variables: input.variables ?? [],
     gateway: "running", memoryMb: input.mode === "interactive" ? 1536 : 1024, created: nowIso(),
     logOnly: input.logOnly, allow: input.allow.map((host) => ({ host, addedBy: "user" })),
+    ...(input.model ? { model: input.model } : {}),
     loggedIn: input.mode === "interactive" ? false : undefined,
   };
   let next: State = { ...state, workbenches: [...state.workbenches, wb] };
@@ -1043,7 +1071,7 @@ function mockCreateWorkbench(input: CreateInput): void {
       set({ ...state, workbenches: state.workbenches.map((w) => (w.name === input.name ? { ...w, state: "idle" } : w)) });
       const s = input.startIssue;
       if (s || input.startPrompt) {
-        mockStartRun(input.name, s?.repo ?? input.grants[0]?.repo ?? "", s?.number, s?.title ?? input.startPrompt!.split("\n")[0]!.slice(0, 120), input.startPrompt);
+        mockStartRun(input.name, s?.repo ?? input.grants[0]?.repo ?? "", s?.number, s?.title ?? input.startPrompt!.split("\n")[0]!.slice(0, 120), input.startPrompt, input.model);
       }
     }, 1500);
 }

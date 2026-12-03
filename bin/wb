@@ -669,6 +669,8 @@ def build_policy(cfg: dict, wb: dict) -> dict:
         "credentials": [{"name": n, "description": c.get("description", ""),
                          "scope": c.get("scope", ""), "hosts": c.get("hosts", []),
                          "delivery": c["delivery"]} for n, c in sorted(load_creds().items())],
+        # A planner's proposal may only use these: the repos the user picked.
+        "repos": list(wb.get("repos", [])),
         # So the gateway can refuse a request the user could never approve.
         "reserved_env": {"names": sorted(RESERVED_ENV | VAR_RESERVED),
                          "prefixes": [*RESERVED_PREFIXES, *VAR_PREFIXES],
@@ -1240,6 +1242,17 @@ def parse_issue(ref: str, wb: dict) -> tuple[str, int]:
 
 
 MAX_PROMPT = 8000
+# A model ID or alias for `claude --model`; the CLI checks the name itself.
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,79}$")
+
+
+def validate_model(model: str | None) -> str | None:
+    """None or "" means Claude Code's default."""
+    if model in (None, "", "default"):
+        return None
+    if not isinstance(model, str) or not MODEL_RE.match(model):
+        raise WbError("model: a Claude model ID or alias, like claude-sonnet-5-5 or opus")
+    return model
 # One environment variable can hold 128 KiB on Linux. A longer approved text
 # is refused: cutting it off could drop a restriction.
 MAX_APPROVED_BYTES = 100_000
@@ -1510,6 +1523,8 @@ def start_run(cfg: dict, wb: dict, run_id: str, cmd: list[str], meta: dict,
         if (run_dir(n, rid) / "run.json").exists():
             collect_run(n, rid)
         podman("rm", "-f", c["Names"][0], check=False)
+    # A run can ask for its own model; otherwise the workbench's.
+    model = validate_model(meta.get("requested_model")) or validate_model(wb.get("model"))
     cname = f"wb-{n}-run-{run_id}"
     d = run_dir(n, run_id)
     d.mkdir(parents=True, exist_ok=True)
@@ -1523,7 +1538,7 @@ def start_run(cfg: dict, wb: dict, run_id: str, cmd: list[str], meta: dict,
            *workbench_mounts(wb), *workbench_env(cfg, wb, "run"),
            "-e", f"WB_RUN_ID={root}", "-e", f"WB_KEEP_RUNS={' '.join(keep)}",
            *[a for k, v in (env or {}).items() for a in ("-e", f"{k}={v}")],
-           *(["-e", f"WB_MODEL={wb['model']}"] if wb.get("model") else []),
+           *(["-e", f"WB_MODEL={model}"] if model else []),
            *(["-e", f"WB_ROLE={wb['role']}"] if wb.get("role") in READ_ONLY_ROLES else []),
            WORKBENCH_IMAGE, *cmd)
     return meta
@@ -1737,7 +1752,7 @@ def cmd_create(args: argparse.Namespace) -> None:
     if not spec.get("grants"):
         raise WbError("give at least one --repo, or grants in --spec")
     auth = args.github or cfg["github"]["auth"]
-    wb = {"name": name, "mode": args.mode, "github": auth, "model": args.model, "role": role,
+    wb = {"name": name, "mode": args.mode, "github": auth, "model": validate_model(args.model), "role": role,
           "created": now_iso(), "allow": [], "credentials": [], "log_only": False}
     apply_spec(cfg, wb, spec)
     save_wb(wb)
@@ -1812,6 +1827,18 @@ def cmd_decoys(args: argparse.Namespace) -> None:
         wb.pop("decoys", None)
     save_wb(wb)
     print(f"{args.name}: decoys {args.state}; applies when its next run or session starts")
+
+
+def cmd_model(args: argparse.Namespace) -> None:
+    """The model for the workbench's next runs. Runs already going keep theirs."""
+    wb = load_wb(args.name)
+    if args.model is None:
+        print(json.dumps({"model": wb.get("model")}) if args.json else (wb.get("model") or "default"))
+        return
+    wb["model"] = validate_model(args.model)
+    save_wb(wb)
+    print(json.dumps({"model": wb["model"]}) if args.json else
+          f"{args.name}: model now {wb['model'] or 'Claude Code default'} (from the next run)")
 
 
 def cmd_mode(args: argparse.Namespace) -> None:
@@ -2164,6 +2191,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         approved = read_approved()
     if args.plan and not (approved and PLAN_RE.match(args.plan)):
         raise WbError("--plan needs a plan ID and --approved-stdin")
+    model = validate_model(getattr(args, "model", None))
+    picked = {"requested_model": model} if model else {}
     role = wb.get("role")
     if args.brief is not None and role not in READ_ONLY_ROLES:
         raise WbError("--brief is for planner and job workbenches (create with --role)")
@@ -2186,7 +2215,7 @@ def cmd_run(args: argparse.Namespace) -> None:
             extra["target"] = target
         meta = start_run(cfg, wb, run_id, ["run-issue.sh", mode, wb["repos"][0]],
                          {"kind": mode, "repo": wb["repos"][0], "brief": brief,
-                          "issue_title": brief.splitlines()[0][:120], **extra,
+                          "issue_title": brief.splitlines()[0][:120], **extra, **picked,
                           **{k: v for k, v in (("started_by", args.by),) if v}},
                          env)
         if args.json:
@@ -2204,6 +2233,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     run_id = new_run_id()
     extra = {k: v for k, v in (("issue_title", args.title), ("started_by", args.by),
                                ("plan", args.plan)) if v}
+    extra.update(picked)
     env = {"WB_PROMPT": prompt} if prompt else {}
     if approved:
         # The run uses this text and doesn't read the issue from GitHub.
@@ -2256,7 +2286,9 @@ def cmd_resume(args: argparse.Namespace) -> None:
                      {"kind": "resume", "repo": prev["repo"], "issue": prev.get("issue"),
                       "issue_title": prev.get("issue_title"), "started_by": "user",
                       "message": message[:2000],
-                      "resumes": prev["id"], "workdir_run": root})
+                      "resumes": prev["id"], "workdir_run": root,
+                      # The session goes on with the model it started with.
+                      **({"requested_model": prev["requested_model"]} if prev.get("requested_model") else {})})
     if news:
         decided = load_decisions(wb["name"])
         for r in news:
@@ -2682,6 +2714,12 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("policy", choices=["enforce", "log"])
     s.set_defaults(func=cmd_mode)
 
+    s = sub.add_parser("model", help="show or set the model for a workbench's next runs")
+    s.add_argument("name")
+    s.add_argument("model", nargs="?", help="model ID or alias, or `default` for Claude Code's default")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_model)
+
     s = sub.add_parser("run", help="start a non-interactive run for an issue")
     s.add_argument("name")
     s.add_argument("--issue", help="OWNER/REPO#N or #N (optional with a prompt)")
@@ -2697,6 +2735,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--plan", help="plan ID, recorded in run.json (needs --approved-stdin)")
     s.add_argument("--title", help="issue title, recorded in run.json")
     s.add_argument("--by", choices=["user", "scheduler"], help="recorded in run.json")
+    s.add_argument("--model", help="model for this run (default: the workbench's)")
     s.add_argument("--json", action="store_true", help="print the run as JSON (implies -d)")
     s.set_defaults(func=cmd_run)
 

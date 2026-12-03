@@ -295,6 +295,7 @@ describe("PR review", () => {
       requestChanges: async () => { calls.push("changes"); },
       dismissReview: async (_e: string, _r: string, _n: number, id: number) => { calls.push(`dismiss ${id}`); if (dismissFails) throw new Error("no"); },
       merge: async (_e: string, _r: string, _n: number, head: string) => { calls.push(`merge ${head}`); },
+      closePull: async (_e: string, _r: string, n: number, comment?: string) => { calls.push(`close ${n} ${comment ?? "-"}`); },
     } as unknown as GitHub;
     const control = new Control(ctx.cfg, async () => ({ code: 0, stdout: "[]", stderr: "" }), gh);
     return { control, calls };
@@ -347,6 +348,30 @@ describe("PR review", () => {
         expect(stuck.calls).not.toContain(`merge ${HEAD}`);
       }
     }
+  });
+
+  it("closes an open PR of a managed repo, with an optional comment", async () => {
+    const { control, calls } = withGithub("boopernet-workbench[bot]");
+    expect(await control.closePr("me@x", "O/hello", 5, "  Not needed  ")).toBe("Closed hello#5");
+    expect(await control.closePr("me@x", "O/hello", 6, " ")).toBe("Closed hello#6");
+    expect(calls).toEqual(["close 5 Not needed", "close 6 -"]);
+    await expect(control.closePr("me@x", "O/other", 5)).rejects.toThrow("not a managed");
+    const closed = withGithub("bot", "me", { open: false });
+    await expect(closed.control.closePr("me@x", "O/hello", 5)).rejects.toThrow("already closed");
+    expect(closed.calls).toEqual([]);
+  });
+
+  it("closes a PR on GitHub with the comment first", async () => {
+    const sent: { method?: string; path: string; body: unknown }[] = [];
+    const fake = (async (url: string, init: RequestInit = {}) => {
+      sent.push({ method: init.method, path: String(url).replace("https://api.github.com", ""), body: JSON.parse(String(init.body)) });
+      return new Response("{}");
+    }) as unknown as typeof fetch;
+    await new GitHub({ devToken: "t" }, "/nonexistent", fake).closePull("e", "O/r", 5, "why");
+    expect(sent).toEqual([
+      { method: "POST", path: "/repos/O/r/issues/5/comments", body: { body: "why" } },
+      { method: "PATCH", path: "/repos/O/r/pulls/5", body: { state: "closed" } },
+    ]);
   });
 
   it("tells GitHub exactly which commit is approved and merged", async () => {

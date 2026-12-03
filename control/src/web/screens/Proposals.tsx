@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import type { Credential, Run, WorkbenchSpec } from "../../shared/types";
+import type { AgentRequest, Credential, Run, WorkbenchSpec } from "../../shared/types";
+import { QuestionCard } from "../components/QuestionCard";
 import type { ProposalView } from "../../server/planner";
 import { TextDiff } from "../components/Diff";
 import { Markdown, MarkdownEditor } from "../components/Markdown";
@@ -9,7 +10,7 @@ import { Card, Empty, Icon, KeyVal, Pill, Section, Segmented, Sheet, Untrusted }
 import { hiddenCount, narrowings, relTime, removeHidden, shortRepo, showHidden } from "../format";
 import { summary as grantSummary } from "../grants";
 import {
-  addIssue, askedLogOnly, buildAccept, buildAcceptEdits, refineDraft, refineIgnored, refineProblems, type EditDraft, type NewDraft, type RefineDraft, changedFields, isWildcard, checklist, diffRevisions, draftFromProposal, dropIssue, FIELD_LABEL, groupByPhase, mergeIssue,
+  addIssue, answersFeedback, askedLogOnly, MAX_FEEDBACK, buildAccept, buildAcceptEdits, refineDraft, refineIgnored, refineProblems, type EditDraft, type NewDraft, type RefineDraft, changedFields, isWildcard, checklist, diffRevisions, draftFromProposal, dropIssue, FIELD_LABEL, groupByPhase, mergeIssue,
   PRIORITIES, previousRevision, problems, resetField, setNeededHost, proposedSetup, slug, specOfProposal, type Draft, type DraftIssue,
   type Priority,
 } from "../proposal";
@@ -118,7 +119,8 @@ function BriefForm() {
 
 function PlannerRun({ run }: { run: Run }) {
   const proposal = useStore((s) => s.proposals.find((p) => p.run === run.id));
-  const questions = useStore((s) => s.requests.filter((r) => r.state === "pending" && r.runId === run.id && r.kind === "question").length);
+  const questions = useStore((s) => s.requests.filter((r): r is Extract<AgentRequest, { kind: "question" }> =>
+    r.state === "pending" && r.runId === run.id && r.kind === "question"));
   return (
     <div className="screen">
       <header className="screen-head">
@@ -130,11 +132,11 @@ function PlannerRun({ run }: { run: Run }) {
         <p className="muted small">Run {run.id} · started {relTime(run.started)} · <a href={href({ name: "run", id: run.id })}>run details</a></p>
       </header>
       {run.prompt && <Section title="Brief"><Markdown source={run.prompt} /></Section>}
-      {questions > 0 && (
-        <Card className="callout" href={href({ name: "inbox" })}>
-          <strong>The planner asked {plural(questions, "question")}</strong>
-          <span className="small muted">Answer in your Inbox; the run goes on afterwards.</span>
-        </Card>
+      {questions.length > 0 && (
+        <Section title="The planner asks you" count={questions.length}>
+          {questions.map((r) => <QuestionCard key={r.id} r={r} />)}
+          <p className="fine">It goes on planning once every question is answered or dismissed. They're in your Inbox too.</p>
+        </Section>
       )}
       {proposal && <ProposalCard p={proposal} />}
       {!proposal && run.status === "done" && <p className="small muted">The run ended without a proposal.</p>}
@@ -477,7 +479,7 @@ function Needs({ p, d, setD, own }: { p: ProposalView; d: Draft; setD: (f: (d: D
               </li>
             ))}
           </ul>
-          <p className="fine">Written by the agent. Tick each one when it's done; the plan can't be created before.</p>
+          <p className="fine">Written by the agent. They don't have to be done before the plan is created: they go into the plan's description on GitHub as a task list, to tick there when you get to them. Tick any that are already done.</p>
         </Card>
       )}
     </Section>
@@ -577,7 +579,7 @@ function Contents({ p, d }: { p: ProposalView; d: Draft }) {
           ]} />
         </div>
         {(p.content.needs.manual.length + p.content.needs.outside.length) > 0 && (
-          <p className="small muted">You tick {p.content.needs.manual.length + p.content.needs.outside.length} step{p.content.needs.manual.length + p.content.needs.outside.length > 1 ? "s" : ""} to do outside the workbench yourself; they aren't done for you.</p>
+          <p className="small muted">{p.content.needs.manual.length + p.content.needs.outside.length} step{p.content.needs.manual.length + p.content.needs.outside.length > 1 ? "s" : ""} to do outside the workbench yourself, listed in the plan's description; they aren't done for you.</p>
         )}
       </Card>
     </Section>
@@ -590,9 +592,41 @@ function PlannerSays({ p }: { p: ProposalView }) {
     <Section title="What the planner says">
       <Untrusted label="Summary">{content.summary}</Untrusted>
       {content.risks.length > 0 && <Untrusted label="Risks">{content.risks.map((r) => `• ${r}`).join("\n")}</Untrusted>}
-      {content.questions.length > 0 && <Untrusted label="Open questions">{content.questions.map((r) => `• ${r}`).join("\n")}</Untrusted>}
+      {content.questions.length > 0 && (p.status === "draft" && !p.accepting
+        ? <OpenQuestions p={p} />
+        : <Untrusted label="Open questions">{content.questions.map((r) => `• ${r}`).join("\n")}</Untrusted>)}
       <p className="fine">Written by the agent from what it read in your repositories. It can't give access to anything: only what you tick, type and {p.target ? "apply" : "create"} below does.</p>
     </Section>
+  );
+}
+
+/** The proposal's open questions, each with a box for your answer. Answers go back as feedback for a new revision. */
+function OpenQuestions({ p }: { p: ProposalView }) {
+  const [answers, setAnswers] = useState<Record<number, string>>({});
+  const [busy, setBusy] = useState(false);
+  const text = answersFeedback(p.content.questions, answers);
+  const tooLong = text.length > MAX_FEEDBACK;
+  return (
+    <div className="form">
+      <strong className="small">Open questions</strong>
+      {p.content.questions.map((q, n) => (
+        <div key={n} className="field">
+          <Untrusted label={`Question ${n + 1}`}>{q}</Untrusted>
+          <textarea rows={2} aria-label={`Your answer to question ${n + 1}`} value={answers[n] ?? ""}
+            placeholder="Your answer (optional)" onChange={(e) => setAnswers((a) => ({ ...a, [n]: e.target.value }))} />
+        </div>
+      ))}
+      {tooLong && <small className="warn-text">The answers are too long to send at once ({text.length} of {MAX_FEEDBACK} characters). Shorten them.</small>}
+      <div className="actions">
+        <button className="btn" disabled={!text || tooLong || busy} onClick={async () => {
+          setBusy(true);
+          const ok = await actions.refineProposal(p.id, text);
+          setBusy(false);
+          if (ok) go({ name: "ask-planner", run: p.run });
+        }}>{busy ? "Sending…" : "Send answers to the planner"}</button>
+      </div>
+      <p className="fine">The planner revises the proposal with your answers and stores a new revision; changes you made on this page aren't sent. Don't include secrets.</p>
+    </div>
   );
 }
 

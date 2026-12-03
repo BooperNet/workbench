@@ -181,13 +181,14 @@ const liveActions: Partial<typeof actions> = {
     const spec: WorkbenchSpec = { grants: input.grants, hosts: input.allow, credentials: input.credentials, variables: input.variables ?? [], logOnly: input.logOnly };
     const w = await act(`Creating ${input.name}…`, () => api<Workbench>("POST", "/api/workbenches", {
       name: input.name, spec,
+      ...(input.model ? { model: input.model } : {}),
       ...(input.startIssue ? { startIssue: { repo: input.startIssue.repo, number: input.startIssue.number } } : {}),
       ...(input.startPrompt ? { startPrompt: input.startPrompt } : {}),
     }), (wb) => `${wb.name} is ready${input.startIssue || input.startPrompt ? "; run started" : ""}`);
     return !!w;
   },
   async startRun(workbench, t) {
-    const body = { ...(t.issue ? { repo: t.issue.repo, issue: t.issue.number } : {}), ...(t.prompt ? { prompt: t.prompt } : {}) };
+    const body = { ...(t.issue ? { repo: t.issue.repo, issue: t.issue.number } : {}), ...(t.prompt ? { prompt: t.prompt } : {}), ...(t.model ? { model: t.model } : {}) };
     const what = t.issue ? `#${t.issue.number}` : "your prompt";
     const r = await act(`Starting a run for ${what}…`, () => api<Run>("POST", `/api/workbenches/${enc(workbench)}/runs`, body),
       () => `Started run for ${what}`);
@@ -207,6 +208,10 @@ const liveActions: Partial<typeof actions> = {
   setPower(name, on) {
     void act(on ? `Starting ${name}…` : `Stopping ${name}…`, () => api("POST", `/api/workbenches/${enc(name)}/power`, { on }),
       () => `${name} ${on ? "started" : "stopped"}`);
+  },
+  setModel(name, model) {
+    void act(undefined, () => api("POST", `/api/workbenches/${enc(name)}/model`, { model: model ?? null }),
+      () => `${name}: ${model ?? "Claude Code's default model"} from the next run`);
   },
   setLogOnly(name, logOnly) {
     void act(undefined, () => api("POST", `/api/workbenches/${enc(name)}/log-only`, { logOnly }),
@@ -290,6 +295,9 @@ const liveActions: Partial<typeof actions> = {
     const pending = { approve: "Approving…", merge: "Approving and merging…", "send-back": "Sending back…" }[kind];
     void act(pending, () => api<{ message: string }>("POST", `/api/pulls/${repo}/${number}/review`, { kind, head, comment }), (r) => r.message);
   },
+  closePr(repo, number, comment) {
+    void act("Closing…", () => api<{ message: string }>("POST", `/api/pulls/${repo}/${number}/close`, comment ? { comment } : {}), (r) => r.message);
+  },
   loadIssues(repo) {
     if (loadedIssues.has(repo)) return;
     loadedIssues.add(repo);
@@ -344,8 +352,9 @@ const liveActions: Partial<typeof actions> = {
     void act("Saving…", () => api("PATCH", `/api/plans/${enc(id)}`, { title: patch.title ?? plan.title, body: patch.body ?? plan.body, hash }),
       () => "Plan saved to GitHub");
   },
-  async removePlan(id) {
-    return !!(await act("Removing the plan…", () => api("DELETE", `/api/plans/${enc(id)}`), () => "Plan removed; nothing changed on GitHub"));
+  async closePlan(id, reason, destroyWorkbench) {
+    const pending = { completed: "Completing the plan…", not_planned: "Deleting the plan…", forget: "Removing the plan…" }[reason];
+    return !!(await act(pending, () => api<{ message: string }>("POST", `/api/plans/${enc(id)}/close`, { reason, destroyWorkbench }), (r) => r.message));
   },
   updatePlanSetup(id, spec) {
     void act("Saving the setup…", () => api("PUT", `/api/plans/${enc(id)}/setup`, spec), () => "Setup saved and applied");

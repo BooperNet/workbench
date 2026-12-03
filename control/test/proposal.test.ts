@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ProposalView } from "../src/server/planner";
 import { diffWords } from "../src/web/diff";
 import {
-  addIssue, buildAccept, changedFields, dependencyLoop, diffRevisions, draftFromProposal, dropIssue, groupByPhase, mergeIssue,
+  addIssue, answersFeedback, buildAccept, changedFields, dependencyLoop, diffRevisions, draftFromProposal, dropIssue, groupByPhase, mergeIssue,
   askedLogOnly, isWildcard, previousRevision, problems, proposedSetup, remember, resetField, setNeededHost, slug, specOfProposal, type DraftIssue,
 } from "../src/web/proposal";
 import { applyDecision, getState, initialState, inboxCount, openProposals, resetState, actions } from "../src/web/store";
@@ -158,14 +158,28 @@ describe("before Create", () => {
     expect(problems(p, d, ctx)).toEqual([]);
   });
 
-  it("asks for each credential value or 'later', and ticks", () => {
+  it("asks for each credential value or 'later', but not for the steps outside the workbench", () => {
     const p = view();
     const d = draftFromProposal(p, ctx);
     const out = problems(p, d, ctx);
     expect(out.some((x) => x.includes("sentry-write"))).toBe(true);
-    expect(out.filter((x) => x.startsWith("Tick"))).toHaveLength(2);
+    expect(out.some((x) => x.startsWith("Tick"))).toBe(false);
     d.credentials["sentry-write"] = { value: "", later: true };
     expect(problems(p, d, ctx).some((x) => x.includes("sentry-write"))).toBe(false);
+  });
+
+  it("puts the steps outside the workbench in the plan's description, the done ones ticked", () => {
+    const { p, d } = ready();
+    p.content.needs.manual = [{ text: "Create the\n\n# GitHub App", reason: "the agent\ncan't" }];
+    p.content.needs.outside = [{ text: "Add a DNS record", reason: "" }];
+    d.body = "Why we do it.\n\n";
+    d.ticked = ["outside:0"];
+    expect(problems(p, d, ctx)).toEqual([]);
+    expect(buildAccept(p, d).body).toBe("Why we do it.\n\n## Steps for you, outside the workbench\n\n"
+      + "Proposed by the planner. Tick them here as they're done.\n\n- [ ] Create the # GitHub App (the agent can't)\n- [x] Add a DNS record");
+    p.content.needs.manual = [];
+    p.content.needs.outside = [];
+    expect(buildAccept(p, d).body).toBe("Why we do it.");
   });
 
   it("never takes log-only mode from the planner, and asks the user to confirm it", () => {
@@ -291,5 +305,23 @@ describe("mock store", () => {
     expect(s.workbenches.find((w) => w.name === d.workbench.name)).toBeTruthy();
     expect(slug(p.content.title)).toBe(d.workbench.name);
     void applyDecision;
+  });
+});
+
+describe("answering open questions", () => {
+  const qs = ["Which\n  region?", "Keep the old API?", "x".repeat(400)];
+  it("sends only answered questions, quoted short, and says the rest stay open", () => {
+    const text = answersFeedback(qs, { 0: " eu-west ", 2: "yes", 1: "  " });
+    expect(text).toContain("Q: Which region?\nA: eu-west");
+    expect(text).toContain(`Q: ${"x".repeat(299)}…\nA: yes`);
+    expect(text).not.toContain("old API");
+    expect(text).toContain("The other question is still open");
+  });
+  it("is empty without answers", () => {
+    expect(answersFeedback(qs, {})).toBe("");
+    expect(answersFeedback(qs, { 0: " " })).toBe("");
+  });
+  it("says nothing is left when everything is answered", () => {
+    expect(answersFeedback(["A?"], { 0: "a" })).not.toContain("still open");
   });
 });
