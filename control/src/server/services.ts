@@ -37,7 +37,7 @@ export interface DeployStatus {
   auto: { paused: boolean; checked?: string | null; waiting: string[] };
 }
 
-interface PsRow {
+export interface PsRow {
   Id?: string; Names?: string[]; State?: string; Status?: string; Image?: string; ImageID?: string;
   Labels?: Record<string, string> | null; Created?: number;
 }

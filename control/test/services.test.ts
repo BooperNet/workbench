@@ -4,12 +4,12 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { Exec } from "../src/server/exec.ts";
 import type { GitHub } from "../src/server/github.ts";
-import { groupContainers, serviceState, Services } from "../src/server/services.ts";
+import { groupContainers, serviceState, Services, type PsRow } from "../src/server/services.ts";
 
 const LIVE = "a".repeat(40), NEW = "b".repeat(40);
 const SELF = "5e1f00000000";
 
-const ps = [
+const ps: PsRow[] = [
   { Id: "h1", Names: ["hello_hello_1"], State: "running", Status: "Up 2 days", Image: "localhost/x", ImageID: "img-hello",
     Labels: { "com.docker.compose.project": "hello" } },
   { Id: SELF + "ffff", Names: ["control_workbench-control_1"], State: "running", Status: "Up (healthy)", Image: "localhost/wb", ImageID: "img-wb",
