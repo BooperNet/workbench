@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ProposalView } from "../src/server/planner";
 import { diffWords } from "../src/web/diff";
 import {
-  addIssue, buildAccept, changedFields, dependencyLoop, diffRevisions, draftFromProposal, dropIssue, groupByPhase, mergeIssue,
+  addIssue, answersFeedback, buildAccept, changedFields, dependencyLoop, diffRevisions, draftFromProposal, dropIssue, groupByPhase, mergeIssue,
   askedLogOnly, isWildcard, previousRevision, problems, proposedSetup, remember, resetField, setNeededHost, slug, specOfProposal, type DraftIssue,
 } from "../src/web/proposal";
 import { applyDecision, getState, initialState, inboxCount, openProposals, resetState, actions } from "../src/web/store";
@@ -305,5 +305,23 @@ describe("mock store", () => {
     expect(s.workbenches.find((w) => w.name === d.workbench.name)).toBeTruthy();
     expect(slug(p.content.title)).toBe(d.workbench.name);
     void applyDecision;
+  });
+});
+
+describe("answering open questions", () => {
+  const qs = ["Which\n  region?", "Keep the old API?", "x".repeat(400)];
+  it("sends only answered questions, quoted short, and says the rest stay open", () => {
+    const text = answersFeedback(qs, { 0: " eu-west ", 2: "yes", 1: "  " });
+    expect(text).toContain("Q: Which region?\nA: eu-west");
+    expect(text).toContain(`Q: ${"x".repeat(299)}…\nA: yes`);
+    expect(text).not.toContain("old API");
+    expect(text).toContain("The other question is still open");
+  });
+  it("is empty without answers", () => {
+    expect(answersFeedback(qs, {})).toBe("");
+    expect(answersFeedback(qs, { 0: " " })).toBe("");
+  });
+  it("says nothing is left when everything is answered", () => {
+    expect(answersFeedback(["A?"], { 0: "a" })).not.toContain("still open");
   });
 });

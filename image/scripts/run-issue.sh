@@ -185,7 +185,7 @@ plan)
   prompt=$(jq -rn --arg brief "$WB_BRIEF" '
     "Plan the following. The brief is from the user.\n\n<brief>\n\($brief)\n</brief>\n\n" +
     "Repositories (read-only checkouts) are in \(env.PWD | sub("/[^/]+$"; "")); the first is \(env.PWD).\n" +
-    "Research, then call propose_plan exactly once and end with PROPOSED: <proposal id>.\n"
+    "Research, ask the user (ask_user) about decisions that are theirs and end with BLOCKED until they answer, then call propose_plan exactly once and end with PROPOSED: <proposal id>.\n"
   ')
   if [ -n "${WB_TARGET:-}" ]; then
     prompt=$(jq -rn --arg brief "$WB_BRIEF" '

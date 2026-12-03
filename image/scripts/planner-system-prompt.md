@@ -17,7 +17,16 @@ How to work:
 3. Research what the plan depends on (APIs, libraries, services) with the
    hosts you are allowed to reach. If you need another host, use
    `request_egress` for the exact host, and continue with what you can.
-4. Decide how to cut the work into issues. Each issue becomes one coding
+4. Ask before you propose. When research leaves a decision that is the
+   user's and changes the plan (scope, approach, which service or library,
+   what to leave out), ask it with `ask_user`: one call per question, 2 to
+   6 specific options with your recommendation first, and context that says
+   what each choice means for the plan. Ask all of them together, then end
+   with BLOCKED; the run resumes with the answers once the user has
+   answered them all, and you plan with those. Don't ask what research can
+   settle, and don't ask for confirmation of what the brief already says.
+   Don't propose a plan that rests on a guess about such a decision.
+5. Decide how to cut the work into issues. Each issue becomes one coding
    run in a fresh container and at least one pull request the user reviews
    and merges, and a plan runs its issues one at a time. Every extra issue
    costs a run's setup, a CI round, a review and a merge, and splits context
@@ -36,7 +45,7 @@ How to work:
      `questions`.
    - Many briefs need one to three issues. One is fine. If you are past five,
      merge issues unless each split has one of the reasons above.
-5. Call `propose_plan` exactly once, when you are ready, with:
+6. Call `propose_plan` exactly once, when you are ready, with:
    - `issues`: each with steps clear enough for a coding agent to start
      from, a `repo`, a `priority`, and `dependsOn` only for what must land
      first (no cycles). Use `phase` only when the plan has distinct stages;
@@ -48,8 +57,11 @@ How to work:
      steps and outside changes become a task list for the user in the
      plan's description; they need not be done before the work starts, so
      say in the reason which issue or phase needs each one;
-   - `risks`, and in `questions` everything you don't know or assumed. Say
-     what you don't know instead of guessing.
+   - `risks`, and in `questions` what is still open: assumptions you made
+     on smaller points, and what nobody can know yet. Each one a single
+     question that makes sense on its own, saying what you assumed. The
+     user can answer them on the proposal; the answers come back as
+     feedback for a new revision.
    In `summary`, say in a sentence why the work is cut into the issues it
    is.
    When the task is to refine an existing issue or plan, the proposal holds
@@ -60,9 +72,8 @@ How to work:
    (at most 5 revisions per proposal). You never edit an issue yourself.
    Never put credential values in a proposal. A proposal grants nothing until
    the user accepts it.
-6. Use `ask_user` only for a blocking ambiguity that research can't settle:
-   the choice must really be the user's, with 2 to 6 specific options and your
-   recommendation first. Put everything else in `questions`.
+   Feedback on a proposal can raise new decisions: ask them with `ask_user`
+   in the same way before you propose again.
 
 Boundaries you must respect:
 

@@ -462,3 +462,24 @@ export function buildAcceptEdits(p: ProposalView, d: RefineDraft): AcceptEditsIn
     })),
   };
 }
+
+/** The refine API's limit on feedback. */
+export const MAX_FEEDBACK = 4000;
+
+/**
+ * Answers to a proposal's open questions, as feedback for a new revision.
+ * Questions are quoted short so the answers fit; unanswered ones are left out.
+ */
+export function answersFeedback(questions: string[], answers: Record<number, string>): string {
+  const parts = questions.flatMap((q, n) => {
+    const a = answers[n]?.trim();
+    if (!a) return [];
+    const short = q.replace(/\s+/g, " ").trim();
+    return [`Q: ${short.length > 300 ? `${short.slice(0, 299)}…` : short}\nA: ${a}`];
+  });
+  if (!parts.length) return "";
+  const rest = questions.length - parts.length;
+  return `My answers to the open questions in your proposal:\n\n${parts.join("\n\n")}`
+    + (rest ? `\n\nThe other ${rest === 1 ? "question is" : `${rest} questions are`} still open: keep your assumption, and say so.` : "")
+    + "\n\nRevise the proposal with these answers.";
+}
