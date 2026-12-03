@@ -10,6 +10,7 @@ import { NewPlan, PlanSettings } from "./screens/PlanEdit";
 import { AskPlanner, ProposalReview } from "./screens/Proposals";
 import { PlanDetail, PlanList, Unplanned } from "./screens/Plans";
 import { RunDetail } from "./screens/RunDetail";
+import { Services } from "./screens/Services";
 import { NewWorkbench, WorkbenchDetail, WorkbenchList } from "./screens/Workbenches";
 import { boot, disconnectGithub } from "./live";
 import { actions, inboxCount, isLive, resetState, useStore } from "./store";
@@ -18,6 +19,7 @@ const NAV = [
   { key: "inbox", label: "Inbox", icon: "inbox", to: { name: "inbox" } },
   { key: "workbenches", label: "Workbenches", icon: "bench", to: { name: "workbenches" } },
   { key: "plans", label: "Plans", icon: "plan", to: { name: "plans" } },
+  { key: "services", label: "Services", icon: "server", to: { name: "services" } },
   { key: "access", label: "Access", icon: "shield", to: { name: "access", tab: "network" } },
   { key: "activity", label: "Activity", icon: "activity", to: { name: "activity", tab: "audit" } },
 ] as const satisfies readonly { key: string; label: string; icon: string; to: Route }[];
@@ -27,6 +29,7 @@ function section(r: Route): (typeof NAV)[number]["key"] {
     case "inbox": return "inbox";
     case "plans": case "plan": case "issue": case "unplanned": case "new-plan": case "plan-settings": case "ask-planner": case "proposal": return "plans";
     case "activity": return "activity";
+    case "services": return "services";
     case "access": case "credential": return "access";
     default: return "workbenches";
   }
@@ -48,6 +51,7 @@ function Screen({ route }: { route: Route }) {
     case "proposal": return <ProposalReview key={route.id} id={route.id} />;
     case "plan-settings": return <PlanSettings key={route.id} id={route.id} />;
     case "activity": return <Activity tab={route.tab} />;
+    case "services": return <Services />;
     case "console": return <LoginConsole key={route.wb} wb={route.wb} />;
     case "access": return <Access tab={route.tab} />;
     case "credential": return <CredentialDetail key={route.id} id={route.id} />;

@@ -147,6 +147,8 @@ const Bodies = {
   }).strict().refine((b) => !b.approve || !!b.expiry || b.option !== undefined || !!b.answer, "an approval needs an expiry"),
   notify: z.object({ action: z.enum(["on", "off", "new-topic", "test"]) }),
   closePr: z.object({ comment: z.string().max(4000).optional() }).strict(),
+  servicePower: z.object({ action: z.enum(["stop", "start", "restart"]) }),
+  propose: z.object({ commit: z.string().regex(/^[0-9a-f]{40}$/).optional() }),
   review: z.object({ kind: z.enum(["approve", "merge", "send-back"]), comment: z.string().max(4000).optional(),
     /** The commit the user looked at. Needed to approve or merge. */
     head: z.string().regex(/^[0-9a-f]{40}$/).optional() }),
@@ -244,6 +246,15 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
     await control.stopRun(params(req).wb!, params(req).id!);
     return { ok: true };
   });
+
+  // --- services -----------------------------------------------------------------
+  app.get("/api/services", async () => control.services.view());
+  app.post("/api/services/:id/power", async (req) => {
+    await control.services.act(params(req).id!, p(Bodies.servicePower, req.body).action);
+    return { ok: true };
+  });
+  app.post("/api/services/:id/propose", async (req) =>
+    control.services.propose(params(req).id!, p(Bodies.propose, req.body).commit));
 
   // --- agent requests -------------------------------------------------------------
   app.post("/api/workbenches/:wb/requests/:id/decision", async (req) =>
