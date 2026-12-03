@@ -669,6 +669,8 @@ def build_policy(cfg: dict, wb: dict) -> dict:
         "credentials": [{"name": n, "description": c.get("description", ""),
                          "scope": c.get("scope", ""), "hosts": c.get("hosts", []),
                          "delivery": c["delivery"]} for n, c in sorted(load_creds().items())],
+        # A planner's proposal may only use these: the repos the user picked.
+        "repos": list(wb.get("repos", [])),
         # So the gateway can refuse a request the user could never approve.
         "reserved_env": {"names": sorted(RESERVED_ENV | VAR_RESERVED),
                          "prefixes": [*RESERVED_PREFIXES, *VAR_PREFIXES],

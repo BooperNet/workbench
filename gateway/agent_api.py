@@ -404,6 +404,25 @@ class AgentApi:
         return self._request(agent, {"kind": "question", "question": question,
                                      "options": options}, context)
 
+    @staticmethod
+    def _check_repos(proposal: dict[str, Any], agent: dict[str, Any]) -> None:
+        """Issues and grants only in the planner's own repos: the ones the user picked."""
+        if "repos" not in agent:  # a policy from before this check
+            return
+        own = {r.lower() for r in agent.get("repos") or []}
+        used = [(f"issue {i['key']}", i["repo"]) for i in proposal["issues"]]
+        used += [(f"issue {i['key']} (replaces)", i["replaces"].split("#")[0])
+                 for i in proposal["issues"] if i.get("replaces")]
+        used += [("a workbench grant", g["repo"]) for g in proposal["workbench"]["grants"]]
+        for what, repo in used:
+            if repo.lower() not in own:
+                names = ", ".join(sorted(agent.get("repos") or [])) or "none"
+                raise ToolError(
+                    f"{what} is in {repo}, which isn't one of the repositories this plan can use "
+                    f"({names}); a coding workbench couldn't reach it. Put work there in "
+                    "needs.outside, as a step for the user, and say so in questions if the plan "
+                    "needs that repository.")
+
     def _proposal_issues(self, raw: Any) -> list[dict[str, Any]]:
         issues, keys, replaced = [], set(), set()
         for i, it in enumerate(_list(raw, "issues", MAX_ISSUES), 1):
@@ -535,6 +554,7 @@ class AgentApi:
             "questions": [clean(q, "question", MAX_REASON)
                           for q in _list(args.get("questions", []), "questions")],
         }
+        self._check_repos(proposal, agent)
         reject_secrets(proposal)
         if len(json.dumps(proposal, separators=(",", ":"))) > MAX_PROPOSAL:
             raise ToolError(f"the proposal is larger than {MAX_PROPOSAL // 1024} KB")

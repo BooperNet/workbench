@@ -1112,6 +1112,10 @@ class AgentRequests(unittest.TestCase):
             self.assertTrue(name in rules["names"] or name.startswith(tuple(rules["prefixes"]))
                             or name.endswith(tuple(rules["suffixes"])), name)
 
+    def test_policy_names_the_workbenchs_repos(self):
+        # propose_plan refuses issues and grants in other repos.
+        self.assertEqual(self.policy()["agent"]["repos"], wb.load_wb("t")["repos"])
+
     def test_variables_and_credentials_dont_share_names(self):
         wb.save_creds({"sentry": {"envVar": "SENTRY", "delivery": "injected",
                                   "hosts": ["sentry.io"]}})

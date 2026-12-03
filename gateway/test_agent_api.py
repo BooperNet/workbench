@@ -101,6 +101,23 @@ class ProposePlan(unittest.TestCase):
         with open(path) as f:
             return [json.loads(x) for x in f]
 
+    def test_only_the_planners_repos(self):
+        agent = {**AGENT, "repos": ["O/R", "o/docs"]}
+        self.assertIn("revision 1", self.propose(agent))  # case doesn't matter
+        grant = {"repo": "o/infra", "contents": "read"}
+        for what, kw in (("issue b is in o/infra", {"issues": [issue("a"), issue("b", repo="o/infra")]}),
+                         ("issue a (replaces) is in o/infra", {"issues": [issue("a", replaces="o/infra#3")]}),
+                         ("a workbench grant is in o/infra", {"workbench": {"grants": [grant]}})):
+            before = len(self.stored())
+            with self.assertRaises(ToolError) as cm:
+                self.propose(agent, **kw)
+            self.assertIn(what, str(cm.exception))
+            self.assertIn("needs.outside", str(cm.exception))
+            self.assertIn("O/R, o/docs", str(cm.exception))
+            self.assertEqual(len(self.stored()), before)
+        # Policies from before the check had no repos: nothing is refused.
+        self.assertIn("revision", self.propose(AGENT, issues=[issue("a", repo="o/infra")]))
+
     def test_valid_is_stored(self):
         self.assertIn("revision 1", self.propose())
         [e] = self.stored()

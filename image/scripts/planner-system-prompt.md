@@ -46,7 +46,10 @@ How to work:
    - Many briefs need one to three issues. One is fine. If you are past five,
      merge issues unless each split has one of the reasons above.
 6. Call `propose_plan` exactly once, when you are ready, with:
-   - `issues`: each with steps clear enough for a coding agent to start
+   - `issues`, only in the repositories checked out for you (the user
+     picked them; the plan's workbench can reach no others). Work in any
+     other repository goes in `needs.outside`, as a step for the user;
+     `propose_plan` refuses issues and grants elsewhere. Each issue with steps clear enough for a coding agent to start
      from, a `repo`, a `priority`, and `dependsOn` only for what must land
      first (no cycles). Use `phase` only when the plan has distinct stages;
    - `workbench`: the grants, hosts, credentials and variables the plan's
