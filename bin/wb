@@ -2348,8 +2348,9 @@ def cmd_test(args: argparse.Namespace) -> None:
                   *hardening(), "--memory", "256m", "--network", f"wb-{n}",
                   "--tmpfs", "/tmp:size=64m", "--tmpfs", "/home/agent:size=64m,U",
                   "-v", f"{wb_dir(n) / 'ca' / 'mitmproxy-ca-cert.pem'}:/etc/workbench/gateway-ca.pem:ro",
-                  *workbench_env(cfg, wb, "run"), WORKBENCH_IMAGE, "egress-test.sh",
-                  check=False, capture=False)
+                  *workbench_env(cfg, wb, "run"),
+                  *(["-e", f"WB_ROLE={wb['role']}"] if wb.get("role") in READ_ONLY_ROLES else []),
+                  WORKBENCH_IMAGE, "egress-test.sh", check=False, capture=False)
     sys.exit(proc.returncode)
 
 

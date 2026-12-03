@@ -9,7 +9,9 @@ injection (Phases 1-2), driven by the `wb` CLI and by the phone-first
 **control plane** in [`control/`](control/README.md) (Phase 3), which runs
 `wb` behind Cloudflare Access at `workbench.boopernet.dev`. Agents ask for
 missing access, and their runs resume after your decision (Phase 4). Plans
-run approved issues in order, within your Claude usage limits (Phase 5).
+run approved issues in order, within your Claude usage limits (Phase 5). A
+read-only **planner** agent turns a brief into a proposal you review and accept
+(see [Planner role](#use)).
 
 ```text
               wb-<name>  (internal network: no route out, no external DNS)
@@ -125,7 +127,8 @@ run approved issues in order, within your Claude usage limits (Phase 5).
   `logs/proposals.jsonl`; calling it again for the same run replaces the
   proposal and raises its revision. It is only data: nothing is granted until
   you accept it, and setup is never read from issue text. `wb proposals <name>`
-  lists them.
+  lists them. The planner workbench is read-only (see the planner role below),
+  and `wb test` tries a write from it, which must be refused.
 - **Agents know which credentials exist.** `list_credentials` shows every
   stored credential's name, description, scope, hosts and delivery, and whether
   it is attached and under which variable, so agents can ask for the right one

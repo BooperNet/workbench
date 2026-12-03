@@ -449,6 +449,12 @@ Below 900 px there's a bottom tab bar; above it, a sidebar.
   names are validated and can't shadow what the workbench sets itself
   (`GH_TOKEN`, proxy and CA variables). Approving a credential request
   attaches it with an expiry.
+- **The planner proposes, accept is the only way in.** The planner workbench
+  is read-only (read grants, gateway deny rules) and is never a plan's or an
+  issue's workbench. Its proposal is data shown as untrusted text, with no
+  HTML or links. It holds no credential values; `needs` are only a list of
+  things for you to do or add, and grant nothing. Nothing in setup changes
+  until you choose Create plan.
 - **Plans recommend, you decide.** A plan's `workbench` block (and an issue's
   additions) pre-fill the form; any change shows "Changed from plan" with a
   reset.
@@ -483,6 +489,34 @@ Below 900 px there's a bottom tab bar; above it, a sidebar.
   library; hash routing in `router.ts`.
 
 The pure parts of proposal review (draft, changed-from-plan, drop/merge, revision diff, checks before Create) are in `src/web/proposal.ts`, tested in `test/proposal.test.ts`.
+
+## Planner end-to-end check
+
+Run this by hand after changes to the planner, the scheduler or the gateway.
+Use a toy repo you own (with a few files and no secrets).
+
+1. `bin/wb build` and restart the control plane. In the app, open
+   **Plans → Ask the planner**, pick the toy repo, and write a brief such as
+   "Add a CONTRIBUTING.md and a CI workflow that runs tests". The planner
+   workbench is created (role planner, read grants only).
+2. `bin/wb test planner` passes, including "issue creation … refused" and
+   "contents write … refused".
+3. Follow the run log. It ends with `PROPOSED: <id>`; the proposal arrives in
+   the Inbox. A run that ends without a proposal shows as failed.
+4. Open the proposal. Check that summary, risks and questions are plain text,
+   and "What Create plan sets up" lists every issue, grant, host and
+   credential (none with a value). Edit one issue, and ask for changes; a new
+   revision appears with a diff.
+5. Create plan. The parent issue, sub-issues and Project exist on GitHub, and
+   the plan's workbench holds the setup. Nothing was created before this step.
+6. Approve the first issue (and the plan's others as you wish), then switch
+   the plan's scheduler on. Within a minute the first ready issue starts, in
+   the plan's workbench and not the planner's, using the approved text.
+7. Try linking the planner workbench to a plan: it is refused.
+8. Clean up: close the toy issues, remove the plan, `bin/wb destroy` any
+   workbench you made.
+
+Last run: see the pull request that added this section.
 
 ## Planner API
 
