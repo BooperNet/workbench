@@ -159,7 +159,14 @@ interface Saved {
    * is not merged yet). The issue is done, and in `merged`, with the last one.
    */
   mergedPrs?: Record<string, MergeDone[]>;
+  /**
+   * Issues finished by a run that said DONE and named no PR left to merge, by
+   * issue (lower case). Kept apart from `merged`: no PR or commit belongs to them.
+   */
+  finished?: Record<string, RunDone>;
 }
+
+export interface RunDone { at: string; attempt: string; runId: string }
 
 /** A run as recorded by wb: the thread's newest status and total output. */
 export interface RunInfo {
@@ -579,8 +586,11 @@ export class Plans {
     return this.mergedEntries().filter(([r, m]) => r === ref.toLowerCase() && m.attempt === attempt).map(([, m]) => m.pr);
   }
 
-  /** The issue is done: its run said so and merged, or all its PRs are. */
-  isMerged(ref: IssueRef): boolean { return Object.hasOwn(this.saved.merged ?? {}, ref.toLowerCase()); }
+  /** The issue is done: all its run's PRs are merged, or its run said DONE with none left. */
+  isMerged(ref: IssueRef): boolean {
+    const key = ref.toLowerCase();
+    return Object.hasOwn(this.saved.merged ?? {}, key) || Object.hasOwn(this.saved.finished ?? {}, key);
+  }
 
   /** As many runs as allowed are starting or going: nothing new may start or resume. */
   atCapacity(): boolean { return this.inProgress() >= this.saved.quota.maxRuns; }
@@ -625,6 +635,18 @@ export class Plans {
       } else {
         s.mergedPrs = { ...s.mergedPrs, [key]: [...(s.mergedPrs?.[key] ?? []).filter((m) => m.pr !== done.pr), entry] };
       }
+      delete r.merge;
+    });
+  }
+
+  /** Its run said DONE and has no PR left to merge: the issue is done. */
+  recordFinished(id: string, ref: IssueRef, attempt: string, runId: string): void {
+    this.updateQueue(id, (p, s) => {
+      const r = p.records[ref];
+      if (r?.attempt?.at !== attempt) throw new CommandError("the issue has been run again", 409);
+      const key = ref.toLowerCase();
+      s.finished = { ...s.finished, [key]: { at: this.iso(), attempt, runId } };
+      if (s.mergedPrs) delete s.mergedPrs[key];
       delete r.merge;
     });
   }
@@ -722,6 +744,7 @@ export class Plans {
         delete r.merge;
         if (s.merged && Object.hasOwn(s.merged, ref.toLowerCase())) delete s.merged[ref.toLowerCase()];
         if (s.mergedPrs && Object.hasOwn(s.mergedPrs, ref.toLowerCase())) delete s.mergedPrs[ref.toLowerCase()];
+        if (s.finished && Object.hasOwn(s.finished, ref.toLowerCase())) delete s.finished[ref.toLowerCase()];
       });
       try {
         const run = await this.deps.start({
@@ -882,6 +905,7 @@ function parseSaved(text: string): Saved {
     || (s.past !== undefined && (typeof s.past !== "object" || s.past === null))
     || (s.merged !== undefined && (typeof s.merged !== "object" || s.merged === null))
     || (s.mergedPrs !== undefined && (typeof s.mergedPrs !== "object" || s.mergedPrs === null))
+    || (s.finished !== undefined && (typeof s.finished !== "object" || s.finished === null))
     || (s.proposals !== undefined && (typeof s.proposals !== "object" || s.proposals === null))) {
     throw new Error("plans.json can't be read. Fix or restore it: starting without it could run issues again.");
   }

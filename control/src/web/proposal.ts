@@ -2,7 +2,7 @@
 // from plan" per setup field, dropping and merging issues, the diff against the
 // previous revision, and the checks before Create plan.
 import type { WorkbenchSpec } from "../shared/types";
-import type { AcceptInput, ProposalView } from "../server/planner";
+import type { AcceptEditsInput, AcceptInput, ProposalView } from "../server/planner";
 import type { ProposalContent } from "../server/state";
 import { validHost, withinPattern } from "./format";
 
@@ -368,4 +368,79 @@ export function remember(history: ProposalHistory, views: ProposalView[]): Propo
 /** The revision before this one, if the page has seen it. */
 export function previousRevision(history: ProposalHistory, p: ProposalView): ProposalView | undefined {
   return [...(history[p.run] ?? [])].reverse().find((x) => x.revision < p.revision);
+}
+
+// --- Refinements: edits to existing issues, and new ones ------------------------
+
+/** An edit to an existing issue, as the user will apply it. */
+export interface EditDraft {
+  ref: string; include: boolean; title: string; body: string; priority: Priority;
+  /** Issue refs, or keys of new issues in this proposal. */
+  blockedBy: string[];
+  /** The approved version the planner was shown. */
+  base: { title: string; body: string; blockedBy: string[]; hash: string };
+}
+export interface NewDraft { key: string; include: boolean; title: string; body: string; repo: string; priority: Priority; dependsOn: string[] }
+export interface RefineDraft { edits: EditDraft[]; creates: NewDraft[] }
+
+/**
+ * A proposal issue's dependencies, as refs where they are existing issues: an
+ * edit's key becomes the ref it replaces. New issues' keys stay keys.
+ */
+function depsOf(p: ProposalView, deps: string[]): string[] {
+  const byKey = new Map(p.content.issues.map((i) => [i.key, i]));
+  return [...new Set(deps.map((d) => byKey.get(d)?.replaces ?? d))];
+}
+
+/** Undefined when the proposal isn't a refinement. */
+export function refineDraft(p: ProposalView): RefineDraft | undefined {
+  const t = p.target;
+  if (!t) return undefined;
+  const edits: EditDraft[] = [];
+  const creates: NewDraft[] = [];
+  const base = new Map(Object.entries(t.base).map(([r, b]) => [r.toLowerCase(), [r, b] as const]));
+  for (const i of p.content.issues) {
+    const hit = i.replaces ? base.get(i.replaces.toLowerCase()) : undefined;
+    if (hit) {
+      const [ref, b] = hit;
+      edits.push({ ref, include: true, title: i.title, body: i.body, priority: i.priority, blockedBy: depsOf(p, i.dependsOn), base: b });
+    } else if (!i.replaces) {
+      creates.push({ key: i.key, include: true, title: i.title, body: i.body, repo: i.repo, priority: i.priority, dependsOn: depsOf(p, i.dependsOn) });
+    }
+    // An edit to an issue the run wasn't shown can't be applied: refineIgnored lists it.
+  }
+  return { edits, creates };
+}
+
+/** Edits the proposal makes to issues the planner wasn't shown. They are left out. */
+export const refineIgnored = (p: ProposalView): string[] => !p.target ? [] : p.content.issues
+  .filter((i) => i.replaces && !Object.keys(p.target!.base).some((r) => r.toLowerCase() === i.replaces!.toLowerCase()))
+  .map((i) => i.replaces!);
+
+/** What to fix before the changes can be applied. */
+export function refineProblems(d: RefineDraft): string[] {
+  const out: string[] = [];
+  const edits = d.edits.filter((e) => e.include);
+  const creates = d.creates.filter((c) => c.include);
+  if (!edits.length && !creates.length) out.push("Pick at least one change to apply.");
+  for (const e of edits) if (!e.title.trim()) out.push(`Give ${e.ref} a title.`);
+  for (const c of creates) if (!c.title.trim()) out.push(`Give the new issue ${c.key} a title.`);
+  const dropped = new Set(d.creates.filter((c) => !c.include).map((c) => c.key));
+  for (const x of [...edits.map((e) => ({ name: e.ref, deps: e.blockedBy })), ...creates.map((c) => ({ name: c.title || c.key, deps: c.dependsOn }))]) {
+    const gone = x.deps.filter((k) => dropped.has(k));
+    if (gone.length) out.push(`${x.name} depends on a new issue you left out (${gone.join(", ")}).`);
+  }
+  return out;
+}
+
+export function buildAcceptEdits(p: ProposalView, d: RefineDraft): AcceptEditsInput {
+  return {
+    revision: p.revision, hash: p.hash,
+    edits: d.edits.filter((e) => e.include).map((e) => ({
+      ref: e.ref, hash: e.base.hash, title: e.title.trim(), body: e.body, blockedBy: e.blockedBy, priority: e.priority,
+    })),
+    creates: d.creates.filter((c) => c.include).map((c) => ({
+      key: c.key, title: c.title.trim(), body: c.body, repo: c.repo, priority: c.priority, dependsOn: c.dependsOn,
+    })),
+  };
 }

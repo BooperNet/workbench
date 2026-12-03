@@ -229,13 +229,70 @@ describe("merging", () => {
 
   it("never follows a link to another repository, or a run without a PR", async () => {
     for (const over of [{ pr: "https://github.com/O/other/pull/7" }, { pr: "https://github.com/O/r/pull/7/files" }, { pr: "https://evil.example/O/r/pull/7" },
-      { pr: undefined }, { status: "done" as const }]) {
+      { pr: undefined }, { status: "done" as const, pr: "https://github.com/O/other/pull/7" }]) {
       const s = await review();
       Object.assign(s.w.runs[0]!, over);
       await s.round();
       expect(s.w.merges, JSON.stringify(over)).toEqual([]);
       expect(s.state()?.needsUser).toBe(true);
     }
+  });
+
+  it("finishes the issue when its run says DONE without a PR", async () => {
+    const s = await review();
+    Object.assign(s.w.runs[0]!, { status: "done", pr: undefined, prs: undefined });
+    await s.round();
+    expect(s.w.merges).toEqual([]);
+    expect(s.status().state).toBe("done");
+    expect(s.status(2).state).toBe("ready");
+    expect(s.w.audit).toEqual([`merge bot: finished issue ${A}`]);
+    s.restart();
+    expect(s.status().state).toBe("done"); // from disk
+  });
+
+  it("doesn't finish a DONE run when the issue changed, the plan is paused, or the repo isn't merged automatically", async () => {
+    for (const change of ["issue", "paused", "repo"] as const) {
+      const s = await review();
+      Object.assign(s.w.runs[0]!, { status: "done", pr: undefined, prs: undefined });
+      if (change === "issue") s.w.issues[0]!.body = "changed";
+      if (change === "paused") s.plans.setScheduler(s.id, "paused");
+      if (change === "repo") s.w.config = { ...s.w.config!, repos: {} };
+      await s.plans.readQueue(s.id);
+      await s.round();
+      expect(s.plans.isMerged(A), change).toBe(false);
+    }
+  });
+
+  it("merges the PRs of a run that ended with DONE, and finishes with the last", async () => {
+    const s = await review();
+    Object.assign(s.w.runs[0]!, { status: "done", prs: ["https://github.com/O/r/pull/7", "https://github.com/O/r/pull/8"] });
+    s.w.pulls[8] = pull(8, { branch: "wb/issue-1-b" });
+    await s.round();
+    expect(s.status().state).not.toBe("done");
+    await s.round();
+    expect(s.w.merges).toEqual([`7 ${HEAD}`, `8 ${HEAD}`]);
+    expect(s.status().state).toBe("done");
+  });
+
+  it("finishes a DONE run whose PRs were all merged in earlier rounds", async () => {
+    const s = await review();
+    Object.assign(s.w.runs[0]!, { prs: ["https://github.com/O/r/pull/7", "https://github.com/O/r/pull/8"] });
+    s.w.pulls[8] = pull(8, { branch: "wb/issue-1-b" });
+    await s.round(); // 7 merged, 8 left
+    Object.assign(s.w.runs[0]!, { prs: ["https://github.com/O/r/pull/7"], pr: "https://github.com/O/r/pull/7", status: "done" });
+    await s.round();
+    expect(s.w.merges).toEqual([`7 ${HEAD}`]);
+    expect(s.status().state).toBe("done");
+    expect(s.w.audit.at(-1)).toBe(`merge bot: finished issue ${A}`);
+  });
+
+  it("starts over when an issue finished by DONE is run again", async () => {
+    const s = await review();
+    Object.assign(s.w.runs[0]!, { status: "done", pr: undefined, prs: undefined });
+    await s.round();
+    expect(s.plans.isMerged(A)).toBe(true);
+    await s.plans.runNow(s.id, A);
+    expect(s.plans.isMerged(A)).toBe(false);
   });
 
   it("uses one PR for one issue only", async () => {
