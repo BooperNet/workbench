@@ -357,6 +357,7 @@ export class StateReader {
       allow,
       additions,
       logOnly: !!w.log_only,
+      ...(w.model ? { model: w.model } : {}),
       gateway,
       memoryMb: w.mode === "rc" ? 1536 : runMemoryMb,
       created: w.created ?? "",

@@ -20,6 +20,7 @@ import { PlanOps, type Actor, type PlanView, type StandaloneView, type Unplanned
 import { Planner, PROPOSAL_RE, type AcceptEditsInput, type AcceptInput, type ProposalView } from "./planner.ts";
 import { Plans, type RunInfo, type StartInput } from "./plans.ts";
 import type { Reading } from "./schedule.ts";
+import { MODEL_RE } from "../shared/types.ts";
 import { LABEL, NAME_RE, REQUEST_RE, RUN_RE, StateReader, gatewayEvents, parseContainers, parseStream, readAudit, readJson, threadRun, toRun, type Container } from "./state.ts";
 
 export { NAME_RE, RUN_RE };
@@ -582,12 +583,14 @@ export class Control {
 
   // --- workbenches ----------------------------------------------------------
 
-  async createWorkbench(input: { name: string; spec: WorkbenchSpec; role?: "planner" | "job"; startIssue?: { repo: string; number: number }; startPrompt?: string }): Promise<Workbench> {
+  async createWorkbench(input: { name: string; spec: WorkbenchSpec; role?: "planner" | "job"; model?: string; startIssue?: { repo: string; number: number }; startPrompt?: string }): Promise<Workbench> {
     const { name, spec } = input;
     if (!NAME_RE.test(name)) throw new CommandError("name: lower-case letters, digits and dashes, max 20");
+    const model = checkModel(input.model);
     await this.checkRepos(spec.grants.map((g) => g.repo));
-    await this.locks.run(`wb:${name}`, () => this.wb(["create", name, "--mode", "run", ...(input.role ? ["--role", input.role] : []), "--spec", "-", "--json"], JSON.stringify(spec)));
-    this.audit("created workbench", name, describeSpec(spec));
+    await this.locks.run(`wb:${name}`, () => this.wb(["create", name, "--mode", "run", ...(input.role ? ["--role", input.role] : []),
+      ...(model ? [`--model=${model}`] : []), "--spec", "-", "--json"], JSON.stringify(spec)));
+    this.audit("created workbench", name, [describeSpec(spec), model && `model ${model}`].filter(Boolean).join(", "));
     if (input.startIssue || input.startPrompt) {
       await this.startRun(name, { repo: input.startIssue?.repo, issue: input.startIssue?.number, prompt: input.startPrompt });
     }
@@ -625,6 +628,34 @@ export class Control {
     this.audit(on ? "started workbench" : "stopped workbench", name);
   }
 
+  /** For the next runs; a run that is going keeps its model. Undefined: Claude Code's default. */
+  async setModel(name: string, model: string | undefined): Promise<void> {
+    this.getWorkbench(name, []);
+    const m = checkModel(model);
+    await this.locks.run(`wb:${name}`, () => this.wb(["model", name, m ?? "default", "--json"]));
+    this.audit("changed model", name, m ?? "Claude Code's default");
+  }
+
+  /**
+   * Close a plan and its open issues on GitHub ("completed" or, to delete it,
+   * "not_planned"), forget it, and destroy its workbench if asked.
+   */
+  async closePlan(email: string, id: string, reason: "completed" | "not_planned" | "forget", destroyWorkbench: boolean): Promise<{ message: string }> {
+    const { workbench, closed } = await this.ops.closePlan(email, id, reason);
+    const what = reason === "forget" ? "Plan removed; nothing changed on GitHub"
+      : `${reason === "completed" ? "Plan completed" : "Plan deleted"}: closed ${closed} issue${closed === 1 ? "" : "s"}`;
+    if (!destroyWorkbench || !workbench) return { message: what };
+    try {
+      // A run started by hand, or for a standalone issue, would be cut off.
+      const busy = (await this.containers()).some((c) => c.workbench === workbench && c.state === "running" && c.name.startsWith(`wb-${workbench}-run-`));
+      if (busy) throw new CommandError(`${workbench} has a run going`, 409);
+      await this.destroy(workbench);
+    } catch (e) {
+      throw new CommandError(`${what}, but ${workbench} wasn't destroyed: ${(e as Error).message}. Destroy it from its settings.`, 424);
+    }
+    return { message: `${what} and destroyed ${workbench}` };
+  }
+
   async setLogOnly(name: string, logOnly: boolean): Promise<void> {
     this.getWorkbench(name, []);
     await this.locks.run(`wb:${name}`, () => this.wb(["policy", name, logOnly ? "log" : "enforce"]));
@@ -641,14 +672,15 @@ export class Control {
   }
 
   /** A run on an issue, from a prompt, or both (the prompt then adds to the issue). */
-  async startRun(name: string, t: { repo?: string; issue?: number; prompt?: string }): Promise<Run> {
+  async startRun(name: string, t: { repo?: string; issue?: number; prompt?: string; model?: string }): Promise<Run> {
     const w = this.getWorkbench(name, await this.containers());
     if (w.mode !== "headless") throw new CommandError("runs need a headless workbench");
     if (w.role === "planner") throw new CommandError("a planner takes a brief: start it from the planner page");
     if (w.role === "job") throw new CommandError("a job workbench only runs its job");
     const prompt = t.prompt?.trim() ?? "";
     if (prompt.length > 8000) throw new CommandError("the prompt is longer than 8000 characters");
-    const args = ["run", name, "--by", "user", "--json"];
+    const model = checkModel(t.model);
+    const args = ["run", name, "--by", "user", "--json", ...(model ? [`--model=${model}`] : [])];
     let title: string | undefined;
     if (t.issue !== undefined) {
       const repo = t.repo ?? "";
@@ -667,7 +699,7 @@ export class Control {
     if (prompt) args.push("--prompt-stdin");
     const raw = await this.locks.run(`wb:${name}`, () => this.wbJson<{ id: string }>(args, prompt || undefined));
     const target = t.issue !== undefined ? `${(t.repo ?? "").split("/")[1]}#${t.issue}` : "prompt";
-    this.audit("started run", `${name} · ${target}`, [title, prompt && `prompt: ${prompt.slice(0, 300)}`].filter(Boolean).join(" · ") || undefined);
+    this.audit("started run", `${name} · ${target}`, [title, model && `model ${model}`, prompt && `prompt: ${prompt.slice(0, 300)}`].filter(Boolean).join(" · ") || undefined);
     return this.findRun(name, raw.id);
   }
 
@@ -1031,6 +1063,20 @@ export class Control {
     throw new CommandError(`${target} ${why}, so your approval was withdrawn. Look at it again.`, 409);
   }
 
+  /** Close without merging, as the user. The issue and its run stay as they are. */
+  async closePr(email: string, repo: string, number: number, comment?: string): Promise<string> {
+    if (!REPO_RE.test(repo) || !Number.isInteger(number)) throw new CommandError("bad pull request");
+    const managed = (await this.github.repos()).some((r) => r.repo.toLowerCase() === repo.toLowerCase());
+    if (!managed) throw new CommandError(`${repo} is not a managed repository`, 403);
+    const target = `${repo.split("/")[1]}#${number}`;
+    const pull = await this.github.pullInfo(repo, number);
+    if (!pull.open) throw new CommandError(`${target} is already closed`, 409);
+    const text = comment?.trim() || undefined;
+    await this.github.closePull(email, repo, number, text);
+    this.audit("closed PR", target, text?.slice(0, 300), "you (GitHub)");
+    return `Closed ${target}`;
+  }
+
   async reviewPr(email: string, repo: string, number: number, kind: "approve" | "merge" | "send-back", head?: string, comment?: string): Promise<string> {
     if (!REPO_RE.test(repo) || !Number.isInteger(number)) throw new CommandError("bad pull request");
     const managed = (await this.github.repos()).some((r) => r.repo.toLowerCase() === repo.toLowerCase());
@@ -1073,6 +1119,13 @@ export class Control {
     }
     return `Requested changes on ${target}`;
   }
+}
+
+function checkModel(model: string | undefined): string | undefined {
+  const m = model?.trim();
+  if (!m || m === "default") return undefined;
+  if (!MODEL_RE.test(m)) throw new CommandError("model: a Claude model ID or alias, like claude-sonnet-5-5 or opus");
+  return m;
 }
 
 /** Every part of a setup, so applying it leaves nothing of the old one. */

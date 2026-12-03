@@ -12,6 +12,7 @@ export function PrCard({ pr }: { pr: PullRequest }) {
   const needsGithub = !!live && !live.me.github;
   const own = !!live?.me.github && live.me.github.toLowerCase() === pr.author.toLowerCase();
   const [sendBack, setSendBack] = useState(false);
+  const [closing, setClosing] = useState(false);
   const [comment, setComment] = useState("");
   // The commit whose diff was opened, to say when the PR has changed since.
   const [seen, setSeen] = useState<string>();
@@ -61,6 +62,14 @@ export function PrCard({ pr }: { pr: PullRequest }) {
             placeholder="Posted as a review comment, then the agent resumes its session." />
         </label>
       )}
+      {closing && (
+        <label className="field">
+          <span>Why close it? (optional)</span>
+          <textarea rows={2} value={comment} onChange={(e) => setComment(e.target.value)}
+            placeholder="Posted as a comment before it's closed." />
+          <small className="muted">Closes it without merging, as you. The branch and the issue stay; reopen it on GitHub if needed.</small>
+        </label>
+      )}
       {needsGithub ? (
         <div className="actions">
           {diff}
@@ -69,7 +78,14 @@ export function PrCard({ pr }: { pr: PullRequest }) {
             : <span className="small muted">GitHub sign-in isn't configured on the server.</span>}
         </div>
       ) : (
+      closing ? (
       <div className="actions">
+        <button className="btn" onClick={() => { setClosing(false); setComment(""); }}>Cancel</button>
+        <button className="btn danger" onClick={() => actions.closePr(pr.repo, pr.number, comment.trim() || undefined)}>Close PR</button>
+      </div>
+      ) : (
+      <div className="actions">
+        {!sendBack && <button className="btn danger" onClick={() => setClosing(true)}>Close…</button>}
         {diff}
         {pr.workbench && (sendBack
           ? <button className="btn" disabled={!comment.trim()}
@@ -89,7 +105,7 @@ export function PrCard({ pr }: { pr: PullRequest }) {
           </button>
         )}
       </div>
-      )}
+      ))}
       <p className="fine">{bot && !manual ? `Approves ${pr.head.slice(0, 7)} as you. The merge bot merges it.`
         : bot ? "This merges it as you, instead of the merge bot. Issues that depend on it wait until its issue is closed as completed by you." : own ? "Your own PR: GitHub doesn't allow approving it, so this merges it as you." : "Approves and merges as you through GitHub, never as the bot."}</p>
     </Card>

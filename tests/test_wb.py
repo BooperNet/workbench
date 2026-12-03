@@ -543,6 +543,36 @@ class RunArgs(unittest.TestCase):
         with self.assertRaises(wb.WbError):
             self.run_wb("--prompt-stdin", stdin="x" * (wb.MAX_PROMPT + 1))
 
+    def test_model_for_one_run(self):
+        _, meta, _ = self.run_wb("--issue", "#4", "--model", "claude-opus-5-5")
+        self.assertEqual(meta["requested_model"], "claude-opus-5-5")
+        _, meta, _ = self.run_wb("--issue", "#4")
+        self.assertNotIn("requested_model", meta)
+        for bad in ("--help", "a b", "x;id", "-m", "x" * 81):
+            with self.assertRaises(wb.WbError, msg=bad):
+                self.run_wb("--issue", "#4", "--model", bad)
+
+
+class Models(unittest.TestCase):
+    def test_names(self):
+        for ok in ("opus", "claude-sonnet-5-5", "claude-opus-5-5[1m]", "us.anthropic.claude-haiku-5-5"):
+            self.assertEqual(wb.validate_model(ok), ok)
+        for default in (None, "", "default"):
+            self.assertIsNone(wb.validate_model(default))
+        for bad in ("-x", "a b", "a\nb", "$(id)", 5):
+            with self.assertRaises(wb.WbError, msg=repr(bad)):
+                wb.validate_model(bad)
+
+    def test_set_and_clear(self):
+        saved = {}
+        with mock.patch.object(wb, "load_wb", lambda name: {"name": name, "model": saved.get("model")}), \
+             mock.patch.object(wb, "save_wb", lambda w: saved.update(w)), redirect_stdout(io.StringIO()) as out:
+            wb.cmd_model(SimpleNamespace(name="t", model="claude-haiku-5-5", json=True))
+            self.assertEqual(saved["model"], "claude-haiku-5-5")
+            wb.cmd_model(SimpleNamespace(name="t", model="default", json=True))
+            self.assertIsNone(saved["model"])
+        self.assertEqual(json.loads(out.getvalue().splitlines()[-1]), {"model": None})
+
 
 def wb_args(*argv):
     import argparse

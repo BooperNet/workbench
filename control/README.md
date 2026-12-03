@@ -95,6 +95,17 @@ won't start: without it, issues could run again.
   PR (the usual case) it is done when that PR is merged. A run that ends with
   DONE is done too, once the bot has merged every PR it named (right away if
   it named none). Until all its PRs are merged, the issue isn't done.
+- **Complete** (on the plan, or in its settings) closes the plan's open
+  issues and its parent issue as completed, as you, and removes the plan.
+  **Delete** does the same as not planned; issues already done stay
+  completed. Both pause the plan first, are refused while one of its runs is
+  going, and ask whether to keep or destroy its workbench. If an issue can't
+  be closed, the plan stays, paused, so you can try again. A plan whose
+  issues GitHub can't read can still be removed without changing GitHub.
+- **Model**: a headless workbench's runs use its model (Claude Code's default
+  unless you pick one, when you create it or in its settings). A run you start
+  by hand can use another, and keeps it when resumed. `wb model NAME MODEL`
+  sets it from the command line.
 - **The scheduler** starts the first ready issue across plans and standalone
   issues (priority, then plan order, then place), with the approved title and
   body on stdin. A workbench runs one issue at a time, so a plan's issues run
@@ -171,6 +182,9 @@ hash) when you press the button:
 
 Opening the diff doesn't show that it was read. Approvals made on GitHub don't
 get these extra checks.
+
+**Close…** closes a PR without merging it, as you, after an optional comment.
+Its branch, issue and run stay as they are.
 
 **Remove from plan…** (on the issue's page) takes an issue out of a plan. It
 clears its approval first, then removes it from the Project and unlinks it from

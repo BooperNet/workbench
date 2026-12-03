@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import type { Plan, Workbench, WorkbenchSpec } from "../../shared/types";
 import { MarkdownEditor } from "../components/Markdown";
 import { SetupEditor } from "../components/SetupEditor";
-import { Card, Empty, Icon, Section, Segmented } from "../components/ui";
+import { ClosePlanForm } from "../components/ClosePlanForm";
+import { Card, Empty, Icon, Section, Segmented, Sheet } from "../components/ui";
 import { shortRepo } from "../format";
 import { sameSpec, summary, tokenGroups } from "../grants";
 import { go, href } from "../router";
@@ -148,7 +149,7 @@ function PlanSettingsForm({ plan }: { plan: Plan }) {
   const [base, setBase] = useState({ title: plan.title, body: plan.body, hash: plan.hash });
   const stale = plan.hash !== base.hash;
   const live = isLive();
-  const [confirm, setConfirm] = useState(false);
+  const [closing, setClosing] = useState<"completed" | "not_planned">();
   const saved = plan.recommended ?? EMPTY;
   const [spec, setSpecState] = useState<WorkbenchSpec>({ logOnly: false, ...saved });
   const setSpec = (f: (s: WorkbenchSpec) => WorkbenchSpec) => setSpecState(f);
@@ -226,20 +227,16 @@ function PlanSettingsForm({ plan }: { plan: Plan }) {
         </div>
       </Section>
 
-      <Section title="Remove">
-        <p className="muted small">Removes the plan from the control panel. Its issues and Project on GitHub stay as they are, linked workbenches keep their setup, and issues that have already run won't run again by themselves.</p>
+      <Section title="Finish">
+        <p className="muted small">Complete closes the plan and its open issues on GitHub as completed. Delete closes them as not planned; issues already done stay completed. Both remove the plan from the control panel, and ask whether to keep its workbench. The Project stays.</p>
         <div className="actions">
-          {confirm ? (
-            <>
-              <button type="button" className="btn" onClick={() => setConfirm(false)}>Cancel</button>
-              <button type="button" className="btn danger" onClick={async () => {
-                if (await actions.removePlan(plan.id)) go({ name: "plans" });
-                else setConfirm(false);
-              }}>Yes, remove this plan</button>
-            </>
-          ) : <button type="button" className="btn danger" onClick={() => setConfirm(true)}>Remove plan…</button>}
+          <button type="button" className="btn danger" onClick={() => setClosing("not_planned")}>Delete plan…</button>
+          <button type="button" className="btn primary" onClick={() => setClosing("completed")}><Icon name="check" size={15} /> Complete plan…</button>
         </div>
       </Section>
+      <Sheet open={!!closing} title={closing === "completed" ? "Complete this plan?" : "Delete this plan?"} onClose={() => setClosing(undefined)}>
+        {closing && <ClosePlanForm plan={plan} reason={closing} onCancel={() => setClosing(undefined)} onDone={() => go({ name: "plans" })} />}
+      </Sheet>
     </div>
   );
 }

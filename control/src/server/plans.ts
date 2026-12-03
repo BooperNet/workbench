@@ -376,7 +376,7 @@ export class Plans {
   removeSingle(id: string): void {
     this.sync();
     const q = this.single(id);
-    this.checkIdle(q);
+    this.checkIdleQueue(q);
     this.update((s) => {
       keepAttempts(s, q);
       s.standalone = (s.standalone ?? []).filter((x) => x.id !== id);
@@ -457,7 +457,7 @@ export class Plans {
     this.updatePlan(id, (p) => { p.setup = structuredClone(setup); });
   }
 
-  private checkIdle(q: Queue, ref?: IssueRef): void {
+  private checkIdleQueue(q: Queue, ref?: IssueRef): void {
     for (const [r, x] of Object.entries(q.records)) {
       if (ref !== undefined && r !== ref) continue;
       if (this.starting.has(`${q.id} ${r}`) || ["starting", "running", "blocked"].includes(x.attempt?.outcome ?? "")) {
@@ -468,10 +468,16 @@ export class Plans {
     }
   }
 
+  /** Refused while any of the queue's runs is starting, going or waiting for the user. */
+  checkIdle(id: string): void {
+    this.sync();
+    this.checkIdleQueue(this.queue(id));
+  }
+
   /** Refused while the issue's run is starting, going or waiting for the user. */
   checkNotRunning(id: string, ref: IssueRef): void {
     this.sync();
-    this.checkIdle(this.queue(id), ref);
+    this.checkIdleQueue(this.queue(id), ref);
   }
 
   /**
@@ -481,7 +487,7 @@ export class Plans {
   forget(id: string, ref: IssueRef): void {
     this.sync();
     const q = this.get(id);
-    this.checkIdle(q, ref);
+    this.checkIdleQueue(q, ref);
     const r = q.records[ref];
     if (!r) return;
     this.update((s) => {

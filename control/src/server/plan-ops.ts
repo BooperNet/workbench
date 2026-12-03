@@ -320,13 +320,56 @@ export class PlanOps {
     this.d.audit("unlinked workbench from plan", `${workbench} from ${this.title(id)}`);
   }
 
-  /** The workbench keeps its setup. GitHub isn't changed. */
-  removePlan(id: string): void {
-    const title = this.title(id);
-    const { workbench, parent } = this.d.plans.get(id);
+  /**
+   * Close the plan on GitHub as the user, then forget it. "completed": the
+   * plan is done, and so are its open issues. "not_planned": it is deleted,
+   * and its open issues close as not planned. Issues closed before keep
+   * their reason. Refused while one of its runs is going; the scheduler is
+   * paused first, so none can start meanwhile. Returns the plan's workbench.
+   */
+  async closePlan(email: string, id: string, reason: "completed" | "not_planned" | "forget"): Promise<{ workbench: string; closed: number }> {
+    const plan = this.d.plans.get(id);
+    if (reason === "forget") {
+      // For a plan whose issues can't be read any more: GitHub isn't changed.
+      const title = this.title(id);
+      this.d.plans.remove(id);
+      this.unplannedCache = undefined;
+      this.d.audit("removed plan", title, `${plan.parent.repo}#${plan.parent.number}${plan.workbench ? `, ${plan.workbench} is standalone now` : ""}; nothing changed on GitHub`);
+      return { workbench: plan.workbench, closed: 0 };
+    }
+    this.d.plans.checkIdle(id);
+    if (plan.scheduler === "running") this.d.plans.setScheduler(id, "paused");
+    const data = await this.d.plans.read(id);
+    const title = data.parent.title;
+    // Checked again: a run could have started while GitHub was read.
+    this.d.plans.checkIdle(id);
+    const open = [
+      ...data.issues.filter((i) => !i.closed).map((i) => ({ ref: i.ref, repo: i.repo, number: i.number })),
+      ...(data.parent.open ? [{ ref: `${data.parent.repo}#${data.parent.number}`, repo: data.parent.repo, number: data.parent.number }] : []),
+    ];
+    const failed: string[] = [];
+    let closed = 0;
+    // The parent goes last: if something fails, the plan still reads as open.
+    for (const i of open) {
+      try {
+        await this.d.github.closeIssue(email, i.repo, i.number, reason);
+        closed++;
+      } catch (e) {
+        failed.push(`${i.ref}: ${(e as Error).message.slice(0, 200)}`);
+      }
+    }
+    const what = reason === "completed" ? "completed" : "not planned";
+    if (failed.length) {
+      this.d.audit(reason === "completed" ? "couldn't complete plan" : "couldn't delete plan", title,
+        `closed ${closed} of ${open.length} as ${what}; failed: ${failed.join("; ")}`);
+      await this.refresh(id);
+      throw new CommandError(`Closed ${closed} of ${open.length} issues as ${what}, but not ${failed.join("; ")}. The plan is paused and kept; try again.`, 424);
+    }
     this.d.plans.remove(id);
     this.unplannedCache = undefined;
-    this.d.audit("removed plan", title, `${parent.repo}#${parent.number}${workbench ? `, ${workbench} is standalone now` : ""}; nothing changed on GitHub`);
+    this.d.audit(reason === "completed" ? "completed plan" : "deleted plan", title,
+      `${data.parent.repo}#${data.parent.number}; closed ${closed} issue${closed === 1 ? "" : "s"} as ${what}${plan.workbench ? `; ${plan.workbench} is standalone now` : ""}`);
+    return { workbench: plan.workbench, closed };
   }
 
   setScheduler(id: string, scheduler: "running" | "paused"): void {

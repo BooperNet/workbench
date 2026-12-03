@@ -50,7 +50,7 @@ export function KeyVal({ items }: { items: [string, ReactNode][] }) {
 export function Untrusted({ label = "Agent's reason", children, md = false }: { label?: string; children: string; md?: boolean }) {
   return (
     <figure className={`untrusted${md ? " untrusted-md" : ""}`}>
-      <figcaption><Icon name="alert" size={13} /> {label} · untrusted, written by the agent</figcaption>
+      <figcaption><Icon name="alert" size={12} /> {label} · written by the agent, untrusted</figcaption>
       {md ? <div className="untrusted-body"><Markdown source={showHidden(children)} /></div> : <blockquote>{showHidden(children)}</blockquote>}
     </figure>
   );

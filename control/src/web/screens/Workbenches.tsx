@@ -7,6 +7,7 @@ import { HostChecklist } from "../components/HostChecklist";
 import { RepoGrantsEditor } from "../components/SetupEditor";
 import { RunPill, runLabel, WorkbenchPill } from "../components/status";
 import { Card, Empty, Icon, KeyVal, Pill, Section, Segmented, Sheet } from "../components/ui";
+import { ModelPicker, modelLabel } from "../components/ModelPicker";
 export { NewWorkbench } from "./NewWorkbench";
 import { duration, relTime, runName, shortRepo, tokens } from "../format";
 import { summary, tokenGroups } from "../grants";
@@ -215,7 +216,7 @@ function Overview({ w, runs, current }: { w: Workbench; runs: Run[]; current?: R
             {w.credentials.map((c) => <span key={c.name}>{c.envVar} ← {c.name}</span>)}
             {(w.variables ?? []).map((v) => <span key={v.name}>{v.name}={v.value}</span>)}
           </span>],
-          ["Claude", w.mode === "interactive" ? (w.loggedIn ? "claude.ai login (home volume)" : "Not logged in") : "setup-token, added by the gateway (model requests only)"],
+          ["Claude", w.mode === "interactive" ? (w.loggedIn ? "claude.ai login (home volume)" : "Not logged in") : `setup-token, added by the gateway (model requests only) · ${modelLabel(w.model)}`],
           ["Never allowed", "merge, settings, secrets, workflow runs, deployments, DELETE, push to main"],
         ]} />
       </Section>
@@ -345,6 +346,16 @@ function Settings({ w }: { w: Workbench }) {
         <EgressList entries={egress.slice(0, 5)} />
       </Section>
 
+      {w.mode === "headless" && (
+        <Section title="Model">
+          <div className="setting">
+            <div><strong>{modelLabel(w.model)}</strong>
+              <p className="muted small">For the next runs here, the scheduler's too. A run that is going keeps its model, and so does a run you resume.</p></div>
+            <ModelSetting key={w.model ?? ""} w={w} />
+          </div>
+        </Section>
+      )}
+
       <Section title="Gateway">
         <div className="setting">
           <div><strong>Log-only mode</strong><p className="muted small">Allow everything and record it, to measure what a workload needs. Turn off before real work.</p></div>
@@ -383,6 +394,16 @@ function Settings({ w }: { w: Workbench }) {
   );
 }
 
+function ModelSetting({ w }: { w: Workbench }) {
+  const [m, setM] = useState<{ id?: string; ok: boolean }>({ id: w.model, ok: true });
+  return (
+    <div className="row gap-s wrap">
+      <ModelPicker value={m.id} onChange={(id, ok) => setM({ id, ok })} />
+      <button className="btn" disabled={!m.ok || m.id === w.model} onClick={() => actions.setModel(w.name, m.id)}>Save</button>
+    </div>
+  );
+}
+
 function RunIssueForm({ w, onDone }: { w: Workbench; onDone: () => void }) {
   const open = useStore((s) => s.openIssues);
   useEffect(() => { w.repos.forEach((r) => actions.loadIssues(r)); }, [w.repos]);
@@ -391,10 +412,11 @@ function RunIssueForm({ w, onDone }: { w: Workbench; onDone: () => void }) {
   const issues = useMemo(() => w.repos.flatMap((r) => (open[r] ?? []).map((i) => ({ ...i, repo: r })))
     .filter((i) => !planned.includes(`${i.repo}#${i.number}`)), [w.repos, open, planned]);
   const [prompt, setPrompt] = useState("");
+  const [model, setModel] = useState<{ id?: string; ok: boolean }>({ ok: true });
   const [pick, setPick] = useState(-1); // -1: no issue
   const [starting, setStarting] = useState(false);
   const issue = issues[pick];
-  const ready = !!prompt.trim() || !!issue;
+  const ready = (!!prompt.trim() || !!issue) && model.ok;
   return (
     <div className="form">
       <label className="field">
@@ -424,6 +446,10 @@ function RunIssueForm({ w, onDone }: { w: Workbench; onDone: () => void }) {
           {issues.length === 0 && <li className="list-row muted small">No open issues in this workbench's repos.</li>}
         </ul>
       </div>
+      <div className="field">
+        <span>Model</span>
+        <ModelPicker value={model.id} onChange={(id, ok) => setModel({ id, ok })} fallback={`This workbench's: ${modelLabel(w.model)}`} />
+      </div>
       <p className="fine">A fresh container clones {w.repos.map(shortRepo).join(", ")} and runs Claude non-interactively. It ends with PR, DONE, BLOCKED or FAILED.</p>
       <div className="actions">
         <button className="btn" onClick={onDone}>Cancel</button>
@@ -432,6 +458,7 @@ function RunIssueForm({ w, onDone }: { w: Workbench; onDone: () => void }) {
           void actions.startRun(w.name, {
             issue: issue && { repo: issue.repo, number: issue.number, title: issue.title },
             prompt: prompt.trim() || undefined,
+            model: model.id,
           }).then((id) => {
             setStarting(false);
             onDone();
