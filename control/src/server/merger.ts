@@ -4,7 +4,7 @@
 // An agent writes its PR's text and names the PR in its last message, so
 // neither is trusted: the PR only says where to look. What counts is our own
 // record of the run, and what GitHub says about the PR itself. "Closes #n" and
-// closed issues never mean that work is done; recordMerged does.
+// closed issues never mean that work is done; recordMerged and recordFinished do.
 //
 // The head commit is pinned when a run's round has ended. After that, only our
 // own "update branch" may change it. Anything unexpected waits for the user.
@@ -176,7 +176,10 @@ export class Merger {
     const { plans, github } = this.d;
     const attempt = c.plan.records[c.ref]!.attempt!;
     const run = plans.runOf(attempt);
-    if (!run || run.status !== "pr-opened") throw needsYou("Its run ended without a pull request. Close the issue when it's done.");
+    // "pr-opened" and "done" are the only ends with outcome "review"; this is in case that changes.
+    if (!run || (run.status !== "pr-opened" && run.status !== "done")) throw needsYou("Its run ended without a pull request or DONE. Close the issue when it's done.");
+    // DONE and no PR: the agent says the task needed no code change.
+    if (run.status === "done" && !runPrs(run).length) return this.finish(c, run.id);
     // A run may name several PRs. They are merged one after the other; the
     // issue is done when none is left. One that is merged already is skipped.
     const urls = runPrs(run).map((u) => PR_URL.exec(u));
@@ -186,8 +189,9 @@ export class Merger {
     if (taken !== undefined) throw needsYou(`Pull request #${taken} already belongs to another issue.`);
     const done = plans.mergedFor(c.ref, attempt.at);
     const todo = numbers.filter((n) => !done.includes(n));
-    // All merged, but the issue isn't recorded as done: finish it.
-    const number = todo[0] ?? numbers[0]!;
+    // All merged by us, but the issue isn't recorded as done: finish it.
+    if (!todo.length) return this.finish(c, run.id);
+    const number = todo[0]!;
     const last = todo.length <= 1;
     const pr = await github.pull(c.repo, number);
 
@@ -317,6 +321,17 @@ export class Merger {
     await this.d.sendBack(attempt.workbench, attempt.runId!, reason === "ci"
       ? `The check "${c.check}" failed on your pull request #${m.pr}, at commit ${head}. Read the failed job's log with gh, fix the cause, and push to the same branch. Don't weaken, skip or remove tests to make it pass. Then end with the PR line again.`
       : `Your pull request #${m.pr} has conflicts with main. Fetch origin, merge origin/main into your branch and resolve the conflicts, keeping what both sides were meant to do. Run the tests, and push to the same branch. Then end with the PR line again.`);
+    return true;
+  }
+
+  /** The run has nothing left to merge. Checked like a merge, without the PR. */
+  private async finish(c: Candidate, runId: string): Promise<boolean> {
+    const attempt = c.plan.records[c.ref]!.attempt!.at;
+    await this.checkApproval(c);
+    const now = this.allowed(c.plan.id, c.ref);
+    if (!now || now.plan.records[c.ref]!.attempt!.at !== attempt) return false;
+    this.d.plans.recordFinished(c.plan.id, c.ref, attempt, runId);
+    this.d.audit("finished issue", c.ref, `run ${runId} said DONE, with no pull request left to merge`, "merge bot");
     return true;
   }
 

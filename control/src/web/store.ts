@@ -8,7 +8,7 @@ import type {
   PlanIssue, UnplannedIssue, WorkbenchSpec, Deployment, EgressEntry, Plan, PullRequest,
   RepoGrant, Run, RunEvent, StandaloneIssue, UsageReading, Workbench, WorkbenchMode, GithubAuth,
 } from "../shared/types";
-import type { AcceptInput, ProposalView } from "../server/planner";
+import type { AcceptEditsInput, AcceptInput, ProposalView } from "../server/planner";
 import { sameContent } from "./diff";
 import { remember, type ProposalHistory } from "./proposal";
 import { shortRef } from "./format";
@@ -354,6 +354,34 @@ export const actions = {
     next = withAudit(next, "you", "accepted plan proposal", input.title, `${id} revision ${input.revision}; ${input.issues.length} issues`);
     set(next);
     return Promise.resolve(planId);
+  },
+
+  /** Ask the planner to refine an existing plan or issue. Resolves to the run's ID. */
+  startRefinement(brief: string, ref: string): Promise<string | undefined> {
+    return actions.startPlanner(brief, [ref.slice(0, ref.lastIndexOf("#"))]);
+  },
+
+  /** Apply a refinement's edits and new issues. Resolves to the plan's ID. */
+  acceptEdits(id: string, input: AcceptEditsInput): Promise<string | undefined> {
+    const p = state.proposals.find((x) => x.id === id);
+    if (!p?.target || p.status !== "draft") return Promise.resolve(undefined);
+    const plan = p.target.plan;
+    const edits = new Map(input.edits.map((e) => [e.ref, e]));
+    let next: State = {
+      ...state,
+      plans: state.plans.map((x) => (x.id !== plan ? x : {
+        ...x, issues: x.issues.map((i) => {
+          const e = edits.get(i.ref);
+          if (!e) return i;
+          const content = contentOf({ title: e.title, body: e.body, blockedBy: e.blockedBy.filter((b) => b.includes("#")) });
+          return { ...i, ...content, priority: e.priority, approved: { by: "you", at: nowIso(), content } };
+        }),
+      })),
+      proposals: state.proposals.map((x) => (x.id === id ? { ...x, status: "accepted", plan } : x)),
+    };
+    next = withAudit(next, "you", "accepted plan edits", p.content.title, `${id} revision ${input.revision}; ${input.edits.length} edited, ${input.creates.length} new`);
+    set(toast(next, "Changes applied"));
+    return Promise.resolve(plan);
   },
 
   rejectProposal(id: string): Promise<boolean> {

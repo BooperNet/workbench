@@ -93,8 +93,8 @@ won't start: without it, issues could run again.
   the control plane's own record. A run may name several PRs; the bot merges
   them one after the other, and the issue is done with the last one. With one
   PR (the usual case) it is done when that PR is merged. A run that ends with
-  DONE, or whose PRs aren't all merged, doesn't finish the issue by a merge:
-  mark it done yourself.
+  DONE is done too, once the bot has merged every PR it named (right away if
+  it named none). Until all its PRs are merged, the issue isn't done.
 - **The scheduler** starts the first ready issue across plans and standalone
   issues (priority, then plan order, then place), with the approved title and
   body on stdin. A workbench runs one issue at a time, so a plan's issues run
@@ -114,12 +114,17 @@ won't start: without it, issues could run again.
 - **A plan or standalone issue pauses** when a run couldn't be started, or
   its workbench is unlinked or destroyed.
 - **Finishing an issue that has no PR.** An agent never closes its own
-  issue: a run that ends with `DONE` leaves it open, and only your close
-  counts as done. Such a run shows up in the Inbox under **Finished without
-  a PR**, with the agent's result as untrusted text, and you get a
-  notification. Check the result, then **Mark as done** (closes it as
-  completed, as you; issues that only waited for it can start) or **Run
-  again**. A run that opened a PR is finished by merging the PR.
+  issue. In a repository with [automatic merges](#automatic-merges), a run
+  that ends with `DONE` and names no PR finishes the issue: the merge bot
+  records it (`finished` in `plans.json`, audited as `finished issue`) under
+  the same conditions as a merge (the plan is running, the issue is still the
+  approved version and open), and issues that only waited for it can start.
+  The issue stays open on GitHub; close it when you like. The agent's word
+  isn't checked, so in other repositories such a run shows up in the Inbox
+  under **Finished without a PR**, with the agent's result as untrusted text,
+  and you get a notification. Check the result, then **Mark as done** (closes
+  it as completed, as you) or **Run again**. A run that opened a PR is
+  finished by merging the PR.
 - **Delete** closes an issue as not planned, as you, and takes it out of its
   plan or the standalone queue. It can be reopened on GitHub. Issues that
   depend on it keep waiting until you remove the dependency. Neither Mark as
@@ -228,7 +233,8 @@ What else it does:
   notifications are on. If GitHub refuses a change, it tries again after 5
   minutes.
 - **Records:** each merge is saved in `plans.json` with its PR and commits. Only
-  that record makes an automatically merged issue done. `Closes #n` and issues
+  that record (or a `finished` one, for a DONE run without a PR) makes an
+  automatically merged issue done. `Closes #n` and issues
   closed by bots don't count. If the answer to a merge is lost, it's only
   recorded if GitHub says that the bot merged the saved commit. Running the
   issue again removes the record.
@@ -545,7 +551,7 @@ Use a toy repo you own (with a few files and no secrets).
 8. Clean up: close the toy issues, remove the plan, `bin/wb destroy` any
    workbench you made.
 
-Last run: see the pull request that added this section.
+Last run: not yet. The first run is tracked in #18.
 
 ## Planner API
 
@@ -592,5 +598,9 @@ if any edited issue changed on GitHub since the run was shown it (409): the
 edits go through the usual issue edit, which saves the text to GitHub with your
 token and approves exactly that version (the diff since the last approval is
 the plan's usual one) and audits `edited issue`; then `accepted plan edits` is
-audited. A retry skips finished edits. The review screen doesn't show these
-proposals yet.
+audited. A retry skips finished edits. In the web app, **Refine with the
+planner** on a plan or an approved issue starts one; its review screen shows
+each edit as a diff against the version the planner was shown (title,
+description, dependencies), lets you change or leave out each edit and new
+issue, and **Apply** sends `accept-edits`. Edits to issues the run wasn't
+shown are listed and left out.

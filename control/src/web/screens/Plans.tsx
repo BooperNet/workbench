@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { Plan, PlanIssue, StandaloneIssue, UnplannedIssue, UsageReading, UsageSettings, Workbench } from "../../shared/types";
-import { IssuePill } from "../components/status";
+import { PlanIssuePill } from "../components/status";
+import { RefineButton } from "./Proposals";
 import { Card, Empty, Icon, Meter, Pill, Section, Segmented, Sheet, Untrusted } from "../components/ui";
 import { githubIssue, hiddenCount, relTime, shortRef, shortRepo, showHidden, tokens } from "../format";
 import { go, href } from "../router";
@@ -158,7 +159,7 @@ function StandaloneList({ items }: { items: StandaloneIssue[] }) {
                 </span>
                 <span className="row gap-s">
                   {q.scheduler === "paused" && <Pill tone="neutral">on hold</Pill>}
-                  {i && !(i.state === "unapproved" && approval !== "approved") && <IssuePill state={i.state} />}
+                  {i && !(i.state === "unapproved" && approval !== "approved") && <PlanIssuePill issue={i} paused={q.scheduler === "paused"} />}
                 </span>
               </div>
               <a className="title issue-link" href={href({ name: "issue", plan: q.id, ref: `${q.repo}#${q.number}` })}>{i ? showHidden(i.title) : "Not read from GitHub yet"}</a>
@@ -194,7 +195,7 @@ function IssueRow({ i, plan, first, last }: { i: PlanIssue; plan: Plan; first: b
         </span>
         <span className="row gap-s">
           {/* The approval label already says why it isn't ready. */}
-          {!(i.state === "unapproved" && approval !== "approved") && <IssuePill state={i.state} />}
+          {!(i.state === "unapproved" && approval !== "approved") && <PlanIssuePill issue={i} paused={plan.scheduler === "paused"} />}
           {!isClosed(i) && (
             <span className="reorder">
               <button className="icon-btn" aria-label={`Move ${shortRef(i.ref)} up`} disabled={first} onClick={() => actions.move(plan.id, i.ref, -1)}>↑</button>
@@ -254,6 +255,7 @@ export function PlanDetail({ id }: { id: string }) {
           <h1>{plan.title}</h1>
           <div className="row gap-s">
             <a className="btn" href={href({ name: "plan-settings", id: plan.id })}>Settings</a>
+            <RefineButton refTo={`${plan.parent.repo}#${plan.parent.number}`} label="this plan" />
             {plan.scheduler === "running"
               ? <button className="btn" onClick={() => actions.setScheduler(plan.id, "paused")}><Icon name="pause" size={15} /> Pause</button>
               : <button className="btn primary" onClick={() => actions.setScheduler(plan.id, "running")}><Icon name="play" size={15} /> Resume</button>}
