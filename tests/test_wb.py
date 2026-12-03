@@ -103,6 +103,14 @@ class Summaries(unittest.TestCase):
         self.assertEqual(s["session_id"], "s1")
         self.assertEqual(s["usage"]["output_tokens"], 5)
 
+    def test_several_prs(self):
+        s = wb.summarize_stream(stream(
+            "Two changes.\nPR: https://github.com/BooperNet/hello/pull/7, https://github.com/BooperNet/hello/pull/8"))
+        self.assertEqual(s["status"], "pr-opened")
+        self.assertEqual(s["pr"], "https://github.com/BooperNet/hello/pull/7")
+        self.assertEqual(s["prs"], ["https://github.com/BooperNet/hello/pull/7",
+                                    "https://github.com/BooperNet/hello/pull/8"])
+
     def test_done(self):
         s = wb.summarize_stream(stream("Opened #7.\nDONE: opened the roadmap issue #7"))
         self.assertEqual(s["status"], "done")
