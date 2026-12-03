@@ -500,6 +500,31 @@ Below 900 px there's a bottom tab bar; above it, a sidebar.
 
 The pure parts of proposal review (draft, changed-from-plan, drop/merge, revision diff, checks before Create) are in `src/web/proposal.ts`, tested in `test/proposal.test.ts`.
 
+## Run end-to-end check
+
+Run this by hand after changes to runs, the prompt, or the Inbox and run
+pages. Use a toy repo you own and a workbench with write access to it.
+
+1. Start a run on a toy issue that needs a change and has one open choice
+   (say, which colour). The run page shows the live log.
+2. The agent opens a PR and ends with `PR:`. The run shows "PR opened,
+   waiting" (not Done) and the PR is in the Inbox.
+3. The agent asks a question (`ask_user`). The Inbox shows it with its
+   options, marked "untrusted, written by the agent". Pick an answer. The run
+   resumes by itself and the run page shows "2 rounds".
+4. The agent updates or opens a second PR and ends with `PR:` again. The run
+   page lists both PRs (`Run.prs`); the Inbox shows the latest.
+5. The agent ends with `DONE:`. Only now is the run Done, its result shown as
+   untrusted text. Merging the PRs doesn't finish the issue by itself unless
+   they are the run's last PR(s); otherwise mark it done.
+6. Check the text boxes: a question or result containing `<b>x</b>`,
+   `[link](https://example.com)` or `javascript:` appears verbatim, with no
+   markup or links. This includes the text of a `FAILED:` run.
+7. Clean up: close the toy issue and PRs, `bin/wb destroy` the workbench.
+
+`test/server.test.ts` covers the round bookkeeping (status, `rounds`, `prs`)
+for this sequence without containers.
+
 ## Planner end-to-end check
 
 Run this by hand after changes to the planner, the scheduler or the gateway.
