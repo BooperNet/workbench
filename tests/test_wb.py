@@ -793,6 +793,15 @@ class PlannerRole(unittest.TestCase):
         for word in ("propose_plan", "ask_user", "list_credentials", "PROPOSED:"):
             self.assertIn(word, prompt)
 
+    def test_wb_test_tries_a_write(self):
+        # `wb test` passes the role in, and the egress test refuses to pass if a
+        # read-only role's write attempt gets through.
+        self.assertIn('WB_ROLE={wb[\'role\']}', (ROOT / "bin" / "wb").read_text().split("def cmd_test")[1].split("def cmd_stop")[0])
+        script = (ROOT / "image" / "scripts" / "egress-test.sh").read_text()
+        self.assertIn('${WB_ROLE:-}', script)
+        self.assertIn('-X POST "/repos/$r/issues"', script)
+        self.assertIn("issue creation in $r succeeded", script)
+
 
 class BuildPrune(unittest.TestCase):
     """wb build prunes only labelled, untagged images (podman stubbed)."""
