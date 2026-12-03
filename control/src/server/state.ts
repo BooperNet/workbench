@@ -70,7 +70,9 @@ export interface ProposalContent {
   title: string;
   summary: string;
   /** estimateTokens: only in proposals made before estimates were removed. Never used. */
-  issues: { key: string; title: string; body: string; repo: string; priority: "P0" | "P1" | "P2"; estimateTokens?: number; dependsOn: string[]; phase?: string }[];
+  issues: { key: string; title: string; body: string; repo: string; priority: "P0" | "P1" | "P2"; estimateTokens?: number; dependsOn: string[]; phase?: string;
+    /** Ref of an existing issue this one edits (a refinement). Without it the issue is new. */
+    replaces?: string }[];
   workbench: Partial<WorkbenchSpec>;
   needs: {
     credentials: { name: string; description: string; hosts: string[]; scope: string; delivery: "injected" | "exposed"; reason: string }[];
@@ -172,6 +174,7 @@ export function toRun(r: RawRun): Run {
       cacheWriteTokens: r.usage.cache_creation_input_tokens ?? 0,
     },
     pr: r.pr,
+    prs: r.pr ? [r.pr] : [],
     detail: status === "pr-opened" ? undefined : r.detail,
     planId: r.plan,
   };
@@ -197,6 +200,7 @@ export function threadRun(rounds: RawRun[]): Run {
       cacheWriteTokens: sum((r) => r.usage?.cacheWriteTokens),
     } : undefined,
     pr: [...runs].reverse().find((r) => r.pr)?.pr,
+    prs: [...new Set(runs.flatMap((r) => r.prs))],
     detail: last.detail,
     rounds: runs.length,
   };

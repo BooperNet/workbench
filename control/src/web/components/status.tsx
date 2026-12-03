@@ -3,7 +3,7 @@ import { useStore } from "../store";
 import { Pill, type Tone } from "./ui";
 
 const RUN: Record<RunStatus, [Tone, string]> = {
-  queued: ["neutral", "Queued"], running: ["info", "Running"], "pr-opened": ["ok", "PR opened"],
+  queued: ["neutral", "Queued"], running: ["info", "Running"], "pr-opened": ["ok", "PR opened, waiting"],
   blocked: ["warn", "Blocked"], failed: ["danger", "Failed"], done: ["neutral", "Done"], stopped: ["neutral", "Stopped"],
 };
 export const runLabel = (s: RunStatus): string => RUN[s][1];

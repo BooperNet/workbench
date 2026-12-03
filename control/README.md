@@ -43,6 +43,11 @@ what was asked. When a run is blocked and all its requests are decided
 (approved, denied, answered or dismissed), the server resumes it, unless the workbench is stopped or
 busy. After five failed attempts it shows an error in the Inbox instead.
 
+**Only `DONE:` finishes a run.** A run whose last line was `PR:` is shown as
+"PR opened, waiting" (status `pr-opened`), not Done: the agent hasn't said it
+is finished, and you may send it back for more. `Run.pr` is the latest PR and
+`Run.prs` lists every round's PR, oldest first.
+
 A question and its options are the agent's text, so you select an option and
 then send it. The reserved variable names in `src/web/credentials.ts` mirror
 `bin/wb`; a test fails if they differ.
@@ -444,6 +449,12 @@ Below 900 px there's a bottom tab bar; above it, a sidebar.
   names are validated and can't shadow what the workbench sets itself
   (`GH_TOKEN`, proxy and CA variables). Approving a credential request
   attaches it with an expiry.
+- **The planner proposes, accept is the only way in.** The planner workbench
+  is read-only (read grants, gateway deny rules) and is never a plan's or an
+  issue's workbench. Its proposal is data shown as untrusted text, with no
+  HTML or links. It holds no credential values; `needs` are only a list of
+  things for you to do or add, and grant nothing. Nothing in setup changes
+  until you choose Create plan.
 - **Plans recommend, you decide.** A plan's `workbench` block (and an issue's
   additions) pre-fill the form; any change shows "Changed from plan" with a
   reset.
@@ -479,6 +490,34 @@ Below 900 px there's a bottom tab bar; above it, a sidebar.
 
 The pure parts of proposal review (draft, changed-from-plan, drop/merge, revision diff, checks before Create) are in `src/web/proposal.ts`, tested in `test/proposal.test.ts`.
 
+## Planner end-to-end check
+
+Run this by hand after changes to the planner, the scheduler or the gateway.
+Use a toy repo you own (with a few files and no secrets).
+
+1. `bin/wb build` and restart the control plane. In the app, open
+   **Plans → Ask the planner**, pick the toy repo, and write a brief such as
+   "Add a CONTRIBUTING.md and a CI workflow that runs tests". The planner
+   workbench is created (role planner, read grants only).
+2. `bin/wb test planner` passes, including "issue creation … refused" and
+   "contents write … refused".
+3. Follow the run log. It ends with `PROPOSED: <id>`; the proposal arrives in
+   the Inbox. A run that ends without a proposal shows as failed.
+4. Open the proposal. Check that summary, risks and questions are plain text,
+   and "What Create plan sets up" lists every issue, grant, host and
+   credential (none with a value). Edit one issue, and ask for changes; a new
+   revision appears with a diff.
+5. Create plan. The parent issue, sub-issues and Project exist on GitHub, and
+   the plan's workbench holds the setup. Nothing was created before this step.
+6. Approve the first issue (and the plan's others as you wish), then switch
+   the plan's scheduler on. Within a minute the first ready issue starts, in
+   the plan's workbench and not the planner's, using the approved text.
+7. Try linking the planner workbench to a plan: it is refused.
+8. Clean up: close the toy issues, remove the plan, `bin/wb destroy` any
+   workbench you made.
+
+Last run: see the pull request that added this section.
+
 ## Planner API
 
 The server runs and reviews the planner workbench (`PLANNER_WORKBENCH`, default
@@ -489,6 +528,8 @@ pick (read-only), and is never a plan's workbench.
 |---|---|
 | `POST /api/planner/runs` `{brief, repos}` | `wb run --brief -` on the planner workbench |
 | `POST /api/planner/proposals/<id>/refine` `{feedback}` | resumes the run; the agent stores a new revision (new ID) |
+| `POST /api/planner/refinements` `{brief, ref}` | refines an existing plan or issue: `wb run --target <ref> --approved-stdin --brief <brief>` with its approved text and sub-issues on stdin (below) |
+| `POST /api/planner/proposals/<id>/accept-edits` | applies a refinement's edits and new issues (below) |
 | `POST /api/planner/proposals/<id>/accept` | creates what you edited, in steps (below) |
 | `POST /api/planner/proposals/<id>/reject` | marks it rejected |
 
@@ -505,3 +546,22 @@ same request again: finished steps are skipped, and an issue that was created
 just before a crash is found by a marker comment in its body, so none is made
 twice. A retry with other content is refused. Credential values aren't stored,
 so type them again on a retry. Start, refine, accept and reject are audited.
+
+**Refining.** A proposal has at most 5 revisions: `refine` is refused (409)
+after the fifth, and the agent's `propose_plan` is too. `refine` resumes the
+run, so the session is kept. `POST /api/planner/refinements` takes a `ref`
+(`owner/repo#n`): a plan's parent issue, or an issue in a plan or queued on its
+own (anything else is 404). The server reads it, starts the planner run with
+`--target` and the issue's title, body and sub-issues, and saves what the run
+was shown (`targets` in `plans.json`, with a hash of each version, as
+`target` on the proposal in `/api/state`). Its proposal holds issues with
+`replaces: <ref>` (edits) and new ones, and can't be accepted as a plan.
+`accept-edits` sends `revision`, `hash`, `edits` (`ref`, the `hash` of the
+version shown, the title, body, `blockedBy` and priority you wrote) and
+`creates` (new issues, `dependsOn` a key or an issue ref). Nothing is written
+if any edited issue changed on GitHub since the run was shown it (409): the
+edits go through the usual issue edit, which saves the text to GitHub with your
+token and approves exactly that version (the diff since the last approval is
+the plan's usual one) and audits `edited issue`; then `accepted plan edits` is
+audited. A retry skips finished edits. The review screen doesn't show these
+proposals yet.

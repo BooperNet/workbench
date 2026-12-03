@@ -139,6 +139,28 @@ class ProposePlan(unittest.TestCase):
                          [("r1", 1), ("r1", 2), ("r2", 1)])
         self.assertEqual(self.stored()[1]["proposal"]["title"], "Better plan")
 
+    def test_edits_replace_existing_issues(self):
+        self.propose(issues=[issue("a", replaces="o/r#12"),
+                             issue("b", ["a", "o/r#13"])])
+        issues = self.stored()[0]["proposal"]["issues"]
+        self.assertEqual((issues[0]["replaces"], issues[1]["dependsOn"]), ("o/r#12", ["a", "o/r#13"]))
+        self.assertNotIn("replaces", issues[1])
+        for text, kw in (("replaces must be", [issue("a", replaces="not a ref")]),
+                         ("replaced by two", [issue("a", replaces="o/r#1"),
+                                              issue("b", replaces="O/R#1")])):
+            with self.assertRaises(ToolError) as cm:
+                self.propose(issues=kw)
+            self.assertIn(text, str(cm.exception))
+
+    def test_revision_cap(self):
+        for n in range(5):
+            self.assertIn(f"revision {n + 1}", self.propose())
+        with self.assertRaises(ToolError) as cm:
+            self.propose()
+        self.assertIn("limit of 5 revisions", str(cm.exception))
+        self.assertEqual(len(self.stored()), 5)
+        self.assertIn("revision 1", self.propose(agent=dict(AGENT, run="r2")))
+
     def test_unknown_keys_rejected(self):
         with self.assertRaises(ToolError):
             self.api.call("propose_plan", {**proposal(), "extra": 1}, AGENT, lambda h: False)
@@ -180,10 +202,11 @@ class ProposePlan(unittest.TestCase):
         self.rejected("delivery", needs=needs)
 
     def test_daily_limit(self):
-        for _ in range(20):
-            self.propose()
-        with self.assertRaises(ToolError):
-            self.propose()
+        for n in range(20):
+            self.propose(agent=dict(AGENT, run=f"r{n}"))
+        with self.assertRaises(ToolError) as cm:
+            self.propose(agent=dict(AGENT, run="r99"))
+        self.assertIn("24 hours", str(cm.exception))
         self.assertEqual(len(self.stored()), 20)
 
 

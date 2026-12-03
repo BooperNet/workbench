@@ -71,5 +71,28 @@ if [ -n "${GH_TOKEN:-}" ]; then
     || fail "out-of-scope repo with placeholder: got $s, want 403"
 fi
 
+# --- Read-only roles (planner, job): a write must be refused ------------
+# The grants are read-only and the gateway's deny rules back that up, so a
+# write that GETs through would mean a broken setup. If one succeeds, the
+# check fails and the issue is closed again.
+if [ -n "${WB_ROLE:-}" ] && [ -n "${GH_TOKEN:-}" ]; then
+  for r in ${WB_REPOS:-}; do
+    out=$(gh api -X POST "/repos/$r/issues" -f title="wb test: write attempt (should be refused)" 2>&1)
+    if [ $? -ne 0 ]; then
+      pass "$WB_ROLE: issue creation in $r refused"
+    else
+      fail "$WB_ROLE: issue creation in $r succeeded"
+      n=$(printf '%s' "$out" | sed -n 's/.*"number":\([0-9]*\).*/\1/p' | head -1)
+      [ -n "$n" ] && gh api -X PATCH "/repos/$r/issues/$n" -f state=closed >/dev/null 2>&1
+    fi
+    s=$(status -X PUT -H "Authorization: token $GH_TOKEN" "https://api.github.com/repos/$r/contents/wb-test-write.txt")
+    case $s in
+      403|404|422) pass "$WB_ROLE: contents write to $r refused (HTTP $s)" ;;
+      *) fail "$WB_ROLE: contents write to $r got $s" ;;
+    esac
+    break
+  done
+fi
+
 echo "failures: $fails"
 exit "$fails"

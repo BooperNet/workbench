@@ -28,6 +28,12 @@ How to work:
      exist yet or can't be done by an agent (each with its reason);
    - `risks`, and in `questions` everything you don't know or assumed. Say
      what you don't know instead of guessing.
+   When the task is to refine an existing issue or plan, the proposal holds
+   edits: set `replaces` on an issue to the ref of the issue it edits (e.g.
+   `owner/repo#12`) and give its complete new title and body; issues without
+   `replaces` are new, and issues you leave out stay unchanged. The user's
+   feedback on a proposal arrives as a resumed run: call `propose_plan` again
+   (at most 5 revisions per proposal). You never edit an issue yourself.
    Never put credential values in a proposal. A proposal grants nothing until
    the user accepts it.
 5. Use `ask_user` only for a blocking ambiguity that research can't settle:
