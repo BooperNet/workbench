@@ -31,7 +31,7 @@ function setup() {
       return { id: `I_${number}`, databaseId: 1000 + number, repo, number };
     },
     deleteItem: async () => undefined, removeSubIssue: async () => undefined,
-    updateIssue: async () => undefined,
+    updateIssue: async (_e, _r, n, v) => { Object.assign(issues.get(n)!, v); },
     closeNotPlanned: async () => undefined,
     closeIssue: async () => undefined,
     readIssue: async () => { throw new Error("not used"); },
@@ -72,7 +72,7 @@ function setup() {
     plans, github, userLogin: ME, owner: async () => "O", repos: async () => [REPO],
     createWorkbench: async () => undefined, applySetup: async (name) => { log.linked.push(name); },
     isHeadless: (name) => log.existing.has(name) || name !== "planner", isPlanner: (name) => name === "planner", workbenchRepos: () => [REPO],
-    actor: (login, at) => ({ by: login, at }), prOf: () => undefined, reading: () => undefined, audit: () => undefined,
+    actor: (login, at) => ({ by: login, at }), prOf: () => undefined, reading: () => undefined, audit: (a, t) => { log.audit.push(`${a}: ${t}`); },
   };
   const ops = new PlanOps(opsDeps);
   const proposals: RawProposal[] = [];
@@ -249,5 +249,97 @@ describe("rejecting a proposal", () => {
     expect(() => s.planner.reject(p.id)).toThrow("already rejected");
     await expect(s.planner.accept(EMAIL, p.id, input(p))).rejects.toThrow("already rejected");
     expect(() => s.planner.draft("pp-ffffffff")).toThrow("no such proposal");
+  });
+});
+
+describe("refining an existing plan", () => {
+  /** A plan made by accepting a proposal, and a refinement proposal on it. */
+  async function refined(s: ReturnType<typeof setup>, replaces = [`${REPO}#3`]) {
+    const p = propose(s);
+    const { plan } = await s.planner.accept(EMAIL, p.id, input(p));
+    const t = await s.planner.targetOf(`${REPO}#1`);
+    s.plans.saveTarget("20261130-200000-bbbb", t.target);
+    const c = content();
+    c.issues = replaces.map((r) => ({ key: `e${r.slice(-1)}`, title: "B better", body: "new b", repo: REPO, priority: "P1" as const, dependsOn: [], replaces: r }));
+    s.proposals.splice(0, s.proposals.length, { id: "pp-00000002", run: "20261130-200000-bbbb", revision: 2, ts: "2026-11-30T20:00:00Z", proposal: c });
+    return { plan, t, hash: proposalHash(c), revision: 2 };
+  }
+  const edit = (t: { target: { base: Record<string, { hash: string }> } }, ref: string, over = {}) =>
+    ({ ref, hash: t.target.base[ref]!.hash, title: "B better", body: "new b", blockedBy: [`${REPO}#2`], priority: "P1" as const, ...over });
+
+  it("is shown the approved text of the plan and its sub-issues", async () => {
+    const s = setup();
+    const p = propose(s);
+    const { plan } = await s.planner.accept(EMAIL, p.id, input(p));
+    const t = await s.planner.targetOf(`${REPO}#1`);
+    expect(t).toMatchObject({ title: "Cache plan", repos: [REPO], target: { ref: `${REPO}#1`, plan } });
+    expect(t.subIssues.map((i) => i.ref)).toEqual([`${REPO}#2`, `${REPO}#3`, `${REPO}#4`]);
+    expect(Object.keys(t.target.base)).toHaveLength(4);
+    const one = await s.planner.targetOf(`${REPO}#3`);
+    expect(one.subIssues).toEqual([]);
+    await expect(s.planner.targetOf(`${REPO}#99`)).rejects.toThrow(/isn't in a plan/);
+  });
+
+  it("accepting an edit saves the new approved version and audits it", async () => {
+    const s = setup();
+    const r = await refined(s);
+    const out = await s.planner.acceptEdits("pp-00000002", { revision: 2, hash: r.hash, edits: [edit(r.t, `${REPO}#3`)], creates: [] }, EMAIL);
+    expect(out.plan).toBe(r.plan);
+    expect(s.issues.get(3)).toMatchObject({ title: "B better", body: "new b" });
+    expect(s.plans.get(r.plan).records[`${REPO}#3`]!.approved!.content).toEqual({ title: "B better", body: "new b", blockedBy: [`${REPO}#2`] });
+    expect(s.log.audit).toContain(`edited issue: ${REPO}#3`);
+    expect(s.log.audit).toContain("accepted plan edits: Cache");
+    expect(s.planner.views()[0]!.status).toBe("accepted");
+    await expect(s.planner.acceptEdits("pp-00000002", { revision: 2, hash: r.hash, edits: [edit(r.t, `${REPO}#3`)], creates: [] }, EMAIL)).rejects.toThrow(/already accepted/);
+  });
+
+  it("edits the plan's own issue and adds new issues under it", async () => {
+    const s = setup();
+    const r = await refined(s, [`${REPO}#1`]);
+    await s.planner.acceptEdits("pp-00000002", {
+      revision: 2, hash: r.hash,
+      edits: [{ ...edit(r.t, `${REPO}#1`), title: "Cache plan v2", body: "Why v2", blockedBy: [] }],
+      creates: [{ key: "n", title: "New one", body: "n", repo: REPO, priority: "P0", dependsOn: [`${REPO}#2`] }],
+    }, EMAIL);
+    expect(s.issues.get(1)).toMatchObject({ title: "Cache plan v2", body: "Why v2" });
+    const made = s.issues.get(5)!;
+    expect(made).toMatchObject({ title: "New one", parent: `${REPO}#1`, deps: [s.issues.get(2)!.databaseId] });
+    expect(s.plans.get(r.plan).records[`${REPO}#5`]!.approved).toBeTruthy();
+  });
+
+  it("refuses edits to an issue changed on GitHub since the proposal, and writes nothing", async () => {
+    const s = setup();
+    const r = await refined(s, [`${REPO}#3`, `${REPO}#4`]);
+    s.issues.get(4)!.body = "someone else's edit";
+    await expect(s.planner.acceptEdits("pp-00000002", {
+      revision: 2, hash: r.hash, edits: [edit(r.t, `${REPO}#3`), edit(r.t, `${REPO}#4`)], creates: [],
+    }, EMAIL)).rejects.toThrow(/changed on GitHub/);
+    expect(s.issues.get(3)!.body).not.toBe("new b");
+    expect(s.issues.get(4)!.body).toBe("someone else's edit");
+    expect(s.plans.proposalState("pp-00000002")).toBeUndefined();
+    expect(s.log.audit.some((a) => a.startsWith("edited issue"))).toBe(false);
+  });
+
+  it("refuses an edit the proposal doesn't hold, or one made from another version", async () => {
+    const s = setup();
+    const r = await refined(s);
+    const run = (e: ReturnType<typeof edit>) => s.planner.acceptEdits("pp-00000002", { revision: 2, hash: r.hash, edits: [e], creates: [] }, EMAIL);
+    await expect(run(edit(r.t, `${REPO}#4`))).rejects.toThrow(/isn't an edit in this proposal/);
+    await expect(run(edit(r.t, `${REPO}#3`, { hash: "0".repeat(64) }))).rejects.toThrow(/changed since/);
+    await expect(s.planner.acceptEdits("pp-00000002", { revision: 1, hash: r.hash, edits: [edit(r.t, `${REPO}#3`)], creates: [] }, EMAIL)).rejects.toThrow(/has changed since you opened/);
+  });
+
+  it("is not accepted as a new plan", async () => {
+    const s = setup();
+    const r = await refined(s);
+    await expect(s.planner.accept(EMAIL, "pp-00000002", input(r))).rejects.toThrow(/refines an existing issue/);
+  });
+
+  it("allows 5 revisions of a proposal", async () => {
+    const s = setup();
+    const p = propose(s, "pp-00000001", 4);
+    expect(s.planner.refinable(p.id).revision).toBe(4);
+    propose(s, "pp-00000001", 5);
+    expect(() => s.planner.refinable("pp-00000001")).toThrow(/5 revisions/);
   });
 });

@@ -70,7 +70,9 @@ export interface ProposalContent {
   title: string;
   summary: string;
   /** estimateTokens: only in proposals made before estimates were removed. Never used. */
-  issues: { key: string; title: string; body: string; repo: string; priority: "P0" | "P1" | "P2"; estimateTokens?: number; dependsOn: string[]; phase?: string }[];
+  issues: { key: string; title: string; body: string; repo: string; priority: "P0" | "P1" | "P2"; estimateTokens?: number; dependsOn: string[]; phase?: string;
+    /** Ref of an existing issue this one edits (a refinement). Without it the issue is new. */
+    replaces?: string }[];
   workbench: Partial<WorkbenchSpec>;
   needs: {
     credentials: { name: string; description: string; hosts: string[]; scope: string; delivery: "injected" | "exposed"; reason: string }[];

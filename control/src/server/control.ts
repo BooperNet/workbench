@@ -17,7 +17,7 @@ import { DependabotMerger, Merger } from "./merger.ts";
 import { Notifier } from "./notify.ts";
 import { PlanGitHub } from "./plan-github.ts";
 import { PlanOps, type Actor, type PlanView, type StandaloneView, type UnplannedView, type UsageView } from "./plan-ops.ts";
-import { Planner, PROPOSAL_RE, type AcceptInput, type ProposalView } from "./planner.ts";
+import { Planner, PROPOSAL_RE, type AcceptEditsInput, type AcceptInput, type ProposalView } from "./planner.ts";
 import { Plans, type RunInfo, type StartInput } from "./plans.ts";
 import type { Reading } from "./schedule.ts";
 import { LABEL, NAME_RE, REQUEST_RE, RUN_RE, StateReader, gatewayEvents, parseContainers, parseStream, readAudit, readJson, threadRun, toRun, type Container } from "./state.ts";
@@ -226,6 +226,28 @@ export class Control {
     if (!same) await this.applySetup(name, { grants: [...grants] }, "repositories picked for a plan");
   }
 
+  /** Start a planner run that refines an existing issue or plan. Its proposal holds edits. */
+  async startRefinement(brief: string, ref: string): Promise<Run> {
+    const text = brief.trim();
+    if (!text) throw new CommandError("say what should change");
+    if (text.length > 20_000) throw new CommandError("the brief is longer than 20000 characters");
+    const t = await this.planner.targetOf(ref);
+    const repos = [...new Map([...t.repos, t.target.ref.replace(/#.*/, "")].map((r) => [r.toLowerCase(), r])).values()];
+    await this.checkRepos(repos);
+    const name = this.plannerName;
+    const raw = await this.locks.run("planner", async () => {
+      await this.ensurePlanner(repos);
+      if (!(await this.available(name))) throw new CommandError("the planner is busy with another run", 409);
+      const stdin = JSON.stringify({ title: t.title, body: t.body, subIssues: t.subIssues });
+      return this.locks.run(`wb:${name}`, () => this.wbJson<{ id: string }>(
+        ["run", name, "--target", t.target.ref, "--approved-stdin", "--brief", text, "--by", "user", "--json"], stdin));
+    });
+    // The run is known by its first round's ID: that's what its proposals carry.
+    this.plans.saveTarget(raw.id, t.target);
+    this.audit("started planner refinement", name, `${t.target.ref} · brief: ${text.slice(0, 300)}`);
+    return this.findRun(name, raw.id);
+  }
+
   async startPlannerRun(brief: string, repos: string[]): Promise<Run> {
     const text = brief.trim();
     if (!text) throw new CommandError("write what to plan");
@@ -246,7 +268,7 @@ export class Control {
   async refineProposal(pid: string, feedback: string): Promise<Run> {
     const text = feedback.trim();
     if (!text) throw new CommandError("say what should change");
-    const e = this.planner.draft(pid);
+    const e = this.planner.refinable(pid);
     const run = await this.resume(this.plannerName, e.run,
       `The user reviewed your proposal ${pid} (revision ${e.revision}) and asks for changes:\n\n${text}\n\n`
       + "Call propose_plan again with the updated plan and end with PROPOSED: <proposal id>.");
@@ -257,6 +279,11 @@ export class Control {
   async acceptProposal(email: string, pid: string, input: AcceptInput): Promise<{ plan: string }> {
     if (!PROPOSAL_RE.test(pid)) throw new CommandError("no such proposal", 404);
     return this.planner.accept(email, pid, input);
+  }
+
+  async acceptEdits(email: string, pid: string, input: AcceptEditsInput): Promise<{ plan: string }> {
+    if (!PROPOSAL_RE.test(pid)) throw new CommandError("no such proposal", 404);
+    return this.planner.acceptEdits(pid, input, email);
   }
 
   rejectProposal(pid: string): void {
