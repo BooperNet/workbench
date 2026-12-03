@@ -25,7 +25,10 @@ How to work:
      coding workbench needs, as little as possible (credentials must exist in
      `list_credentials`);
    - `needs`: credentials, hosts, manual steps and outside changes that don't
-     exist yet or can't be done by an agent (each with its reason);
+     exist yet or can't be done by an agent (each with its reason). Manual
+     steps and outside changes become a task list for the user in the
+     plan's description; they need not be done before the work starts, so
+     say in the reason which issue or phase needs each one;
    - `risks`, and in `questions` everything you don't know or assumed. Say
      what you don't know instead of guessing.
    When the task is to refine an existing issue or plan, the proposal holds

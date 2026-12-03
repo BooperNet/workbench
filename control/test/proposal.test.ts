@@ -158,14 +158,28 @@ describe("before Create", () => {
     expect(problems(p, d, ctx)).toEqual([]);
   });
 
-  it("asks for each credential value or 'later', and ticks", () => {
+  it("asks for each credential value or 'later', but not for the steps outside the workbench", () => {
     const p = view();
     const d = draftFromProposal(p, ctx);
     const out = problems(p, d, ctx);
     expect(out.some((x) => x.includes("sentry-write"))).toBe(true);
-    expect(out.filter((x) => x.startsWith("Tick"))).toHaveLength(2);
+    expect(out.some((x) => x.startsWith("Tick"))).toBe(false);
     d.credentials["sentry-write"] = { value: "", later: true };
     expect(problems(p, d, ctx).some((x) => x.includes("sentry-write"))).toBe(false);
+  });
+
+  it("puts the steps outside the workbench in the plan's description, the done ones ticked", () => {
+    const { p, d } = ready();
+    p.content.needs.manual = [{ text: "Create the\n\n# GitHub App", reason: "the agent\ncan't" }];
+    p.content.needs.outside = [{ text: "Add a DNS record", reason: "" }];
+    d.body = "Why we do it.\n\n";
+    d.ticked = ["outside:0"];
+    expect(problems(p, d, ctx)).toEqual([]);
+    expect(buildAccept(p, d).body).toBe("Why we do it.\n\n## Steps for you, outside the workbench\n\n"
+      + "Proposed by the planner. Tick them here as they're done.\n\n- [ ] Create the # GitHub App (the agent can't)\n- [x] Add a DNS record");
+    p.content.needs.manual = [];
+    p.content.needs.outside = [];
+    expect(buildAccept(p, d).body).toBe("Why we do it.");
   });
 
   it("never takes log-only mode from the planner, and asks the user to confirm it", () => {

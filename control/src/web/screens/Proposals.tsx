@@ -477,7 +477,7 @@ function Needs({ p, d, setD, own }: { p: ProposalView; d: Draft; setD: (f: (d: D
               </li>
             ))}
           </ul>
-          <p className="fine">Written by the agent. Tick each one when it's done; the plan can't be created before.</p>
+          <p className="fine">Written by the agent. They don't have to be done before the plan is created: they go into the plan's description on GitHub as a task list, to tick there when you get to them. Tick any that are already done.</p>
         </Card>
       )}
     </Section>
@@ -577,7 +577,7 @@ function Contents({ p, d }: { p: ProposalView; d: Draft }) {
           ]} />
         </div>
         {(p.content.needs.manual.length + p.content.needs.outside.length) > 0 && (
-          <p className="small muted">You tick {p.content.needs.manual.length + p.content.needs.outside.length} step{p.content.needs.manual.length + p.content.needs.outside.length > 1 ? "s" : ""} to do outside the workbench yourself; they aren't done for you.</p>
+          <p className="small muted">{p.content.needs.manual.length + p.content.needs.outside.length} step{p.content.needs.manual.length + p.content.needs.outside.length > 1 ? "s" : ""} to do outside the workbench yourself, listed in the plan's description; they aren't done for you.</p>
         )}
       </Card>
     </Section>
