@@ -11,12 +11,19 @@ export { NewWorkbench } from "./NewWorkbench";
 import { duration, relTime, runName, shortRepo, tokens } from "../format";
 import { summary, tokenGroups } from "../grants";
 import { go, href, type Route } from "../router";
-import { actions, isLive, useStore } from "../store";
+import { actions, isLive, useStore, workbenchActions } from "../store";
+import { BlockedCard } from "../components/BlockedCard";
+import { DecidedList } from "../components/DecidedList";
+import { FinishedCard } from "../components/FinishedCard";
+import { PrCard } from "../components/PrCard";
+import { QuestionCard } from "../components/QuestionCard";
+import { RequestCard } from "../components/RequestCard";
 
 export function WorkbenchList() {
   const wbs = useStore((s) => s.workbenches);
   const runs = useStore((s) => s.runs);
   const plans = useStore((s) => s.plans);
+  const waiting = useStore((s) => Object.fromEntries(s.workbenches.map((w) => [w.name, workbenchActions(s, w.name).count])));
   return (
     <div className="screen">
       <header className="screen-head row between">
@@ -31,11 +38,12 @@ export function WorkbenchList() {
           const current = runs.find((r) => r.id === w.currentRunId);
           const last = runs.find((r) => r.workbench === w.name);
           return (
-            <Card key={w.name} href={href({ name: "workbench", wb: w.name, tab: "overview" })} className="wb-card">
+            <Card key={w.name} href={href({ name: "workbench", wb: w.name, tab: waiting[w.name] ? "actions" : "overview" })} className="wb-card">
               <div className="row between">
                 <div className="row gap-s">
                   <strong className="wb-name">{w.name}</strong>
                   <Pill tone="neutral">{w.mode === "interactive" ? "Interactive" : "Headless"}</Pill>
+                  {(waiting[w.name] ?? 0) > 0 && <Pill tone="warn"><span data-testid="wb-waiting">{waiting[w.name]} waiting</span></Pill>}
                 </div>
                 <WorkbenchPill state={w.state} />
               </div>
@@ -66,12 +74,13 @@ export function WorkbenchList() {
 }
 
 function Tabs({ wb, tab }: { wb: string; tab: Extract<Route, { name: "workbench" }>["tab"] }) {
-  const tabs = [["overview", "Overview"], ["runs", "Runs"], ["settings", "Settings"]] as const;
+  const count = useStore((s) => workbenchActions(s, wb).count);
+  const tabs = [["overview", "Overview"], ["actions", "Actions"], ["runs", "Runs"], ["settings", "Settings"]] as const;
   return (
     <nav className="tabs" aria-label="Workbench sections">
       {tabs.map(([t, label]) => (
         <a key={t} href={href({ name: "workbench", wb, tab: t })} className={t === tab ? "on" : ""}
-          aria-current={t === tab ? "page" : undefined}>{label}</a>
+          aria-current={t === tab ? "page" : undefined}>{label}{t === "actions" && count > 0 && <span className="badge" data-testid="actions-badge">{count}</span>}</a>
       ))}
     </nav>
   );
@@ -113,12 +122,46 @@ export function WorkbenchDetail({ name, tab }: { name: string; tab: Extract<Rout
       </header>
       <Tabs wb={w.name} tab={tab} />
       {tab === "overview" && <Overview w={w} runs={runs} current={current} />}
+      {tab === "actions" && <ActionsFeed wb={w.name} />}
       {tab === "runs" && <RunList runs={runs} />}
       {tab === "settings" && <Settings w={w} />}
       <Sheet open={runSheet} title={`New run in ${w.name}`} onClose={() => setRunSheet(false)}>
         <RunIssueForm w={w} onDone={() => setRunSheet(false)} />
       </Sheet>
     </div>
+  );
+}
+
+/** Everything in this workbench that waits on you, each acted on in place, then what you have already decided. */
+export function ActionsFeed({ wb }: { wb: string }) {
+  const a = useStore((s) => workbenchActions(s, wb));
+  return (
+    <>
+      {a.count === 0 && <Empty>Nothing waiting on you in this workbench.</Empty>}
+      {a.pending.length > 0 && (
+        <Section title="Agent requests" count={a.pending.length}>
+          {a.pending.map((r) => (r.kind === "question" ? <QuestionCard key={r.id} r={r} /> : <RequestCard key={r.id} r={r} />))}
+        </Section>
+      )}
+      {a.blocked.length > 0 && (
+        <Section title="Blocked runs" count={a.blocked.length}>
+          {a.blocked.map((r) => <BlockedCard key={r.id} run={r} />)}
+        </Section>
+      )}
+      {a.pulls.length > 0 && (
+        <Section title="Pull requests" count={a.pulls.length}>
+          {a.pulls.map((p) => <PrCard key={`${p.repo}#${p.number}`} pr={p} />)}
+        </Section>
+      )}
+      {a.finished.length > 0 && (
+        <Section title="Finished without a PR" count={a.finished.length}>
+          {a.finished.map((c) => <FinishedCard key={`${c.plan} ${c.issue.ref}`} plan={c.plan} issue={c.issue} />)}
+        </Section>
+      )}
+      <Section title="History" count={a.decided.length}>
+        {a.decided.length ? <DecidedList decided={a.decided} /> : <Empty>Nothing decided yet.</Empty>}
+      </Section>
+    </>
   );
 }
 

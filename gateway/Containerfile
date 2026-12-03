@@ -2,7 +2,7 @@ FROM docker.io/mitmproxy/mitmproxy:12.3.1@sha256:2711066c855659b5af8b1dbb84494ed
 
 LABEL dev.boopernet.workbench.image=gateway
 
-COPY gateway.py agent_api.py github_guard.py leak_check.py /app/
+COPY gateway.py agent_api.py decoys.py github_guard.py leak_check.py /app/
 COPY test_gateway.py test_agent_api.py test_github_guard.py test_leak_check.py /app/
 
 # The image's entrypoint drops privileges with gosu, which needs capabilities

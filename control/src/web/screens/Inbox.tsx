@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Deployment, PlanIssue } from "../../shared/types";
-import { Card, Empty, Icon, Pill, Section } from "../components/ui";
+import { Card, Empty, Icon, Section } from "../components/ui";
 import { relTime, shortRef, shortRepo, showHidden } from "../format";
 import { href } from "../router";
 import { actions, changedIssues, finishedIssues, openProposals, queueById, useStore } from "../store";
@@ -9,6 +9,7 @@ import { FinishedCard } from "../components/FinishedCard";
 import { PrCard } from "../components/PrCard";
 import { QuestionCard } from "../components/QuestionCard";
 import { RequestCard } from "../components/RequestCard";
+import { DecidedList } from "../components/DecidedList";
 import { ProposalCard } from "./Proposals";
 import { actorLabel } from "./Issue";
 
@@ -141,17 +142,7 @@ export function Inbox() {
         <button className="link" onClick={() => setShowHistory(!showHistory)}>{showHistory ? "Hide" : `Show ${decided.length}`}</button>
       }>
         {showHistory && (
-          <ul className="list">
-            {decided.map((r) => (
-              <li key={r.id} className="list-row">
-                <Pill tone={r.state === "approved" || r.state === "answered" ? "ok" : r.state === "expired" ? "warn" : "danger"}>{r.kind === "question" && r.state === "denied" ? "dismissed" : r.state}</Pill>
-                <span className="mono grow ellipsis">
-                  {r.kind === "egress" ? (r.decision?.narrowed ?? r.domain) : r.kind === "repo" ? r.repo : r.kind === "question" ? r.decision?.answer ?? r.question : r.name}
-                </span>
-                <span className="muted small">{r.workbench} · {r.decidedAt && relTime(r.decidedAt)}</span>
-              </li>
-            ))}
-          </ul>
+          <DecidedList decided={decided} />
         )}
       </Section>
     </div>

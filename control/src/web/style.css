@@ -515,3 +515,4 @@ del { background: var(--danger-bg); color: var(--danger); border-radius: 3px; pa
 .proposal .contents { display: flex; flex-direction: column; gap: 8px; }
 .proposal .contents ol { display: flex; flex-direction: column; gap: 4px; }
 .break { overflow-wrap: anywhere; }
+.tabs .badge { margin-left: 6px; vertical-align: 1px; }
