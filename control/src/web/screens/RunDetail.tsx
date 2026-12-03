@@ -83,7 +83,10 @@ export function RunDetail({ id }: { id: string }) {
 
       {run.status === "pr-opened" && run.pr && (
         <Card className="outcome ok">
-          <p><Icon name="pr" size={15} /> Opened <a href={run.pr} target="_blank" rel="noreferrer">{run.pr.replace("https://github.com/", "")}</a></p>
+          {(run.prs.length ? run.prs : [run.pr]).map((u) => (
+            <p key={u}><Icon name="pr" size={15} /> Opened <a href={u} target="_blank" rel="noreferrer">{u.replace("https://github.com/", "")}</a></p>
+          ))}
+          <p className="muted small">The agent has not said it is done. Review the PR, or send it back with more to do.</p>
           <a className="btn" href={href({ name: "inbox" })}>Review in Inbox</a>
         </Card>
       )}

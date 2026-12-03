@@ -133,19 +133,19 @@ export const workbenches: Workbench[] = [
 
 export const runs: Run[] = [
   {
-    id: "r-105", workbench: "planner", repo: "BooperNet/phone-remote", issueTitle: "Plan: add a settings page with a dark-mode switch and a stored theme",
+    prs: [], id: "r-105", workbench: "planner", repo: "BooperNet/phone-remote", issueTitle: "Plan: add a settings page with a dark-mode switch and a stored theme",
     kind: "plan", status: "done", startedBy: "user", started: ago(9), finished: ago(4), model: "claude-sonnet-5-5", turns: 19,
     detail: "PROPOSED: pp-1a2b3c4d",
   },
   {
-    id: "r-104", workbench: "remote", repo: "BooperNet/phone-remote", issue: 14,
+    prs: [], id: "r-104", workbench: "remote", repo: "BooperNet/phone-remote", issue: 14,
     issueTitle: "Show connection latency in the header", kind: "issue", status: "running",
     startedBy: "scheduler", started: ago(6), sessionId: "6f1c2e0a-…", model: "claude-sonnet-5-5",
     turns: 11, planId: "pl-1",
     usage: { inputTokens: 18_200, outputTokens: 21_400, cacheReadTokens: 310_000, cacheWriteTokens: 42_000 },
   },
   {
-    id: "r-103", workbench: "cp", repo: "BooperNet/workbench", issue: 8,
+    prs: [], id: "r-103", workbench: "cp", repo: "BooperNet/workbench", issue: 8,
     issueTitle: "Control plane: Access JWT middleware", kind: "issue", status: "blocked",
     startedBy: "scheduler", started: ago(48), finished: ago(31), sessionId: "a93b77d1-…",
     model: "claude-sonnet-5-5", turns: 34, planId: "pl-2",
@@ -158,7 +158,7 @@ export const runs: Run[] = [
     startedBy: "scheduler", started: ago(140), finished: ago(112), sessionId: "0c55f9b2-…",
     model: "claude-sonnet-5-5", turns: 27, planId: "pl-1",
     usage: { inputTokens: 30_800, outputTokens: 38_900, cacheReadTokens: 880_000, cacheWriteTokens: 71_000 },
-    pr: "https://github.com/BooperNet/phone-remote/pull/16",
+    pr: "https://github.com/BooperNet/phone-remote/pull/16", prs: ["https://github.com/BooperNet/phone-remote/pull/16"],
   },
   {
     id: "r-101", workbench: "cp", repo: "BooperNet/workbench", issue: 7,
@@ -166,10 +166,10 @@ export const runs: Run[] = [
     startedBy: "user", started: ago(60 * 5), finished: ago(60 * 4 + 12), sessionId: "77e0aa41-…",
     model: "claude-sonnet-5-5", turns: 58, planId: "pl-2",
     usage: { inputTokens: 61_000, outputTokens: 131_500, cacheReadTokens: 2_400_000, cacheWriteTokens: 150_000 },
-    pr: "https://github.com/BooperNet/workbench/pull/11",
+    pr: "https://github.com/BooperNet/workbench/pull/11", prs: ["https://github.com/BooperNet/workbench/pull/11"],
   },
   {
-    id: "r-100", workbench: "scratch", repo: "BooperNet/hello", issue: 6,
+    prs: [], id: "r-100", workbench: "scratch", repo: "BooperNet/hello", issue: 6,
     issueTitle: "Return JSON from /", kind: "issue", status: "failed", startedBy: "user",
     started: ago(60 * 24 * 2), finished: ago(60 * 24 * 2 - 3), turns: 1,
     detail: "gh: authentication required (workbench has no GitHub access)",

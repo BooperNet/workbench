@@ -239,7 +239,7 @@ bin/wb resume demo <run-id> "Use the staging bucket." # answer a BLOCKED run
 A run clones the workbench's repos into a fresh container, reads the issue,
 and runs `claude -p --output-format stream-json --dangerously-skip-permissions`
 with the [run prompt](image/scripts/run-system-prompt.md). The agent ends with
-`PR: <url>`, `BLOCKED: <need>` or `FAILED: <why>`; `wb` records that, the
+`PR: <url>`, `DONE: <what>`, `BLOCKED: <need>` or `FAILED: <why>`; `wb` records that, the
 session id and the token usage in `runs/<id>/run.json`, next to the full
 `stream.jsonl`.
 

@@ -281,7 +281,7 @@ export const actions = {
     const first = brief.trim().split("\n")[0]!.slice(0, 120);
     const run: Run = {
       id, workbench: state.planner.workbench, repo: repos[0] ?? "", issueTitle: `Plan: ${first}`, prompt: brief, kind: "plan",
-      status: "running", startedBy: "user", started: nowIso(), model: "claude-sonnet-5-5", turns: 0,
+      status: "running", prs: [], startedBy: "user", started: nowIso(), model: "claude-sonnet-5-5", turns: 0,
     };
     const events: RunEvent[] = [
       { t: nowIso(), type: "workbench", msg: `cloning ${repos.join(", ")} (read-only)` },
@@ -612,7 +612,7 @@ export const actions = {
       const pr = e.text.replace(/^PR:\s*/, "");
       next = {
         ...next,
-        runs: next.runs.map((r) => (r.id === run.id ? { ...r, status: "pr-opened", pr, finished: e.t } : r)),
+        runs: next.runs.map((r) => (r.id === run.id ? { ...r, status: "pr-opened", pr, prs: [...r.prs, pr], finished: e.t } : r)),
         workbenches: next.workbenches.map((w) => (w.name === run.workbench ? { ...w, state: "idle", currentRunId: undefined } : w)),
         pulls: [{
           repo: run.repo, number: 17, title: run.issueTitle, branch: "wb/issue-14-latency",
@@ -974,7 +974,7 @@ function mockStartRun(workbench: string, repo: string, issue: number | undefined
 
   const run: Run = {
     id, workbench, repo, issue, issueTitle: title, prompt, kind: issue ? "issue" : "prompt", status: "running",
-    startedBy: "user", started: nowIso(), model: "claude-sonnet-5-5", turns: 0,
+    prs: [], startedBy: "user", started: nowIso(), model: "claude-sonnet-5-5", turns: 0,
   };
   let next: State = {
     ...state,

@@ -43,6 +43,11 @@ what was asked. When a run is blocked and all its requests are decided
 (approved, denied, answered or dismissed), the server resumes it, unless the workbench is stopped or
 busy. After five failed attempts it shows an error in the Inbox instead.
 
+**Only `DONE:` finishes a run.** A run whose last line was `PR:` is shown as
+"PR opened, waiting" (status `pr-opened`), not Done: the agent hasn't said it
+is finished, and you may send it back for more. `Run.pr` is the latest PR and
+`Run.prs` lists every round's PR, oldest first.
+
 A question and its options are the agent's text, so you select an option and
 then send it. The reserved variable names in `src/web/credentials.ts` mirror
 `bin/wb`; a test fails if they differ.
