@@ -80,6 +80,17 @@ const PlanBodies = {
 const pid = z.string().regex(/^pp-[0-9a-f]{8}$/);
 const PlannerBodies = {
   start: z.object({ brief: z.string().min(1).max(20_000), repos: z.array(z.string().regex(REPO_RE)).min(1).max(30) }).strict(),
+  refineIssue: z.object({ brief: z.string().min(1).max(20_000), ref: z.string().regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+#[1-9][0-9]{0,8}$/) }).strict(),
+  acceptEdits: z.object({
+    revision: z.number().int().min(1), hash,
+    edits: z.array(z.object({
+      ref: z.string().max(200), hash, title, body: text, blockedBy: z.array(z.string().max(200)).max(40), priority: z.enum(PRIORITIES),
+    }).strict()).max(40),
+    creates: z.array(z.object({
+      key: z.string().min(1).max(40), title, body: text, repo: z.string().regex(REPO_RE),
+      priority: z.enum(PRIORITIES), dependsOn: z.array(z.string().max(200)).max(40),
+    }).strict()).max(40),
+  }).strict(),
   refine: z.object({ feedback: z.string().min(1).max(4000) }).strict(),
   accept: z.object({
     revision: z.number().int().min(1), hash,
@@ -366,6 +377,12 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
     const b = p(PlannerBodies.start, req.body);
     return control.startPlannerRun(b.brief, b.repos);
   });
+  app.post("/api/planner/refinements", async (req) => {
+    const b = p(PlannerBodies.refineIssue, req.body);
+    return control.startRefinement(b.brief, b.ref);
+  });
+  app.post("/api/planner/proposals/:id/accept-edits", big, async (req) =>
+    control.acceptEdits(req.userEmail, pid.parse(params(req).id), p(PlannerBodies.acceptEdits, req.body)));
   app.post("/api/planner/proposals/:id/refine", async (req) =>
     control.refineProposal(pid.parse(params(req).id), p(PlannerBodies.refine, req.body).feedback));
   app.post("/api/planner/proposals/:id/accept", big, async (req) =>

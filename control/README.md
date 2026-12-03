@@ -489,6 +489,8 @@ pick (read-only), and is never a plan's workbench.
 |---|---|
 | `POST /api/planner/runs` `{brief, repos}` | `wb run --brief -` on the planner workbench |
 | `POST /api/planner/proposals/<id>/refine` `{feedback}` | resumes the run; the agent stores a new revision (new ID) |
+| `POST /api/planner/refinements` `{brief, ref}` | refines an existing plan or issue: `wb run --target <ref> --approved-stdin --brief <brief>` with its approved text and sub-issues on stdin (below) |
+| `POST /api/planner/proposals/<id>/accept-edits` | applies a refinement's edits and new issues (below) |
 | `POST /api/planner/proposals/<id>/accept` | creates what you edited, in steps (below) |
 | `POST /api/planner/proposals/<id>/reject` | marks it rejected |
 
@@ -505,3 +507,22 @@ same request again: finished steps are skipped, and an issue that was created
 just before a crash is found by a marker comment in its body, so none is made
 twice. A retry with other content is refused. Credential values aren't stored,
 so type them again on a retry. Start, refine, accept and reject are audited.
+
+**Refining.** A proposal has at most 5 revisions: `refine` is refused (409)
+after the fifth, and the agent's `propose_plan` is too. `refine` resumes the
+run, so the session is kept. `POST /api/planner/refinements` takes a `ref`
+(`owner/repo#n`): a plan's parent issue, or an issue in a plan or queued on its
+own (anything else is 404). The server reads it, starts the planner run with
+`--target` and the issue's title, body and sub-issues, and saves what the run
+was shown (`targets` in `plans.json`, with a hash of each version, as
+`target` on the proposal in `/api/state`). Its proposal holds issues with
+`replaces: <ref>` (edits) and new ones, and can't be accepted as a plan.
+`accept-edits` sends `revision`, `hash`, `edits` (`ref`, the `hash` of the
+version shown, the title, body, `blockedBy` and priority you wrote) and
+`creates` (new issues, `dependsOn` a key or an issue ref). Nothing is written
+if any edited issue changed on GitHub since the run was shown it (409): the
+edits go through the usual issue edit, which saves the text to GitHub with your
+token and approves exactly that version (the diff since the last approval is
+the plan's usual one) and audits `edited issue`; then `accepted plan edits` is
+audited. A retry skips finished edits. The review screen doesn't show these
+proposals yet.

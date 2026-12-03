@@ -120,6 +120,8 @@ export interface AcceptState {
   parentCreating?: boolean;
   issues: Record<string, {
     issue?: MadeIssue; creating?: boolean; deps?: boolean; itemId?: string; fields?: boolean; sub?: boolean; approved?: boolean;
+    /** A refinement: the ref of the issue made or edited. */
+    ref?: string;
   }>;
   planId?: string;
   rules: string[];
@@ -128,8 +130,19 @@ export interface AcceptState {
   workbenchLinked?: boolean;
 }
 
+/** What a refinement run was started on, so a proposal's edits can be checked against it. */
+export interface RefineTarget {
+  ref: string;
+  /** The plan or standalone queue the issues are in. */
+  plan: string;
+  /** The approved text of each issue the run was shown, with the hash of that version. */
+  base: Record<string, { title: string; body: string; blockedBy: string[]; hash: string }>;
+}
+
 interface Saved {
   version: 1;
+  /** Refinement runs by run ID. */
+  targets?: Record<string, RefineTarget>;
   /** Accepted, rejected and half-accepted plan proposals, by proposal ID. */
   proposals?: Record<string, AcceptState>;
   quota: QuotaSettings;
@@ -251,6 +264,10 @@ export class Plans {
   queue(id: string): Queue { return need(findQueue(this.saved, id), "no such plan or standalone issue"); }
   quota(): QuotaSettings { return this.saved.quota; }
   proposalState(id: string): AcceptState | undefined { return this.saved.proposals?.[id]; }
+  target(run: string): RefineTarget | undefined { return this.saved.targets?.[run]; }
+  saveTarget(run: string, t: RefineTarget): void {
+    this.update((s) => { s.targets = { ...s.targets, [run]: structuredClone(t) }; });
+  }
   saveProposalState(id: string, state: AcceptState): void {
     this.update((s) => { s.proposals = { ...s.proposals, [id]: structuredClone(state) }; });
   }

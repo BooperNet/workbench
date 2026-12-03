@@ -670,6 +670,33 @@ class PlannerRole(unittest.TestCase):
                "grants": [{"repo": "BooperNet/hello", "contents": "read", "pullRequests": "read",
                            "issues": "read", "actions": "none", "checks": "read"}]}
 
+    def run_planner(self, stdin, **over):
+        wb.save_wb({**self.planner(), "created": "x"})
+        args = {"name": "p", "issue": None, "prompt": None, "prompt_stdin": False, "brief": "tighten it",
+                "detach": True, "approved_stdin": True, "target": "O/r#7", "plan": None, "title": None,
+                "by": "user", "json": True, **over}
+        with mock.patch.object(wb, "load_config", return_value=CFG), \
+                mock.patch.object(wb, "start_run", return_value={"id": "x"}) as start, \
+                mock.patch.object(sys, "stdin", io.StringIO(stdin)), redirect_stdout(io.StringIO()):
+            wb.cmd_run(SimpleNamespace(**args))
+        return start.call_args.args
+
+    def test_target_run_carries_the_approved_text_and_sub_issues(self):
+        approved = {"title": "T", "body": "B", "subIssues": [{"ref": "O/r#8", "title": "S", "body": "b"}]}
+        args = self.run_planner(json.dumps(approved))
+        self.assertEqual(json.loads(args[5]["WB_TARGET"]), {"ref": "O/r#7", **approved})
+        self.assertEqual(args[5]["WB_BRIEF"], "tighten it")
+        self.assertEqual(args[4]["target"], "O/r#7")
+        for bad in ('{"title": "T", "body": "B"}',
+                    json.dumps({**approved, "subIssues": [{"ref": "x", "title": "", "body": ""}]}),
+                    json.dumps({**approved, "extra": 1})):
+            with self.assertRaises(wb.WbError):
+                self.run_planner(bad)
+        with self.assertRaises(wb.WbError):
+            self.run_planner(json.dumps(approved), target="nonsense")
+        with self.assertRaises(wb.WbError):
+            self.run_planner(json.dumps(approved), brief="-")
+
     def planner(self):
         return wb.normalize_wb(json.loads(json.dumps(self.PLANNER)), CFG)
 
@@ -1141,6 +1168,19 @@ class AgentRequests(unittest.TestCase):
         with self.assertRaises(wb.WbError):
             self.resume()
         self.assertEqual(self.resume(decisions=False, message=["go", "on"]), "go on")
+
+    def test_resume_keeps_the_session(self):
+        self.run_status(RUN, "blocked", repo="O/a", session_id="s1", container="c")
+        args = {"name": "t", "run": RUN, "message": ["fewer", "issues"], "stdin": False,
+                "decisions": False, "json": True, "detach": True}
+        with mock.patch.object(wb, "collect_run",
+                               lambda n, r: wb.read_json(wb.run_dir(n, r) / "run.json")), \
+                mock.patch.object(wb, "start_run", return_value={"id": "x"}) as start, \
+                redirect_stdout(io.StringIO()):
+            wb.cmd_resume(SimpleNamespace(**args))
+        cmd, meta = start.call_args.args[3], start.call_args.args[4]
+        self.assertEqual(cmd[:4], ["run-issue.sh", "resume", "O/a", "s1"])
+        self.assertEqual((meta["resumes"], meta["workdir_run"]), (RUN, RUN))
 
     def test_thread_status_is_the_latest_round(self):
         self.run_status(RUN, "blocked")

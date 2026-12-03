@@ -1243,6 +1243,7 @@ MAX_PROMPT = 8000
 # One environment variable can hold 128 KiB on Linux. A longer approved text
 # is refused: cutting it off could drop a restriction.
 MAX_APPROVED_BYTES = 100_000
+TARGET_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+#[1-9][0-9]{0,8}$")
 PROPOSAL_RE = re.compile(r"^pp-[0-9a-f]{8}$")
 MAX_BRIEF = 20_000
 MAX_JOB_BRIEF = 60_000  # a job's brief also carries data, such as approved issue texts
@@ -2112,19 +2113,31 @@ def validate_cred_meta(meta: dict) -> dict:
     return out
 
 
-def read_approved() -> dict:
-    """The approved version of an issue, from stdin: {"title", "body"}."""
+def read_approved(sub_issues: bool = False) -> dict:
+    """The approved version of an issue, from stdin: {"title", "body"}. With
+    `sub_issues` (planner --target) also {"subIssues": [{"ref", "title", "body"}]}."""
     try:
         data = json.loads(sys.stdin.read())
     except ValueError as e:
         raise WbError(f"the approved issue is not JSON: {e}") from e
+    subs = data.pop("subIssues", None) if sub_issues and isinstance(data, dict) else None
     if not isinstance(data, dict) or set(data) != {"title", "body"} \
             or not all(isinstance(v, str) for v in data.values()):
         raise WbError("the approved issue needs exactly a title and a body")
+    if sub_issues:
+        if not isinstance(subs, list) or len(subs) > 100:
+            raise WbError("subIssues must be a list of at most 100 issues")
+        for i in subs:
+            if not isinstance(i, dict) or set(i) != {"ref", "title", "body"} \
+                    or not all(isinstance(v, str) for v in i.values()) \
+                    or not TARGET_RE.match(i["ref"]):
+                raise WbError("each sub-issue needs a ref (OWNER/REPO#N), a title and a body")
     if not data["title"].strip():
         raise WbError("the approved issue has no title")
-    if "\0" in data["title"] + data["body"]:
+    if "\0" in data["title"] + data["body"] + "".join(i["title"] + i["body"] for i in subs or []):
         raise WbError("the approved issue contains a null character")
+    if sub_issues:
+        data["subIssues"] = subs
     if len(json.dumps(data, ensure_ascii=False).encode()) > MAX_APPROVED_BYTES:
         raise WbError(f"the approved issue is longer than {MAX_APPROVED_BYTES} bytes")
     return data
@@ -2134,7 +2147,14 @@ def cmd_run(args: argparse.Namespace) -> None:
     cfg = load_config()
     wb = load_wb(args.name)
     approved = None
-    if args.approved_stdin:
+    target = getattr(args, "target", None)
+    if target and (wb.get("role") != "planner" or not args.approved_stdin or args.brief in (None, "-")):
+        raise WbError("--target is for planner runs, with --approved-stdin and --brief TEXT")
+    if target and not TARGET_RE.match(target):
+        raise WbError("--target must be OWNER/REPO#N")
+    if target:
+        approved = read_approved(sub_issues=True)
+    elif args.approved_stdin:
         if not args.issue or args.prompt_stdin:
             raise WbError("--approved-stdin needs --issue, and can't be used with --prompt-stdin")
         approved = read_approved()
@@ -2144,7 +2164,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     if args.brief is not None and role not in READ_ONLY_ROLES:
         raise WbError("--brief is for planner and job workbenches (create with --role)")
     if role in READ_ONLY_ROLES:
-        if args.issue or args.prompt or args.prompt_stdin or args.approved_stdin:
+        if args.issue or args.prompt or args.prompt_stdin or (args.approved_stdin and not target):
             raise WbError(f"a {role} run takes only --brief")
         brief = (sys.stdin.read() if args.brief == "-" else args.brief or "").strip()
         if not brief:
@@ -2154,11 +2174,17 @@ def cmd_run(args: argparse.Namespace) -> None:
             raise WbError(f"the brief is longer than {limit} characters")
         run_id = new_run_id()
         mode = "job" if role == "job" else "plan"
+        env = {"WB_BRIEF": brief}
+        extra = {}
+        if target:
+            # The approved text of the issue to refine, and its sub-issues.
+            env["WB_TARGET"] = json.dumps({"ref": target, **approved}, ensure_ascii=False)
+            extra["target"] = target
         meta = start_run(cfg, wb, run_id, ["run-issue.sh", mode, wb["repos"][0]],
                          {"kind": mode, "repo": wb["repos"][0], "brief": brief,
-                          "issue_title": brief.splitlines()[0][:120],
+                          "issue_title": brief.splitlines()[0][:120], **extra,
                           **{k: v for k, v in (("started_by", args.by),) if v}},
-                         {"WB_BRIEF": brief})
+                         env)
         if args.json:
             print(json.dumps(meta))
             return
@@ -2661,6 +2687,8 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--approved-stdin", action="store_true",
                    help='run this version of the issue instead of reading it from GitHub: '
                         'JSON {"title", "body"} on stdin')
+    s.add_argument("--target", help="planner runs: refine this issue or plan (OWNER/REPO#N); "
+                                    "needs --approved-stdin with its title, body and subIssues")
     s.add_argument("--plan", help="plan ID, recorded in run.json (needs --approved-stdin)")
     s.add_argument("--title", help="issue title, recorded in run.json")
     s.add_argument("--by", choices=["user", "scheduler"], help="recorded in run.json")

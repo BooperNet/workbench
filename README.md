@@ -280,7 +280,25 @@ reads the repos and docs, looks at the stored credentials, researches with the
 allowed hosts, calls `propose_plan` once and ends with `PROPOSED: <proposal
 id>`, `BLOCKED: …` or `FAILED: …`. `wb` records `kind: "plan"` and `proposal`
 in `run.json`. A planner run that ends without a stored proposal counts as
-failed. Review proposals with `bin/wb proposals x`. Rebuild the image
+failed. Review proposals with `bin/wb proposals x`.
+
+**Refining.** Feedback on a proposal is a normal resume of the planner run
+(`bin/wb resume x <run> "fewer issues"`): the session and its research are
+kept, the agent calls `propose_plan` again and the revision goes up. A run has
+at most 5 revisions; the tool refuses a sixth. To refine an existing plan or
+issue, start a planner run with `--target OWNER/REPO#N`:
+
+```sh
+echo '{"title": "...", "body": "...", "subIssues": [{"ref": "o/r#8", "title": "...", "body": "..."}]}' \
+  | bin/wb run x --target o/r#7 --approved-stdin --brief "split the cache issue"
+```
+
+The stdin is the same shape as `--approved-stdin` plus the existing
+`subIssues`. The prompt shows the agent that approved text, and the proposal
+then holds edits: issues with `replaces: <issue ref>` carry the complete new
+title and body, issues without it are new, and `dependsOn` may name existing
+issue refs. The agent never writes to the issue; the control plane applies an
+edit only when you accept it. Rebuild the image
 (`bin/wb build`, then `recreate`) to get the prompt.
 
 **What survives a resume.** A resume continues the same Claude session in the
