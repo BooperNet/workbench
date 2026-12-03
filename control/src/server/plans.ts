@@ -181,6 +181,8 @@ export interface PlanDeps {
   checkUsage(): Promise<void>;
   audit(action: string, target: string, detail?: string, actor?: string): void;
   now(): number;
+  /** Jobs' runs count toward the limit, and a waiting job goes first. */
+  jobs?: { running(): number; waiting(): boolean };
 }
 
 const MIN_CHECK_GAP_MS = 10 * 60_000;
@@ -523,6 +525,26 @@ export class Plans {
 
   // --- automatic merging (see merger.ts) ----------------------------------------------
 
+  /** Whether a job may start now: below the limit, and usage allows it. */
+  async canStartJob(): Promise<{ ok: boolean; why?: string }> {
+    if (this.atCapacity()) return { ok: false, why: `${this.inProgress()} of ${this.saved.quota.maxRuns} runs are going` };
+    return this.checkQuota();
+  }
+
+  /** The merge bot's record of the issue this PR finished, with its approved text. */
+  mergeRecord(repo: string, pr: number): { ref: string; title?: string; body?: string } | undefined {
+    const inRepo = (r: string) => r.slice(0, r.lastIndexOf("#")).toLowerCase() === repo.toLowerCase();
+    const hit = Object.entries(this.saved.merged ?? {}).find(([r, m]) => inRepo(r) && m.pr === pr);
+    if (!hit) return undefined;
+    const [ref] = hit;
+    for (const q of this.queues()) {
+      for (const [r, rec] of Object.entries(q.records)) {
+        if (r.toLowerCase() === ref && rec.approved) return { ref: r, title: rec.approved.content.title, body: rec.approved.content.body };
+      }
+    }
+    return { ref };
+  }
+
   isMerged(ref: IssueRef): boolean { return Object.hasOwn(this.saved.merged ?? {}, ref.toLowerCase()); }
 
   /** As many runs as allowed are starting or going: nothing new may start or resume. */
@@ -581,7 +603,7 @@ export class Plans {
         if (r.attempt?.outcome === "starting" || r.attempt?.outcome === "running") keys.add(`${q.id} ${ref}`);
       }
     }
-    return keys.size;
+    return keys.size + (this.deps.jobs?.running() ?? 0);
   }
 
   /** Bring attempts up to date with wb's run records. */
@@ -699,6 +721,10 @@ export class Plans {
     const next = pickNext(queues, this.deps.userLogin, merged);
     if (!next) return;
     const { ref } = next.issue;
+    if (this.deps.jobs?.waiting()) {
+      this.holding = `${ref}: a release review goes first.`;
+      return;
+    }
     if (this.atCapacity()) {
       this.holding = `${ref}: ${this.inProgress()} of ${this.saved.quota.maxRuns} runs are going. It starts when one ends.`;
       return;

@@ -293,6 +293,46 @@ for it; review it as usual. **To stop it:** remove `dependabot` from
 `config.json`, or a repository from its list. That's checked again before each
 change.
 
+## Jobs
+
+Standing tasks the control plane runs in their own workbench, with role `job`:
+read-only access, headless, and runs that start from the job's instructions.
+A job hands in its result with the `submit_result` tool. That's data only: the
+control plane checks it against the job's format before anything is done with
+it. Jobs are defined in [`jobs/`](../jobs), which comes with the release, so a
+job can't widen itself. Their runs count toward the limit on runs at once and
+the usage reserve, and a waiting job goes before plan issues.
+
+### Release review
+
+For each open release PR in deploy (one that changes `release.json`), once per
+head commit:
+
+1. The control plane works out which PRs the release brings, who merged them,
+   and for the merge bot's merges, its record of the approved issue. A merge
+   by anyone else, a merge bot merge without a record, or a commit without a
+   PR fails the review whatever the model says.
+2. It posts `release-review` as "in progress" and starts a run in the
+   `release-review` workbench with the job's instructions and those facts.
+   The workbench can read the apps' repositories, not deploy.
+3. It posts the result: **failure** for a high finding, the control plane's
+   own problems, files the reviewer didn't get to, a run that ended without a
+   valid result, or one that took longer than the job's `maxMinutes`.
+   Everything else passes, with its findings listed. Text from the model is
+   made inert first: no mentions, links, images or HTML.
+
+The reviewer can only fail a release, never approve one: you can still merge.
+It's off unless `config.json` has
+
+```json
+"release_review": { "app_id": "…", "installation_id": "…", "owner": "BooperNet" }
+```
+
+and the Podman secret `review_bot_key` (`REVIEW_APP_KEY_FILE`) exists. **The
+review App** needs Checks (write), Contents and Pull requests (read) and
+Metadata, and is installed on deploy only. Its key is only in the control
+plane. Never install the agents' App on deploy.
+
 ## Deploy
 
 The control plane, the gateway and workbench images, and `wb` are released
@@ -352,7 +392,7 @@ container uses, or other stacks' images. It is not hooked into compose.
 
 Secrets used: `workbench_access_aud`, `phone_remote_allowed_emails` (the same
 Access email list), `wb_github_app_key`, `wb_github_client_secret`,
-`merge_bot_key`, `deps_bot_key`.
+`merge_bot_key`, `deps_bot_key`, `review_bot_key`.
 
 | Path | Auth | What |
 | --- | --- | --- |

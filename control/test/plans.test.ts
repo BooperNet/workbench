@@ -180,6 +180,26 @@ describe("scheduling", () => {
     expect(w.started.map((s) => s.number)).toEqual([1, 2]);
   });
 
+  it("lets a waiting release review go first, and counts its run toward the limit", async () => {
+    const { w, deps, plans } = await ready(A, B);
+    const jobs = { running: 0, waiting: true };
+    deps.jobs = { running: () => jobs.running, waiting: () => jobs.waiting };
+    await plans.schedule();
+    expect(w.started).toEqual([]);
+    expect(plans.holding).toContain("release review goes first");
+    jobs.waiting = false;
+    jobs.running = 1;
+    plans.setQuota({ ...DEFAULT_QUOTA, maxRuns: 1 });
+    expect(plans.atCapacity()).toBe(true);
+    expect(await plans.canStartJob()).toMatchObject({ ok: false });
+    await plans.schedule();
+    expect(w.started).toEqual([]);
+    jobs.running = 0;
+    expect(await plans.canStartJob()).toEqual({ ok: true });
+    await plans.schedule();
+    expect(w.started).toHaveLength(1);
+  });
+
   it("reads paused plans too, about once a minute, without running them", async () => {
     const { w, plans } = setup();
     const { id } = plans.add(NEW);
