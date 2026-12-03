@@ -37,6 +37,47 @@ def proposal(**kw):
             "risks": ["slow"], "questions": ["which region?"], **kw}
 
 
+class SubmitResult(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.api = AgentApi(self.dir.name)
+
+    def submit(self, result):
+        return self.api.call("submit_result", {"result": result}, AGENT, lambda h: False)
+
+    def stored(self):
+        path = os.path.join(self.dir.name, "results.jsonl")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [json.loads(x) for x in f]
+
+    def test_stored_as_data(self):
+        text = self.submit({"verdict": "pass", "findings": []})
+        [e] = self.stored()
+        self.assertEqual((e["event"], e["run"], e["result"]), ("result", "r1", {"verdict": "pass", "findings": []}))
+        self.assertRegex(e["id"], r"^jr-[0-9a-f]{8}$")
+        self.assertIn(f"SUBMITTED: {e['id']}", text)
+
+    def test_refused(self):
+        for result, why in (("text", "must be an object"), ([1], "must be an object"),
+                            ({"x": "a" * (101 * 1024)}, "larger than"),
+                            ({"evidence": "token ghp_" + "A" * 36}, "don't quote it")):
+            with self.assertRaises(ToolError) as cm:
+                self.submit(result)
+            self.assertIn(why, str(cm.exception))
+        self.assertEqual(self.stored(), [])
+        with self.assertRaises(ToolError):
+            self.api.call("submit_result", {"result": {}, "extra": 1}, AGENT, lambda h: False)
+
+    def test_daily_limit(self):
+        for _ in range(50):
+            self.submit({"verdict": "pass"})
+        with self.assertRaises(ToolError):
+            self.submit({"verdict": "pass"})
+
+
 class ProposePlan(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()

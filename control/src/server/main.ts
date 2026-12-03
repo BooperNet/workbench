@@ -15,7 +15,8 @@ const work = () => { void control.tick(); void control.schedule(); };
 work();
 const ticker = setInterval(work, 5000);
 const merges = setInterval(() => { void control.mergeRound(); }, 20_000);
+const jobs = setInterval(() => { void control.jobsRound(); }, 60_000);
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
-  process.on(sig, () => { clearInterval(ticker); clearInterval(merges); void app.close().then(() => process.exit(0)); });
+  process.on(sig, () => { clearInterval(ticker); clearInterval(merges); clearInterval(jobs); void app.close().then(() => process.exit(0)); });
 }

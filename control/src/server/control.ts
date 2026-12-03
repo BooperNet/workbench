@@ -7,7 +7,9 @@ import { join } from "node:path";
 import type {
   AgentRequest, AuditEntry, Credential, Decision, EgressEntry, ManagedRepo, NetworkRule, NotifyInfo, PullRequest, Run, RunEvent, Workbench, WorkbenchSpec,
 } from "../shared/types.ts";
-import { parseAutomerge, type Automerge, type Config } from "./config.ts";
+import { parseAutomerge, parseReleaseReview, type Automerge, type Config, type ReleaseReviewConfig } from "./config.ts";
+import { loadJob, ReleaseReview, type JobDefinition } from "./jobs.ts";
+import { ReviewGitHub } from "./review-github.ts";
 import { CommandError, Locks, wbError, type Exec } from "./exec.ts";
 import type { GitHub, OpenIssue } from "./github.ts";
 import { DEPS_PERMISSIONS, MergeGitHub } from "./merge-github.ts";
@@ -79,6 +81,7 @@ export class Control {
   readonly ops: PlanOps;
   readonly planner: Planner;
   readonly merger: Merger;
+  readonly releaseReview: ReleaseReview;
   readonly depsMerger: DependabotMerger;
   readonly plannerName: string;
   private ticking = false;
@@ -106,6 +109,7 @@ export class Control {
       start: (input) => this.startPlanRun(input),
       checkUsage: async () => { await this.locks.run("usage", () => this.wb(["usage", "--check", "--json"])); },
       now: () => Date.now(),
+      jobs: { running: () => this.releaseReview?.running() ?? 0, waiting: () => !!this.releaseReview?.waiting && !!this.reviewConfig() },
     });
     this.merger = new Merger({
       plans: this.plans, audit, user: userLogin,
@@ -117,6 +121,36 @@ export class Control {
       available: (name) => this.available(name),
       sendBack: async (name, runId, message) => { await this.resume(name, runId, message, "merge bot"); },
       notify: (name) => this.notifier.add(name, "merge"),
+      now: () => Date.now(),
+    });
+    // The release review: its own App, which can only write checks in deploy.
+    const reviewOwner = this.reviewConfig()?.owner ?? "BooperNet";
+    this.releaseReview = new ReleaseReview(cfg.dataDir, {
+      api: new ReviewGitHub(github, () => {
+        const r = this.reviewConfig();
+        return r && cfg.github.reviewKeyFile ? { appId: r.appId, installationId: r.installationId, keyFile: cfg.github.reviewKeyFile } : undefined;
+      }, `${reviewOwner}/deploy`),
+      job: () => loadJob(cfg.jobsDir!, "release-review"),
+      facts: () => ({
+        owner: reviewOwner, user: userLogin, mergeBot: this.automerge()?.login, depsBot: this.automerge()?.dependabot?.login,
+        mergeRecord: (repo, pr) => this.plans.mergeRecord(repo, pr),
+      }),
+      ensureWorkbench: (job) => this.ensureJobWorkbench(job),
+      canStart: async (name) => {
+        if (this.state.workbench(name, [], 0) && !(await this.available(name))) return { ok: false, why: `${name} is busy` };
+        return this.plans.canStartJob();
+      },
+      startRun: async (name, text) => (await this.locks.run(`wb:${name}`,
+        () => this.wbJson<{ id: string }>(["run", name, "--brief", "-", "--by", "scheduler", "--json"], text))).id,
+      stopRun: async (name, run) => { await this.wb(["stop", name, "--run", run]); },
+      runState: (name, run) => {
+        const r = this.state.runs(name).find((x) => x.id === run);
+        if (!r) return undefined;
+        const finished = !["queued", "running"].includes(r.status);
+        return { status: r.status, finished, result: finished ? this.state.jobResult(name, run) : undefined };
+      },
+      audit: (action, target, detail) => this.audit(action, target, detail, "release review"),
+      notify: () => this.notifier.add("release-review", "review"),
       now: () => Date.now(),
     });
     // Its own App and key: only it may bypass the protected-files ruleset.
@@ -170,8 +204,10 @@ export class Control {
 
   // --- the planner ------------------------------------------------------------
 
+  /** The planner, or a job workbench: neither may be used by plans or for issues. */
   isPlanner(name: string): boolean {
-    return name === this.plannerName || this.state.workbench(name, [], 0)?.role === "planner";
+    const role = this.state.workbench(name, [], 0)?.role;
+    return name === this.plannerName || role === "planner" || role === "job";
   }
 
   /** Reuses the planner workbench, or creates it. Its repos become the ones picked. */
@@ -249,6 +285,35 @@ export class Control {
   /** Dependabot merges: off without their own key, or if config.json doesn't list repositories for them. */
   private dependabot() {
     return this.cfg.github.depsKeyFile ? this.automerge()?.dependabot : undefined;
+  }
+
+  /** The release review: off without its App, key and jobs folder. */
+  private reviewConfig(): ReleaseReviewConfig | undefined {
+    if (!this.cfg.github.reviewKeyFile || !this.cfg.jobsDir) return undefined;
+    try {
+      return parseReleaseReview(JSON.parse(readFileSync(join(this.cfg.wbHome, "config.json"), "utf8")));
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The job's own workbench: read-only access to the job's repositories, nothing else. */
+  private async ensureJobWorkbench(job: JobDefinition): Promise<void> {
+    const cur = this.state.workbench(job.workbench, [], 0);
+    if (cur) {
+      if (cur.role !== "job") throw new CommandError(`${job.workbench} exists and isn't a job workbench`, 409);
+      return;
+    }
+    await this.createWorkbench({ name: job.workbench, role: "job", spec: {
+      grants: job.repos.map((repo) => ({ repo, contents: "read", pullRequests: "read", issues: "read", actions: "none", checks: "read" })),
+      hosts: [], credentials: [], variables: [], logOnly: false } });
+    this.audit("created workbench", job.workbench, `job ${job.name}: read-only ${job.repos.join(", ")}`, "release review");
+  }
+
+  /** One round of jobs. Separate from tick: GitHub and starting runs can be slow. */
+  async jobsRound(): Promise<void> {
+    if (!this.reviewConfig()) return;
+    await this.releaseReview.round().catch((e) => logError("release review", e));
   }
 
   /** One round of automatic merging. Separate from tick: GitHub can be slow. */
@@ -490,7 +555,7 @@ export class Control {
 
   // --- workbenches ----------------------------------------------------------
 
-  async createWorkbench(input: { name: string; spec: WorkbenchSpec; role?: "planner"; startIssue?: { repo: string; number: number }; startPrompt?: string }): Promise<Workbench> {
+  async createWorkbench(input: { name: string; spec: WorkbenchSpec; role?: "planner" | "job"; startIssue?: { repo: string; number: number }; startPrompt?: string }): Promise<Workbench> {
     const { name, spec } = input;
     if (!NAME_RE.test(name)) throw new CommandError("name: lower-case letters, digits and dashes, max 20");
     await this.checkRepos(spec.grants.map((g) => g.repo));
@@ -553,6 +618,7 @@ export class Control {
     const w = this.getWorkbench(name, await this.containers());
     if (w.mode !== "headless") throw new CommandError("runs need a headless workbench");
     if (w.role === "planner") throw new CommandError("a planner takes a brief: start it from the planner page");
+    if (w.role === "job") throw new CommandError("a job workbench only runs its job");
     const prompt = t.prompt?.trim() ?? "";
     if (prompt.length > 8000) throw new CommandError("the prompt is longer than 8000 characters");
     const args = ["run", name, "--by", "user", "--json"];

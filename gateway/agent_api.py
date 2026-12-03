@@ -11,6 +11,8 @@ The user's decisions come back inside the gateway's policy (``agent``), and
 the access itself is ordinary policy. Status reports go to
 ``/logs/status.jsonl``. Plan proposals (``propose_plan``) are data only and go to
 ``/logs/proposals.jsonl``; a later one from the same run replaces the earlier.
+Job results (``submit_result``) are data only too, in ``/logs/results.jsonl``:
+the control plane checks them against the job's own format.
 """
 
 from __future__ import annotations
@@ -39,6 +41,8 @@ MAX_VALUE = 500
 MAX_ISSUES = 40
 MAX_PROPOSAL = 100 * 1024
 MAX_PROPOSALS_PER_DAY = 20
+MAX_RESULT = 100 * 1024
+MAX_RESULTS_PER_DAY = 50
 MAX_LIST = 40  # entries in any one list of a proposal
 MAX_TEXT = 20000  # a long text: summary, issue body
 MAX_OPTION = 200
@@ -153,6 +157,11 @@ TOOLS = [
          "risks": {"type": "array", "maxItems": MAX_LIST, "items": {"type": "string"}},
          "questions": {"type": "array", "maxItems": MAX_LIST, "items": {"type": "string"}}},
          optional=("workbench", "needs", "risks", "questions"))},
+    {"name": "submit_result",
+     "description": "Job workbenches only: hand in the job's result, in the format its "
+                    "instructions give. It is data only and grants nothing. Calling it again "
+                    f"replaces your earlier result. Limit: {MAX_RESULT // 1024} KB.",
+     "inputSchema": _schema({"result": {"type": "object", "description": "The result."}})},
     {"name": "check_requests",
      "description": "List your requests and questions in this run, with the user's decisions "
                     "and answers.",
@@ -235,17 +244,22 @@ def looks_like_secret(text: str) -> bool:
                for m in LONG_RE.findall(text))
 
 
-def reject_secrets(value: Any) -> None:
+PROPOSAL_SECRET = ("the proposal contains something that looks like a credential value; never "
+                   "put values in a proposal, only names")
+RESULT_SECRET = ("the result contains something that looks like a credential value; don't quote "
+                 "it: say what it is and where (file and line)")
+
+
+def reject_secrets(value: Any, why: str = PROPOSAL_SECRET) -> None:
     if isinstance(value, str):
         if looks_like_secret(value):
-            raise ToolError("the proposal contains something that looks like a credential "
-                            "value; never put values in a proposal, only names")
+            raise ToolError(why)
     elif isinstance(value, list):
         for v in value:
-            reject_secrets(v)
+            reject_secrets(v, why)
     elif isinstance(value, dict):
         for v in value.values():
-            reject_secrets(v)
+            reject_secrets(v, why)
 
 
 def find_cycle(deps: dict[str, list[str]]) -> list[str] | None:
@@ -526,6 +540,25 @@ class AgentApi:
                 "proposal: nothing in it is granted until the user accepts it. Calling "
                 "propose_plan again replaces it.")
 
+    def _submit(self, agent: dict[str, Any], args: dict[str, Any]) -> str:
+        result = args.get("result")
+        if not isinstance(result, dict):
+            raise ToolError("result must be an object")
+        reject_secrets(result, RESULT_SECRET)
+        if len(json.dumps(result, separators=(",", ":"))) > MAX_RESULT:
+            raise ToolError(f"the result is larger than {MAX_RESULT // 1024} KB")
+        run = agent.get("run")
+        with self._lock:
+            entries = [e for e in self._read("results.jsonl") if e.get("event") == "result"]
+            if self._today(entries) >= MAX_RESULTS_PER_DAY:
+                raise ToolError("too many results in the last 24 hours")
+            rid = "jr-" + secrets.token_hex(4)
+            self._append("results.jsonl", {
+                "event": "result", "id": rid, "run": run,
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "result": result})
+        return (f"Result {rid} was recorded. Calling submit_result again replaces it. "
+                f"End with SUBMITTED: {rid}.")
+
     def call(self, name: str, args: dict[str, Any], agent: dict[str, Any], allowed: Any) -> str:
         tool = next((t for t in TOOLS if t["name"] == name), None)
         if tool is None:
@@ -551,6 +584,8 @@ class AgentApi:
             return "Recorded."
         if name == "propose_plan":
             return self._propose(agent, args)
+        if name == "submit_result":
+            return self._submit(agent, args)
         if name == "ask_user":
             return self._ask(agent, args)
         reason = clean(args.get("reason"), "reason", MAX_REASON)

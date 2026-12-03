@@ -122,8 +122,9 @@ export interface NetworkRule {
 export interface Workbench {
   name: string;
   mode: WorkbenchMode;
-  /** A planner only reads, and its runs end in plan proposals. */
-  role?: "coder" | "planner";
+  /** A planner only reads, and its runs end in plan proposals. A job workbench
+   * only reads, and runs one of the control plane's jobs. */
+  role?: "coder" | "planner" | "job";
   state: WorkbenchState;
   /** Linked plan (setup comes from it), or undefined for a standalone workbench. */
   plan?: string;
@@ -176,7 +177,7 @@ export interface Run {
   issueTitle: string;
   /** Your instructions, if the run was started with a prompt. */
   prompt?: string;
-  kind: "issue" | "prompt" | "resume" | "plan";
+  kind: "issue" | "prompt" | "resume" | "plan" | "job";
   /**
    * Rounds of the run: the first, plus one per resume. A resumed run stays
    * one run; its status, outcome and session are the latest round's, its

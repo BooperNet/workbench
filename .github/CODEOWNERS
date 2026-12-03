@@ -28,6 +28,9 @@ README.md                      @bjornarfl
 .claude/                       @bjornarfl
 .vscode/                       @bjornarfl
 
+# Jobs: their instructions and access.
+/jobs/                         @bjornarfl
+
 # What agents can reach and do, also its tests.
 /bin/                          @bjornarfl
 /gateway/                      @bjornarfl
@@ -49,6 +52,9 @@ README.md                      @bjornarfl
 /control/src/server/plans.ts         @bjornarfl
 /control/src/server/plan-ops.ts      @bjornarfl
 /control/src/server/planner.ts       @bjornarfl
+/control/src/server/jobs.ts          @bjornarfl
+/control/src/server/review-github.ts @bjornarfl
+/control/test/jobs.test.ts           @bjornarfl
 /control/test/merger.test.ts         @bjornarfl
 /control/test/hardening.test.ts      @bjornarfl
 /control/test/review.test.ts         @bjornarfl
