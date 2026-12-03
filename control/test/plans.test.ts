@@ -180,6 +180,21 @@ describe("scheduling", () => {
     expect(w.started.map((s) => s.number)).toEqual([1, 2]);
   });
 
+  it("records the PRs of one issue as merged one by one, and is done only with the last", async () => {
+    const { plans, id } = await ready(A, B);
+    await plans.schedule();
+    const at = plans.queue(id).records[A]!.attempt!.at;
+    plans.recordMerged(id, A, at, { pr: 7, head: "h", commit: "c" }, false);
+    expect(plans.isMerged(A)).toBe(false);
+    expect(plans.mergedFor(A, at)).toEqual([7]);
+    expect(plans.prTaken("O/r", 7, B)).toBe(true);
+    expect(plans.prTaken("O/r", 7, A)).toBe(false);
+    expect(plans.mergeRecord("O/r", 7)?.ref).toBe(A);
+    plans.recordMerged(id, A, at, { pr: 8, head: "h", commit: "c" });
+    expect(plans.isMerged(A)).toBe(true);
+    expect(plans.mergedFor(A, at)).toEqual([8]);
+  });
+
   it("lets a waiting release review go first, and counts its run toward the limit", async () => {
     const { w, deps, plans } = await ready(A, B);
     const jobs = { running: 0, waiting: true };

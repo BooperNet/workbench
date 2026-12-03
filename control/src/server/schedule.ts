@@ -114,7 +114,7 @@ export function statusOf(i: QueueIssue, r: IssueRecord | undefined, userLogin: s
       state: "review",
       why: r.merge?.why ?? (r.attempt.result === "done"
         ? "Finished without a PR. Check the result, then mark it as done."
-        : "Its run opened a pull request. Merge it, and the issue is done."),
+        : "Its run opened a pull request. Merge it (all of them, if there are several), and the issue is done."),
     };
     case "failed": return { state: "failed", why: "Its run failed. Run it again when you're ready." };
   }

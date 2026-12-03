@@ -154,6 +154,11 @@ interface Saved {
   past?: Record<IssueRef, Attempt>;
   /** Automatic merges by issue (lower case). Kept when a plan is removed. */
   merged?: Record<string, MergeDone>;
+  /**
+   * PRs merged for an issue whose run has more to do (another PR, or one that
+   * is not merged yet). The issue is done, and in `merged`, with the last one.
+   */
+  mergedPrs?: Record<string, MergeDone[]>;
 }
 
 /** A run as recorded by wb: the thread's newest status and total output. */
@@ -169,6 +174,8 @@ export interface RunInfo {
   rounds: number;
   /** As the agent named it, so it can be any PR. */
   pr?: string;
+  /** Every PR the run's last PR line named, the first one included. */
+  prs?: string[];
 }
 
 export interface StartInput {
@@ -551,7 +558,7 @@ export class Plans {
   /** The merge bot's record of the issue this PR finished, with its approved text. */
   mergeRecord(repo: string, pr: number): { ref: string; title?: string; body?: string } | undefined {
     const inRepo = (r: string) => r.slice(0, r.lastIndexOf("#")).toLowerCase() === repo.toLowerCase();
-    const hit = Object.entries(this.saved.merged ?? {}).find(([r, m]) => inRepo(r) && m.pr === pr);
+    const hit = this.mergedEntries().find(([r, m]) => inRepo(r) && m.pr === pr);
     if (!hit) return undefined;
     const [ref] = hit;
     for (const q of this.queues()) {
@@ -562,6 +569,17 @@ export class Plans {
     return { ref };
   }
 
+  /** Every merged PR, with the issue it belongs to: finished ones and those still waiting for the others. */
+  private mergedEntries(): [string, MergeDone][] {
+    return [...Object.entries(this.saved.merged ?? {}), ...Object.entries(this.saved.mergedPrs ?? {}).flatMap(([r, l]) => l.map((m): [string, MergeDone] => [r, m]))];
+  }
+
+  /** Numbers of the PRs already merged for this issue's current attempt. */
+  mergedFor(ref: IssueRef, attempt: string): number[] {
+    return this.mergedEntries().filter(([r, m]) => r === ref.toLowerCase() && m.attempt === attempt).map(([, m]) => m.pr);
+  }
+
+  /** The issue is done: its run said so and merged, or all its PRs are. */
   isMerged(ref: IssueRef): boolean { return Object.hasOwn(this.saved.merged ?? {}, ref.toLowerCase()); }
 
   /** As many runs as allowed are starting or going: nothing new may start or resume. */
@@ -574,7 +592,7 @@ export class Plans {
   /** This PR is another issue's. One PR can only finish one issue. */
   prTaken(repo: string, pr: number, ref: IssueRef): boolean {
     const inRepo = (r: string) => r.slice(0, r.lastIndexOf("#")).toLowerCase() === repo.toLowerCase();
-    return Object.entries(this.saved.merged ?? {}).some(([r, m]) => inRepo(r) && m.pr === pr && r !== ref.toLowerCase())
+    return this.mergedEntries().some(([r, m]) => inRepo(r) && m.pr === pr && r !== ref.toLowerCase())
       || this.queues().some((p) => Object.entries(p.records).some(([r, x]) =>
         r.toLowerCase() !== ref.toLowerCase() && inRepo(r) && x.merge?.pr === pr));
   }
@@ -591,11 +609,22 @@ export class Plans {
     });
   }
 
-  recordMerged(id: string, ref: IssueRef, attempt: string, done: Pick<MergeDone, "pr" | "head" | "commit">): void {
+  /**
+   * `last`: no PR of the run is left, so the issue is done. Otherwise the
+   * merge is only noted: the issue isn't done while its run has more to do.
+   */
+  recordMerged(id: string, ref: IssueRef, attempt: string, done: Pick<MergeDone, "pr" | "head" | "commit">, last = true): void {
     this.updateQueue(id, (p, s) => {
       const r = p.records[ref];
       if (r?.attempt?.at !== attempt) throw new CommandError("the issue has been run again", 409);
-      s.merged = { ...s.merged, [ref.toLowerCase()]: { at: this.iso(), attempt, ...done } };
+      const key = ref.toLowerCase();
+      const entry = { at: this.iso(), attempt, ...done };
+      if (last) {
+        s.merged = { ...s.merged, [key]: entry };
+        if (s.mergedPrs) delete s.mergedPrs[key];
+      } else {
+        s.mergedPrs = { ...s.mergedPrs, [key]: [...(s.mergedPrs?.[key] ?? []).filter((m) => m.pr !== done.pr), entry] };
+      }
       delete r.merge;
     });
   }
@@ -692,6 +721,7 @@ export class Plans {
         // Run again by the user: it isn't done until its new PR is merged.
         delete r.merge;
         if (s.merged && Object.hasOwn(s.merged, ref.toLowerCase())) delete s.merged[ref.toLowerCase()];
+        if (s.mergedPrs && Object.hasOwn(s.mergedPrs, ref.toLowerCase())) delete s.mergedPrs[ref.toLowerCase()];
       });
       try {
         const run = await this.deps.start({
@@ -851,6 +881,7 @@ function parseSaved(text: string): Saved {
     || (s.standalone !== undefined && (!Array.isArray(s.standalone) || s.standalone.some((q) => records(q) || !q.issue?.id || !q.id.startsWith("si-"))))
     || (s.past !== undefined && (typeof s.past !== "object" || s.past === null))
     || (s.merged !== undefined && (typeof s.merged !== "object" || s.merged === null))
+    || (s.mergedPrs !== undefined && (typeof s.mergedPrs !== "object" || s.mergedPrs === null))
     || (s.proposals !== undefined && (typeof s.proposals !== "object" || s.proposals === null))) {
     throw new Error("plans.json can't be read. Fix or restore it: starting without it could run issues again.");
   }

@@ -134,6 +134,53 @@ describe("merging", () => {
     expect(s.w.runs.map((r) => r.issue)).toEqual([1, 2]);
   });
 
+  it("merges every PR of a run, and the issue is done only with the last", async () => {
+    const s = await review();
+    Object.assign(s.w.runs[0]!, { prs: ["https://github.com/O/r/pull/7", "https://github.com/O/r/pull/8"] });
+    s.w.pulls[8] = pull(8, { branch: "wb/issue-1-b" });
+    expect(s.handling("O/r", 8)).toEqual({ why: undefined, needsUser: false }); // any PR of the run
+    await s.round();
+    expect(s.w.merges).toEqual([`7 ${HEAD}`]);
+    expect(s.status().state).toBe("review"); // its run is not finished with this
+    expect(s.status(2).state).toBe("waiting");
+    expect(s.plans.prTaken("O/r", 7, B)).toBe(true);
+    expect(s.plans.mergeRecord("O/r", 7)).toMatchObject({ ref: A });
+    s.restart();
+    await s.round();
+    expect(s.w.merges).toEqual([`7 ${HEAD}`, `8 ${HEAD}`]);
+    expect(s.status().state).toBe("done");
+    expect(s.status(2).state).toBe("ready");
+    await s.round();
+    expect(s.w.merges).toHaveLength(2);
+  });
+
+  it("skips the PRs of an earlier round that are merged, and finishes with the new one", async () => {
+    const s = await review();
+    Object.assign(s.w.runs[0]!, { prs: ["https://github.com/O/r/pull/7", "https://github.com/O/r/pull/8"] });
+    s.w.pulls[8] = pull(8, { branch: "wb/issue-1-b" });
+    await s.round();
+    expect(s.status().state).toBe("review");
+    // Resumed and ended again, naming only a new PR.
+    Object.assign(s.w.runs[0]!, { prs: ["https://github.com/O/r/pull/9"], pr: "https://github.com/O/r/pull/9", rounds: 2 });
+    s.w.pulls[9] = pull(9, { branch: "wb/issue-1-c" });
+    await s.round();
+    expect(s.w.merges).toEqual([`7 ${HEAD}`, `9 ${HEAD}`]);
+    expect(s.status().state).toBe("done");
+  });
+
+  it("shows what it does for each of a run's PRs, and refuses one that isn't in the repository", async () => {
+    const s = await review();
+    Object.assign(s.w.runs[0]!, { prs: ["https://github.com/O/r/pull/7", "https://github.com/O/r/pull/8"] });
+    s.w.pulls[7]!.draft = true; // so nothing is merged yet
+    await s.round();
+    expect(s.handling("O/r", 8)).toMatchObject({ needsUser: true });
+    expect(s.handling("O/r", 9)).toBeUndefined();
+    Object.assign(s.w.runs[0]!, { prs: ["https://github.com/O/r/pull/7", "https://github.com/O/other/pull/8"] });
+    await s.round();
+    expect(s.w.merges).toEqual([]);
+    expect(s.state()?.needsUser).toBe(true);
+  });
+
   it("is off without config, for other repositories and for paused plans", async () => {
     const s = await review();
     const configs: (MergeConfig | undefined)[] = [undefined, { login: BOT, agent: AGENT, repos: {} }, { login: BOT, agent: AGENT, repos: { "o/other": "ci / result" } }];
