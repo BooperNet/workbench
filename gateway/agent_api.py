@@ -43,6 +43,7 @@ MAX_PROPOSAL = 100 * 1024
 MAX_PROPOSALS_PER_DAY = 20
 MAX_RESULT = 100 * 1024
 MAX_RESULTS_PER_DAY = 50
+MAX_REVISIONS = 5  # propose_plan calls per run
 MAX_LIST = 40  # entries in any one list of a proposal
 MAX_TEXT = 20000  # a long text: summary, issue body
 MAX_OPTION = 200
@@ -56,6 +57,7 @@ HOST_RE = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-
 ENV_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
 CRED_RE = re.compile(r"^[a-z][a-z0-9-]{1,39}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
+ISSUE_REF_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+#[1-9][0-9]{0,8}$")
 # Names that resolve inside the host or its networks, never public services.
 INTERNAL_SUFFIXES = (".internal", ".local", ".localhost", ".localdomain", ".lan", ".home.arpa")
 
@@ -142,7 +144,8 @@ TOOLS = [
                     "replaces your earlier proposal. Never put credential values in it. "
                     f"Limits: {MAX_ISSUES} issues, {MAX_PROPOSAL // 1024} KB. Fields: "
                     "issues[] {key, title, body, repo, priority P0|P1|P2, "
-                    "dependsOn[] (keys, acyclic), phase}; workbench {grants[] {repo, contents, "
+                    "dependsOn[] (keys, acyclic; or existing issue refs), phase, replaces (optional: "
+                    "the OWNER/NAME#N ref of an existing issue this one edits)}; workbench {grants[] {repo, contents, "
                     "pullRequests, issues, actions, checks: none|read|write}, hosts[], "
                     "credentials[] {name (must exist in list_credentials), envVar}, "
                     "variables[] {name, value}}; needs {credentials[] {name, description, "
@@ -402,10 +405,10 @@ class AgentApi:
                                      "options": options}, context)
 
     def _proposal_issues(self, raw: Any) -> list[dict[str, Any]]:
-        issues, keys = [], set()
+        issues, keys, replaced = [], set(), set()
         for i, it in enumerate(_list(raw, "issues", MAX_ISSUES), 1):
             it = _obj(it, f"issues[{i}]", ("key", "title", "body", "repo", "priority",
-                                          "dependsOn", "phase"))
+                                          "dependsOn", "phase"), ("replaces",))
             key = clean(it["key"], "key", 40)
             if not KEY_RE.match(key):
                 raise ToolError(f"issue key {key[:40]!r} must be letters, digits, . _ -")
@@ -417,12 +420,23 @@ class AgentApi:
                 raise ToolError(f"issue {key}: repo must be OWNER/NAME")
             if it["priority"] not in ("P0", "P1", "P2"):
                 raise ToolError(f"issue {key}: priority must be P0, P1 or P2")
-            deps = [clean(d, "dependsOn entry", 40) for d in _list(it["dependsOn"], "dependsOn")]
+            deps = [clean(d, "dependsOn entry", 140) for d in _list(it["dependsOn"], "dependsOn")]
+            replaces = None
+            if it.get("replaces") is not None:
+                replaces = clean(it["replaces"], "replaces", 160)
+                if not ISSUE_REF_RE.match(replaces):
+                    raise ToolError(f"issue {key}: replaces must be an issue ref OWNER/NAME#N")
+                if replaces.lower() in replaced:
+                    raise ToolError(f"{replaces} is replaced by two issues")
+                replaced.add(replaces.lower())
             issues.append({"key": key, "title": _line(it["title"], "title", MAX_SHORT),
                            "body": clean(it["body"], "body", MAX_TEXT), "repo": repo,
                            "priority": it["priority"],
-                           "dependsOn": deps, "phase": _line(it["phase"], "phase", 60)})
-        graph = {i["key"]: i["dependsOn"] for i in issues}
+                           "dependsOn": deps, "phase": _line(it["phase"], "phase", 60),
+                           **({"replaces": replaces} if replaces else {})})
+        # An existing issue (OWNER/NAME#N) can be named as a dependency.
+        graph = {i["key"]: [d for d in i["dependsOn"] if not ISSUE_REF_RE.match(d)]
+                 for i in issues}
         for k, deps in graph.items():
             for d in deps:
                 if d not in graph:
@@ -531,6 +545,9 @@ class AgentApi:
                 raise ToolError("too many proposals in the last 24 hours")
             revision = 1 + max((int(e.get("revision") or 0) for e in entries
                                 if e.get("run") == run), default=0)
+            if revision > MAX_REVISIONS:
+                raise ToolError(f"this proposal has reached the limit of {MAX_REVISIONS} "
+                                "revisions; end your run with BLOCKED and say what is open")
             pid = "pp-" + secrets.token_hex(4)
             self._append("proposals.jsonl", {
                 "event": "proposal", "id": pid, "run": run, "revision": revision,
