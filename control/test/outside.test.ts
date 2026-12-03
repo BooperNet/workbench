@@ -113,6 +113,27 @@ describe("pull requests", () => {
     expect(paths.filter((p) => p.includes("/check-runs"))).toEqual([expect.stringContaining(NEW)]);
   });
 
+  it("needs a review again after new commits, and says since which one", async () => {
+    const OLD = "c".repeat(40), HEAD = "abc";
+    const review = (state: string, commit: string, login = "me") => ({ state, commit_id: commit, user: { login } });
+    const read = async (reviews: unknown[]) => {
+      const { gh } = setup((path) => {
+        if (path.includes("/reviews")) return reviews;
+        if (path.includes("/check-runs")) return { check_runs: [] };
+        return /\/pulls\/1$/.test(path) ? pull(1, "O/hello") : [pull(1, "O/hello")];
+      });
+      const [p] = await gh.pulls(["O/hello"], () => undefined);
+      return { reviewState: p!.reviewState, reviewedEarlier: p!.reviewedEarlier };
+    };
+    expect(await read([review("CHANGES_REQUESTED", OLD)])).toEqual({ reviewState: "review-needed", reviewedEarlier: { state: "changes-requested", commit: OLD } });
+    expect(await read([review("APPROVED", OLD)])).toEqual({ reviewState: "review-needed", reviewedEarlier: { state: "approved", commit: OLD } });
+    expect(await read([review("CHANGES_REQUESTED", HEAD)])).toEqual({ reviewState: "changes-requested", reviewedEarlier: undefined });
+    expect(await read([review("CHANGES_REQUESTED", OLD), review("APPROVED", HEAD)])).toEqual({ reviewState: "approved", reviewedEarlier: undefined });
+    // A comment isn't a decision; an earlier request still is.
+    expect(await read([review("CHANGES_REQUESTED", OLD), review("COMMENTED", HEAD)])).toMatchObject({ reviewState: "review-needed", reviewedEarlier: { commit: OLD } });
+    expect(await read([])).toEqual({ reviewState: "review-needed", reviewedEarlier: undefined });
+  });
+
   it("knows a fork, also when it was deleted", async () => {
     const { gh } = setup(answer);
     expect(await Promise.all([1, 2, 3, 5].map(async (n) => (await gh.pullInfo("O/hello", n)).fork))).toEqual([false, true, true, true]);
