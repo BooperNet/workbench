@@ -1,4 +1,5 @@
-import type { CheckState, PlanIssueState, RunStatus, WorkbenchState } from "../../shared/types";
+import type { CheckState, PlanIssueState, PullRequest, RunStatus, WorkbenchState } from "../../shared/types";
+import { useStore } from "../store";
 import { Pill, type Tone } from "./ui";
 
 const RUN: Record<RunStatus, [Tone, string]> = {
@@ -34,7 +35,36 @@ const ISSUE: Record<PlanIssueState, [Tone, string]> = {
   closed: ["warn", "Closed, not done"], unapproved: ["neutral", "Not ready"], review: ["warn", "Your review"],
   deferred: ["neutral", "Deferred"], blocked: ["warn", "Blocked"], failed: ["danger", "Failed"],
 };
-export function IssuePill({ state }: { state: PlanIssueState }) {
-  const [tone, label] = ISSUE[state];
-  return <Pill tone={tone} dot={state === "running"}>{label}</Pill>;
+/**
+ * An issue in review whose run opened a PR: what the PR is waiting for.
+ * "Your review" only while it still needs your review. Undefined when the PR
+ * isn't open (merged, closed, or not read yet), and the plain label stays.
+ */
+export function prReviewLabel(pull: PullRequest | undefined, paused: boolean): [Tone, string, string?] | undefined {
+  if (!pull) return undefined;
+  if (pull.reviewState === "changes-requested") return ["warn", "Changes requested"];
+  if (pull.reviewState !== "approved") return pull.automerge?.needsUser ? ["warn", "Your review", pull.automerge.why] : ["warn", "Your review"];
+  if (paused) return ["neutral", "Approved · plan paused", "Pausing a plan also stops its merges. Resume it to merge."];
+  if (!pull.automerge) return ["neutral", "Approved · not merged", "The merge bot doesn't handle this PR. Merge it yourself."];
+  if (pull.automerge.needsUser) return ["warn", "Approved · needs you", pull.automerge.why];
+  return ["info", "Approved · merging", pull.automerge.why];
+}
+
+/** Pairs a plan issue with its open PR, from the PR's URL. */
+export function pullFor(pulls: PullRequest[], url: string | undefined): PullRequest | undefined {
+  const m = url && /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/.exec(url);
+  return m ? pulls.find((p) => p.repo.toLowerCase() === m[1]!.toLowerCase() && p.number === Number(m[2])) : undefined;
+}
+
+export function IssuePill({ state, pull, paused = false }: { state: PlanIssueState; pull?: PullRequest; paused?: boolean }) {
+  const pr = state === "review" ? prReviewLabel(pull, paused) : undefined;
+  const [tone, label, why] = pr ?? ISSUE[state];
+  const pill = <Pill tone={tone} dot={state === "running"}>{label}</Pill>;
+  return why ? <span title={why}>{pill}</span> : pill;
+}
+
+/** IssuePill for a plan issue, with its PR's state when it has one. */
+export function PlanIssuePill({ issue, paused }: { issue: { state: PlanIssueState; result?: "pr" | "done"; pr?: string }; paused: boolean }) {
+  const pull = useStore((s) => (issue.result === "done" ? undefined : pullFor(s.pulls, issue.pr)));
+  return <IssuePill state={issue.state} pull={pull} paused={paused} />;
 }
