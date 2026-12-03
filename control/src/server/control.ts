@@ -295,7 +295,7 @@ export class Control {
   private planRuns(name: string): RunInfo[] {
     return this.state.runs(name).map((r) => ({
       id: r.id, plan: r.planId, repo: r.repo, issue: r.issue, started: r.started, status: r.status,
-      outputTokens: r.usage?.outputTokens ?? 0, rounds: r.rounds ?? 1, pr: r.pr,
+      outputTokens: r.usage?.outputTokens ?? 0, rounds: r.rounds ?? 1, pr: r.pr, prs: r.prs,
     }));
   }
 

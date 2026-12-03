@@ -41,6 +41,8 @@ export const MAX_SEND_BACKS = 2;
 /** Merges that may wait for a release, so that each review stays small. */
 export const MAX_UNRELEASED = 5;
 const PR_URL = /^https:\/\/github\.com\/([A-Za-z0-9-]+\/[A-Za-z0-9._-]+)\/pull\/([1-9][0-9]{0,8})$/;
+/** The PRs of a run's last PR line; `pr` alone for a record without the list. */
+const runPrs = (run: { pr?: string; prs?: string[] } | undefined): string[] => run?.prs?.length ? run.prs : run?.pr ? [run.pr] : [];
 const BRANCH = /^wb\/[A-Za-z0-9._/-]+$/;
 const SKEW_MS = 5_000;
 const RETRY_MS = 5 * 60_000;
@@ -159,8 +161,11 @@ export class Merger {
   /** What to show for a PR that this handles, or undefined. */
   handling(repo: string, number: number): { why?: string; needsUser: boolean } | undefined {
     for (const c of this.candidates()) {
-      const url = PR_URL.exec(this.d.plans.runOf(c.plan.records[c.ref]!.attempt!)?.pr ?? "");
-      if (!url || Number(url[2]) !== number || [url[1]!, c.repo].some((r) => r.toLowerCase() !== repo.toLowerCase())) continue;
+      const hit = runPrs(this.d.plans.runOf(c.plan.records[c.ref]!.attempt!)).some((u) => {
+        const url = PR_URL.exec(u);
+        return url && Number(url[2]) === number && [url[1]!, c.repo].every((r) => r.toLowerCase() === repo.toLowerCase());
+      });
+      if (!hit) continue;
       const m = this.state(c);
       return { why: m?.why, needsUser: !!m?.needsUser };
     }
@@ -172,17 +177,25 @@ export class Merger {
     const attempt = c.plan.records[c.ref]!.attempt!;
     const run = plans.runOf(attempt);
     if (!run || run.status !== "pr-opened") throw needsYou("Its run ended without a pull request. Close the issue when it's done.");
-    const url = PR_URL.exec(run.pr ?? "");
-    if (!url || url[1]!.toLowerCase() !== c.repo.toLowerCase()) throw needsYou(`Its run didn't name a pull request in ${c.repo}.`);
-    const number = Number(url[2]);
-    if (plans.prTaken(c.repo, number, c.ref)) throw needsYou(`Pull request #${number} already belongs to another issue.`);
+    // A run may name several PRs. They are merged one after the other; the
+    // issue is done when none is left. One that is merged already is skipped.
+    const urls = runPrs(run).map((u) => PR_URL.exec(u));
+    if (!urls.length || urls.some((u) => !u || u[1]!.toLowerCase() !== c.repo.toLowerCase())) throw needsYou(`Its run didn't name a pull request in ${c.repo}.`);
+    const numbers = [...new Set(urls.map((u) => Number(u![2])))];
+    const taken = numbers.find((n) => plans.prTaken(c.repo, n, c.ref));
+    if (taken !== undefined) throw needsYou(`Pull request #${taken} already belongs to another issue.`);
+    const done = plans.mergedFor(c.ref, attempt.at);
+    const todo = numbers.filter((n) => !done.includes(n));
+    // All merged, but the issue isn't recorded as done: finish it.
+    const number = todo[0] ?? numbers[0]!;
+    const last = todo.length <= 1;
     const pr = await github.pull(c.repo, number);
 
     let m = this.state(c);
     if (pr.merged) {
       // Saved before we merged, so a crash in between loses nothing.
       if (m?.merging && m.pr === number && m.merging === pr.head && pr.mergedBy === c.login && pr.mergeSha) {
-        this.merged(c, number, pr.head, pr.mergeSha);
+        this.merged(c, number, pr.head, pr.mergeSha, last);
         return true;
       }
       throw needsYou(`Pull request #${number} was merged by ${pr.mergedBy ?? "someone unknown"}, not automatically. Close the issue when it's done.`);
@@ -227,7 +240,7 @@ export class Merger {
     // The reason stays as it is, so a repeated refusal isn't announced again.
     this.save(c, { merging: head });
     const merged = await this.change(c, () => github.merge(c.repo, number, head), { merging: undefined });
-    this.merged(c, number, head, merged);
+    this.merged(c, number, head, merged, last);
     return true;
   }
 
@@ -307,8 +320,8 @@ export class Merger {
     return true;
   }
 
-  private merged(c: Candidate, pr: number, head: string, commit: string): void {
-    this.d.plans.recordMerged(c.plan.id, c.ref, c.plan.records[c.ref]!.attempt!.at, { pr, head, commit });
+  private merged(c: Candidate, pr: number, head: string, commit: string, last: boolean): void {
+    this.d.plans.recordMerged(c.plan.id, c.ref, c.plan.records[c.ref]!.attempt!.at, { pr, head, commit }, last);
     this.d.audit("merged PR automatically", `${c.ref} · #${pr}`, `tested commit ${head.slice(0, 7)}, on main as ${commit.slice(0, 7)}`, "merge bot");
   }
 }

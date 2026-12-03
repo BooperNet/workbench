@@ -90,7 +90,11 @@ won't start: without it, issues could run again.
   an agent, or as not planned, doesn't count. The Project's Status isn't used:
   GitHub sets it to Done for any closed issue.
   A PR merged by the [merge bot](#automatic-merges) also counts, but only from
-  the control plane's own record.
+  the control plane's own record. A run may name several PRs; the bot merges
+  them one after the other, and the issue is done with the last one. With one
+  PR (the usual case) it is done when that PR is merged. A run that ends with
+  DONE, or whose PRs aren't all merged, doesn't finish the issue by a merge:
+  mark it done yourself.
 - **The scheduler** starts the first ready issue across plans and standalone
   issues (priority, then plan order, then place), with the approved title and
   body on stdin. A workbench runs one issue at a time, so a plan's issues run
