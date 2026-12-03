@@ -3,7 +3,7 @@ import type { Deployment, PlanIssue } from "../../shared/types";
 import { Card, Empty, Icon, Section } from "../components/ui";
 import { relTime, shortRef, shortRepo, showHidden } from "../format";
 import { href } from "../router";
-import { actions, changedIssues, finishedIssues, openProposals, queueById, useStore } from "../store";
+import { actions, changedIssues, finishedIssues, openProposals, pullsToReview, queueById, useStore } from "../store";
 import { BlockedCard } from "../components/BlockedCard";
 import { FinishedCard } from "../components/FinishedCard";
 import { PrCard } from "../components/PrCard";
@@ -63,7 +63,7 @@ function ChangedIssueCard({ plan, issue }: { plan: string; issue: PlanIssue }) {
 export function Inbox() {
   const requests = useStore((s) => s.requests);
   const blocked = useStore((s) => s.runs.filter((r) => r.status === "blocked"));
-  const pulls = useStore((s) => s.pulls.filter((p) => p.reviewState === "review-needed"));
+  const pulls = useStore(pullsToReview);
   const deployments = useStore((s) => s.deployments.filter((d) => d.state === "waiting"));
   const changed = useStore(changedIssues);
   const finished = useStore(finishedIssues);

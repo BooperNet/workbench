@@ -139,3 +139,17 @@ describe("workbench actions feed", () => {
     expect(parse(href({ name: "workbench", wb: "cp", tab: "actions" }))).toEqual({ name: "workbench", wb: "cp", tab: "actions" });
   });
 });
+
+describe("pull requests to review", () => {
+  it("leaves out PRs that were reviewed on this commit, or whose run is still going", async () => {
+    const { pullsToReview } = await import("../src/web/store");
+    resetState();
+    const s = getState();
+    const pr = s.pulls.find((p) => p.runId && p.reviewState === "review-needed")!;
+    expect(pullsToReview(s)).toContain(pr);
+    const running = { ...s, runs: s.runs.map((r) => (r.id === pr.runId && r.workbench === pr.workbench ? { ...r, status: "running" as const } : r)) };
+    expect(pullsToReview(running)).not.toContain(pr);
+    const reviewed = { ...s, pulls: s.pulls.map((p) => (p === pr ? { ...p, reviewState: "changes-requested" as const } : p)) };
+    expect(pullsToReview(reviewed).map((p) => p.number)).not.toContain(pr.number);
+  });
+});

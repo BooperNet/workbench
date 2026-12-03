@@ -45,6 +45,13 @@ export function PrCard({ pr }: { pr: PullRequest }) {
         {pr.workbench && <a className="chip" href={href({ name: "workbench", wb: pr.workbench, tab: "overview" })}>{pr.workbench}</a>}
         {pr.runId && <a className="chip" href={href({ name: "run", id: pr.runId })}>run {pr.runId}</a>}
       </div>
+      {pr.reviewedEarlier && (
+        <p className="small muted">
+          New commits since {pr.reviewedEarlier.state === "approved" ? "the approval, which doesn't cover them" : "changes were asked for"}.{" "}
+          <a href={`https://github.com/${pr.repo}/compare/${pr.reviewedEarlier.commit}...${pr.head}`} target="_blank" rel="noreferrer">
+            What changed since <span className="mono">{pr.reviewedEarlier.commit.slice(0, 7)}</span> <Icon name="external" size={12} /></a>
+        </p>
+      )}
       {pr.automerge && (
         <p className={pr.automerge.needsUser ? "warn-line" : "fine"}>
           {pr.automerge.needsUser && <Icon name="alert" size={14} />} {pr.automerge.why ?? "The merge bot will merge this when its checks pass."}

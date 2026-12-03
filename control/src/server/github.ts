@@ -223,16 +223,24 @@ export class GitHub {
           const [checks, reviews] = await Promise.all([
             this.call<{ check_runs: { status: string; conclusion: string | null }[] }>(`/repos/${repo}/commits/${p.head.sha}/check-runs?per_page=50`, tok)
               .catch(() => ({ check_runs: [] })),
-            this.call<{ state: string; user: { login: string } }[]>(`/repos/${repo}/pulls/${p.number}/reviews?per_page=50`, tok)
+            this.call<{ state: string; user: { login: string }; commit_id?: string | null }[]>(`/repos/${repo}/pulls/${p.number}/reviews?per_page=50`, tok)
               .catch(() => []),
           ]);
           const runs = checks.check_runs;
           const failed = runs.filter((c) => c.status === "completed" && !["success", "neutral", "skipped"].includes(c.conclusion ?? "")).length;
           const pending = runs.filter((c) => c.status !== "completed").length;
           const state: CheckState = runs.length === 0 ? "none" : failed ? "failure" : pending ? "pending" : "success";
-          const latest = new Map<string, string>();
-          for (const r of reviews) if (r.state !== "COMMENTED") latest.set(r.user.login, r.state);
-          const states = [...latest.values()];
+          // Each reviewer's last decision, and the commit it was for. Only
+          // decisions on the current commit count: after new commits, the PR
+          // needs a review again.
+          const latest = new Map<string, { state: string; commit?: string | null }>();
+          for (const r of reviews) if (r.state !== "COMMENTED") latest.set(r.user.login, { state: r.state, commit: r.commit_id });
+          const states = [...latest.values()].filter((r) => r.commit === p.head.sha).map((r) => r.state);
+          const reviewState = states.includes("CHANGES_REQUESTED") ? "changes-requested" : states.includes("APPROVED") ? "approved" : "review-needed";
+          const earlier = [...reviews].reverse().find((r) => (r.state === "CHANGES_REQUESTED" || r.state === "APPROVED")
+            && r.commit_id && r.commit_id !== p.head.sha && /^[0-9a-f]{40}$/.test(r.commit_id));
+          const reviewedEarlier = reviewState === "review-needed" && earlier
+            ? { state: earlier.state === "APPROVED" ? "approved" as const : "changes-requested" as const, commit: earlier.commit_id! } : undefined;
           const m = /\b(?:closes|fixes|resolves)\s+#(\d+)/i.exec(p.body ?? "");
           const o = origin(p.html_url);
           out.push({
@@ -242,7 +250,7 @@ export class GitHub {
             checkSummary: runs.length === 0 ? "No checks" : failed ? `${failed} of ${runs.length} failed` : pending ? `${pending} of ${runs.length} running` : `${runs.length} passed`,
             additions: p.additions ?? 0, deletions: p.deletions ?? 0, files: p.changed_files ?? 0,
             head: p.head.sha, base: p.base.ref, baseSha: p.base.sha,
-            reviewState: states.includes("CHANGES_REQUESTED") ? "changes-requested" : states.includes("APPROVED") ? "approved" : "review-needed",
+            reviewState, ...(reviewedEarlier ? { reviewedEarlier } : {}),
             closesIssue: m ? Number(m[1]) : undefined,
           });
         }

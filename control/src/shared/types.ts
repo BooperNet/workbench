@@ -299,7 +299,10 @@ export interface PullRequest {
   additions: number;
   deletions: number;
   files: number;
+  /** For the commit in `head`: a review of an older commit doesn't count. */
   reviewState: "review-needed" | "approved" | "changes-requested" | "merged";
+  /** The last review was of an older commit (`commit`): there are new commits since. */
+  reviewedEarlier?: { state: "approved" | "changes-requested"; commit: string };
   closesIssue?: number;
   /** The commit that the checks and counts above are for. */
   head: string;

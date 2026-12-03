@@ -1216,13 +1216,22 @@ export function schedulable(i: PlanIssue): { ok: boolean; why?: string } {
 /** Proposals waiting for you: not accepted or rejected yet. */
 export const openProposals = (s: State): ProposalView[] => s.proposals.filter((p) => p.status === "draft");
 
+/**
+ * PRs waiting for your review: none has been made on their current commit,
+ * and the run that opened them isn't still going (it may push more).
+ */
+export function pullsToReview(s: State): PullRequest[] {
+  return s.pulls.filter((p) => p.reviewState === "review-needed"
+    && !(p.runId && s.runs.some((r) => r.id === p.runId && r.workbench === p.workbench && r.status === "running")));
+}
+
 /** What is waiting on you in one workbench, and what you have decided there. */
 export function workbenchActions(s: State, wb: string) {
   const pending = s.requests.filter((r) => r.workbench === wb && r.state === "pending");
   const decided = s.requests.filter((r) => r.workbench === wb && r.state !== "pending")
     .sort((a, b) => (b.decidedAt ?? "").localeCompare(a.decidedAt ?? ""));
   const blocked = s.runs.filter((r) => r.workbench === wb && r.status === "blocked");
-  const pulls = s.pulls.filter((p) => p.workbench === wb && p.reviewState === "review-needed");
+  const pulls = pullsToReview(s).filter((p) => p.workbench === wb);
   const finished = finishedIssues(s).filter((c) => s.runs.find((r) => r.id === c.issue.runId)?.workbench === wb);
   return { pending, decided, blocked, pulls, finished, count: pending.length + blocked.length + pulls.length + finished.length };
 }
@@ -1231,7 +1240,7 @@ export function inboxCount(s: State): number {
   return s.requests.filter((r) => r.state === "pending").length
     + changedIssues(s).length + finishedIssues(s).length + s.unplanned.length
     + openProposals(s).length
-    + s.pulls.filter((p) => p.reviewState === "review-needed").length
+    + pullsToReview(s).length
     + s.deployments.filter((d) => d.state === "waiting").length
     + s.runs.filter((r) => r.status === "blocked").length;
 }
