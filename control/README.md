@@ -425,6 +425,23 @@ Access email list), `wb_github_app_key`, `wb_github_client_secret`,
 | `/api/...` writes | Access JWT + exact `Origin` | workbenches, runs, request decisions, notifications, rules, credentials, PR reviews |
 | `/auth/github/start`, `/callback` | Access JWT | connect your GitHub account (OAuth state checked; only `GITHUB_ALLOWED_LOGIN`) |
 
+## Services
+
+The Services page can ask for a release PR, but the control plane never holds
+the release bot's key and never writes to BooperNet/deploy. It writes
+`{"action": "propose", "app": …}` to `WB_HOME/ops/requests/<id>.json`. The
+deployer's LaunchAgent runs when that folder changes, runs the installed
+`propose`, and writes its answer to `ops/results/<id>.json`. Each run also
+writes `ops/status.json` (live commit and image, failed releases, the approved
+release, automatic deploys paused). The page reads both. Merging the PR is
+still the approval. Rollbacks stay in the terminal. Without a status file, the
+page shows only the stacks. A request with no answer after 15 minutes stops
+blocking a new one.
+
+Open release PRs come from deploy's public API without a token, cached for
+2 minutes. Only PRs by `boopernet-release[bot]` from a `release/<app>-…`
+branch count, because anyone can open a PR on a public repository.
+
 ## Screens
 
 | Route | What it shows |
@@ -440,6 +457,7 @@ Access email list), `wb_github_app_key`, `wb_github_client_secret`,
 | `#/plans/<id>`, `#/plans/<id>/settings` | Queue (priority, then position, ↑↓, links to GitHub), new issue, description; settings: title, description, Project, setup (applied to the plan's workbench), scheduler |
 | `#/plans/<id>/issues/<owner%2Frepo%23n>` | Issue in a plan, or a standalone issue (`<id>` is `si-…`): link to GitHub, Markdown description, approval state, diff since your last approval (title, description source, dependencies) with who changed it; approve / revert / edit; run now; mark as done, move, remove, delete; hold (standalone) |
 | `#/plans/unplanned` | Issues created by agents or on GitHub that aren't in a plan: add to a plan or run on its own in a workbench (both approve it), or close as not planned |
+| `#/services` | Every Compose stack on the Podman machine, live or not (workbench containers are on Workbenches). Pause (stop), Start and Reset (restart) through the Podman socket, after a confirmation, written to the audit log. The control plane has no buttons for itself, and the Tunnel can only be restarted. Apps released through deploy also show the live commit, an approved release waiting to deploy, a failed deploy, new commits on `main` (untrusted text), and the release bot's open PRs. **Propose release** asks the deployer to run `propose` (see [Services](#services)) |
 | `#/activity/audit`, `#/activity/egress` | Append-only audit log; egress across workbenches (denied, credential used) |
 | `#/access/network` | Network rules: the base hosts every workbench gets, and the opt-in library. Add, edit (host, note, tier), delete; renames and deletes apply to every workbench using the rule |
 | `#/access/credentials[/<name>]` | Stored credentials: who uses them under which variable; edit hosts, header, scope, delivery and default variable; replace the value (write-only); detach; delete |

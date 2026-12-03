@@ -3,7 +3,7 @@
 // below replace the mock ones. Phases that aren't built yet (deployments,
 // interactive workbenches) stay empty in live mode.
 // `?mock` in the URL keeps the mockup.
-import type { AgentRequest, AuditEntry, Credential, EgressEntry, IssueContent, ManagedRepo, NetworkRule, NotifyInfo, Plan, PlanIssue, ProjectInfo, PullRequest, StandaloneIssue, UsageReading, Run, RunEvent, Workbench, WorkbenchSpec } from "../shared/types";
+import type { ServiceAction, ServicesView, AgentRequest, AuditEntry, Credential, EgressEntry, IssueContent, ManagedRepo, NetworkRule, NotifyInfo, Plan, PlanIssue, ProjectInfo, PullRequest, StandaloneIssue, UsageReading, Run, RunEvent, Workbench, WorkbenchSpec } from "../shared/types";
 import type { IssueView, PlanView, StandaloneView, UnplannedView, UsageView } from "../server/plan-ops";
 import type { AcceptEditsInput, AcceptInput, ProposalView } from "../server/planner";
 import { remember } from "./proposal";
@@ -468,6 +468,19 @@ function headerName(h?: string): string | undefined {
   if (!h) return undefined;
   return h.split(":")[0]!.trim() || undefined;
 }
+
+// --- services ------------------------------------------------------------------
+
+export const services = {
+  view: () => api<ServicesView>("GET", "/api/services"),
+  power: (id: string, action: ServiceAction) => act(
+    { stop: `Stopping ${id}…`, start: `Starting ${id}…`, restart: `Restarting ${id}…` }[action],
+    () => api<{ ok: true }>("POST", `/api/services/${enc(id)}/power`, { action }),
+    () => ({ stop: `Stopped ${id}`, start: `Started ${id}`, restart: `Restarted ${id}` }[action])),
+  propose: (app: string, commit?: string) => act(undefined,
+    () => api<{ id: string }>("POST", `/api/services/${enc(app)}/propose`, commit ? { commit } : {}),
+    () => `Asked the release bot for a ${app} release PR`),
+};
 
 export async function disconnectGithub(): Promise<void> {
   await act(undefined, () => api("POST", "/api/github/disconnect", {}), () => "GitHub disconnected");

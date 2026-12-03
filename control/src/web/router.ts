@@ -4,6 +4,7 @@ import { useSyncExternalStore } from "react";
 export type Route =
   | { name: "inbox" }
   | { name: "workbenches" }
+  | { name: "services" }
   | { name: "new-workbench" }
   | { name: "workbench"; wb: string; tab: "overview" | "actions" | "runs" | "settings" }
   | { name: "run"; id: string }
@@ -32,6 +33,8 @@ export function parse(hash: string): Route {
         return { name: "workbench", wb: b, tab };
       }
       return { name: "workbenches" };
+    case "services":
+      return { name: "services" };
     case "runs":
       return b ? { name: "run", id: b } : { name: "workbenches" };
     case "plans": {
@@ -60,6 +63,7 @@ export function href(r: Route): string {
     case "inbox": return "#/inbox";
     case "workbenches": return "#/workbenches";
     case "new-workbench": return "#/workbenches/new";
+    case "services": return "#/services";
     case "workbench": return `#/workbenches/${encodeURIComponent(r.wb)}${r.tab === "overview" ? "" : `/${r.tab}`}`;
     case "run": return `#/runs/${encodeURIComponent(r.id)}`;
     case "plans": return "#/plans";

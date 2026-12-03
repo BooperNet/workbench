@@ -471,6 +471,70 @@ export interface UsageReading {
   settings: UsageSettings;
 }
 
+// --- Services -----------------------------------------------------------------
+
+export type ServiceAction = "stop" | "start" | "restart";
+
+export interface ServiceContainer {
+  name: string;
+  state: string; // Podman's: running, exited, created, paused …
+  status: string; // "Up 2 days (healthy)"
+  health?: "healthy" | "unhealthy" | "starting";
+  image: string;
+}
+
+export interface ServiceRequest {
+  id: string;
+  app: string;
+  commit?: string;
+  at: Iso;
+  /** Still in the deployer's inbox. */
+  queued: boolean;
+  /** No answer yet, and one may still come. */
+  pending: boolean;
+  result?: { ok: boolean; message: string; pr?: string; at: Iso };
+}
+
+export interface ServiceRelease {
+  /** What the deployer recorded as live. asRecorded: a running container has that image. */
+  live?: { commit: string; since: Iso; asRecorded: boolean };
+  /** The commit in release.json on deploy's main. */
+  approved?: string;
+  /** The deployer's error for a failed release (may quote build output). */
+  failed?: string;
+  /** Waiting for a run to end before deploying. */
+  waiting: boolean;
+  /** Open release PRs by the release bot. */
+  prs: { number: number; url: string; title: string }[];
+  /** What main has beyond the live release. Messages are agent-written. */
+  main?: { ahead: number; behind: number; head?: string; recent: { sha: string; message: string; date?: Iso }[] };
+  mainError?: string;
+  request?: ServiceRequest;
+}
+
+export interface ServiceView {
+  /** The Compose project. */
+  id: string;
+  name: string;
+  /** release: deployed from BooperNet/deploy. stack: any other Compose project. */
+  kind: "release" | "stack";
+  state: "live" | "starting" | "unhealthy" | "partial" | "stopped" | "missing";
+  /** The control plane itself: no buttons. */
+  self: boolean;
+  /** The Cloudflare Tunnel: restart only. */
+  tunnel: boolean;
+  actions: ServiceAction[];
+  workdir?: string;
+  containers: ServiceContainer[];
+  release?: ServiceRelease;
+}
+
+export interface ServicesView {
+  services: ServiceView[];
+  deploy?: { at: Iso; paused: boolean; checked?: Iso };
+  errors: string[];
+}
+
 // --- Logs ---------------------------------------------------------------------
 
 export interface EgressEntry {

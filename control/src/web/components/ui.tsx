@@ -122,6 +122,7 @@ const ICONS: Record<string, string> = {
   key: "M14 10a4 4 0 11-8 0 4 4 0 018 0zM13 12l8 8M18 17l2-2",
   repo: "M6 3h11v18H6a2 2 0 01-2-2V5a2 2 0 012-2zM4 17h13",
   pr: "M6 3v18M18 9v12M6 6a2 2 0 100-.01M18 6a2 2 0 100-.01M8 6h6a4 4 0 014 4",
+  server: "M4 4h16v6H4zM4 14h16v6H4zM8 7h.01M8 17h.01",
   rocket: "M5 19l3-3M14 4c4 0 6 2 6 6l-7 7-6-6zM9 15l-4-1 3-4",
   play: "M7 5v14l12-7z",
   pause: "M7 5h3v14H7zM14 5h3v14h-3z",

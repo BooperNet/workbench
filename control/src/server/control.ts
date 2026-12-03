@@ -19,6 +19,7 @@ import { PlanGitHub } from "./plan-github.ts";
 import { PlanOps, type Actor, type PlanView, type StandaloneView, type UnplannedView, type UsageView } from "./plan-ops.ts";
 import { Planner, PROPOSAL_RE, type AcceptEditsInput, type AcceptInput, type ProposalView } from "./planner.ts";
 import { Plans, type RunInfo, type StartInput } from "./plans.ts";
+import { Services } from "./services.ts";
 import type { Reading } from "./schedule.ts";
 import { MODEL_RE } from "../shared/types.ts";
 import { LABEL, NAME_RE, REQUEST_RE, RUN_RE, StateReader, gatewayEvents, parseContainers, parseStream, readAudit, readJson, threadRun, toRun, type Container } from "./state.ts";
@@ -84,6 +85,7 @@ export class Control {
   readonly merger: Merger;
   readonly releaseReview: ReleaseReview;
   readonly depsMerger: DependabotMerger;
+  readonly services: Services;
   readonly plannerName: string;
   private ticking = false;
   private scheduling = false;
@@ -98,6 +100,10 @@ export class Control {
     this.notifier = notifier;
     this.plannerName = cfg.plannerWorkbench ?? "planner";
     mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
+    this.services = new Services({
+      exec, podman: cfg.podman, wbHome: cfg.wbHome, dataDir: cfg.dataDir, github,
+      audit: (action, target, detail) => this.audit(action, target, detail),
+    });
 
     const planGithub = new PlanGitHub(github);
     const userLogin = cfg.github.allowedLogin ?? "";

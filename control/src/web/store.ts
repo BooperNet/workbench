@@ -977,6 +977,9 @@ export const actions = {
     return id;
   },
 
+  mockToast(text: string) {
+    set(toast(state, text));
+  },
   dismissToast() {
     set({ ...state, toast: undefined });
   },

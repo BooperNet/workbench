@@ -3,7 +3,7 @@
 import type { ProposalView } from "../server/planner";
 import type {
   AgentRequest, AuditEntry, Credential, Deployment, EgressEntry, IssueContent, ManagedRepo, NetworkRule, Plan, PlanIssue, PullRequest,
-  RepoGrant, Run, RunEvent, StandaloneIssue, UnplannedIssue, UsageReading, Workbench,
+  RepoGrant, Run, RunEvent, ServicesView, StandaloneIssue, UnplannedIssue, UsageReading, Workbench,
 } from "../shared/types";
 
 const now = Date.now();
@@ -507,3 +507,51 @@ export const proposals: ProposalView[] = [{
     questions: ["Should the choice sync between devices, or stay on this one?"],
   },
 }];
+
+// --- services ---------------------------------------------------------------------
+
+const SHA_A = "f7b56d5cdb935e3d1bc812302d5efe8a2606f75d";
+const SHA_B = "09e9783672a67efa83516cfbec643ec1b0d9b12f";
+const SHA_C = "24d6b2c0e1f4a9b8c7d6e5f4a3b2c1d0e9f8a7b6";
+
+export function mockServices(): ServicesView {
+  return {
+    deploy: { at: ago(2), paused: false, checked: ago(2) },
+    errors: [],
+    services: [
+      {
+        id: "hello", name: "hello", kind: "release", state: "live", self: false, tunnel: false, actions: ["stop", "restart"],
+        containers: [{ name: "hello_hello_1", state: "running", status: "Up 2 days", image: "localhost/boopernet-release/hello" }],
+        release: { live: { commit: SHA_A, since: ago(3 * 1440), asRecorded: true }, approved: SHA_A, waiting: false, prs: [],
+          main: { ahead: 0, behind: 0, recent: [] } },
+      },
+      {
+        id: "phone-remote", name: "phone-remote", kind: "release", state: "stopped", self: false, tunnel: false, actions: ["start"],
+        containers: [{ name: "phone-remote_control_1", state: "exited", status: "Exited (0) 5 minutes ago", image: "localhost/boopernet-release/phone-remote" }],
+        release: { live: { commit: SHA_B, since: ago(2 * 1440), asRecorded: false }, approved: SHA_B, waiting: false, prs: [],
+          main: { ahead: 2, behind: 0, head: SHA_C, recent: [
+            { sha: SHA_C, message: "Agent link: reconnect after the Mac sleeps (#12)", date: ago(300) },
+            { sha: SHA_A, message: "Bump fastify from 5.6.0 to 5.6.1", date: ago(900) },
+          ] },
+          request: { id: "0123456789abcdef", app: "phone-remote", at: ago(1), queued: false, pending: true } },
+      },
+      {
+        id: "control", name: "workbench", kind: "release", state: "live", self: true, tunnel: false, actions: [],
+        containers: [{ name: "control_workbench-control_1", state: "running", status: "Up 17 minutes (healthy)", health: "healthy", image: "localhost/boopernet-release/workbench" }],
+        release: { live: { commit: SHA_B, since: ago(17), asRecorded: true }, approved: SHA_B, waiting: false,
+          prs: [{ number: 23, url: "https://github.com/BooperNet/deploy/pull/23", title: "Release workbench 24d6b2c0e1f4" }],
+          main: { ahead: 4, behind: 0, head: SHA_C, recent: [{ sha: SHA_C, message: "Model choice, close PRs, complete and delete plans (#60)", date: ago(600) }] } },
+      },
+      {
+        id: "podman", name: "podman", kind: "stack", state: "live", self: false, tunnel: true, actions: ["restart"],
+        workdir: "/Users/me/Developer/BooperNet/infra/podman",
+        containers: [{ name: "podman_cloudflared_1", state: "running", status: "Up 2 days", image: "docker.io/cloudflare/cloudflared:2026.11.0" }],
+      },
+      {
+        id: "workbench", name: "workbench", kind: "stack", state: "live", self: false, tunnel: false, actions: ["stop", "restart"],
+        workdir: "/Users/me/Developer/BooperNet/workbench",
+        containers: [{ name: "workbench", state: "running", status: "Up 2 days", image: "localhost/boopernet-workbench:latest" }],
+      },
+    ],
+  };
+}
