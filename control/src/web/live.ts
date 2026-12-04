@@ -182,6 +182,7 @@ const liveActions: Partial<typeof actions> = {
     const w = await act(`Creating ${input.name}…`, () => api<Workbench>("POST", "/api/workbenches", {
       name: input.name, spec,
       ...(input.model ? { model: input.model } : {}),
+      ...(input.preview ? { preview: input.preview } : {}),
       ...(input.startIssue ? { startIssue: { repo: input.startIssue.repo, number: input.startIssue.number } } : {}),
       ...(input.startPrompt ? { startPrompt: input.startPrompt } : {}),
     }), (wb) => `${wb.name} is ready${input.startIssue || input.startPrompt ? "; run started" : ""}`);
@@ -212,6 +213,10 @@ const liveActions: Partial<typeof actions> = {
   setModel(name, model) {
     void act(undefined, () => api("POST", `/api/workbenches/${enc(name)}/model`, { model: model ?? null }),
       () => `${name}: ${model ?? "Claude Code's default model"} from the next run`);
+  },
+  setPreview(name, port) {
+    void act(undefined, () => api<{ url?: string; running: boolean }>("POST", `/api/workbenches/${enc(name)}/preview`, { port }),
+      (r) => (port === null ? `${name}: preview off` : `${name}: port ${port} at ${r.url}${r.running ? "" : " when it runs"}`));
   },
   setLogOnly(name, logOnly) {
     void act(undefined, () => api("POST", `/api/workbenches/${enc(name)}/log-only`, { logOnly }),

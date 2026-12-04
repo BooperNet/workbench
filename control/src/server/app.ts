@@ -8,7 +8,7 @@ import { PRIORITIES } from "./plan-github.ts";
 import { MAX_RUNS_LIMIT } from "./schedule.ts";
 import { Control, CRED_RE, NAME_RE, REPO_RE } from "./control.ts";
 import { CommandError } from "./exec.ts";
-import { MODEL_RE } from "../shared/types.ts";
+import { MODEL_RE, PREVIEW_PORT_MAX, PREVIEW_PORT_MIN } from "../shared/types.ts";
 
 declare module "fastify" {
   interface FastifyRequest { userEmail: string }
@@ -50,6 +50,7 @@ const queue = { blockedBy: z.array(ref).max(50), priority: z.enum(PRIORITIES) };
 const queueId = z.string().regex(/^(pl|si)-[0-9a-f]{8}$/);
 /** A model ID or alias; null or "default" for Claude Code's default. */
 const model = z.string().max(80).regex(MODEL_RE);
+const port = z.number().int().min(PREVIEW_PORT_MIN).max(PREVIEW_PORT_MAX);
 const windows = z.object({ five_hour: z.number(), seven_day: z.number() }).strict();
 
 const PlanBodies = {
@@ -116,12 +117,14 @@ const Bodies = {
     name: z.string().regex(NAME_RE),
     spec,
     model: model.optional(),
+    preview: port.optional(),
     startIssue: z.object({ repo: z.string().regex(REPO_RE), number: z.number().int().positive() }).optional(),
     startPrompt: z.string().max(8000).optional(),
   }),
   setup: spec.partial(),
   power: z.object({ on: z.boolean() }),
   logOnly: z.object({ logOnly: z.boolean() }),
+  preview: z.object({ port: port.nullable() }).strict(),
   model: z.object({ model: model.nullable() }).strict(),
   run: z.object({
     repo: z.string().regex(REPO_RE).optional(),
@@ -214,7 +217,7 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
   // --- workbenches --------------------------------------------------------------
   app.post("/api/workbenches", async (req) => {
     const b = p(Bodies.create, req.body);
-    return control.createWorkbench({ name: b.name, spec: { ...b.spec, logOnly: !!b.spec.logOnly }, model: b.model, startIssue: b.startIssue, startPrompt: b.startPrompt });
+    return control.createWorkbench({ name: b.name, spec: { ...b.spec, logOnly: !!b.spec.logOnly }, model: b.model, preview: b.preview, startIssue: b.startIssue, startPrompt: b.startPrompt });
   });
   app.put("/api/workbenches/:wb/setup", async (req) => {
     const b = p(Bodies.setup, req.body);
@@ -229,6 +232,8 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
     await control.setLogOnly(params(req).wb!, p(Bodies.logOnly, req.body).logOnly);
     return { ok: true };
   });
+  app.post("/api/workbenches/:wb/preview", async (req) =>
+    control.setPreview(params(req).wb!, p(Bodies.preview, req.body).port));
   app.post("/api/workbenches/:wb/model", async (req) => {
     await control.setModel(params(req).wb!, p(Bodies.model, req.body).model ?? undefined);
     return { ok: true };

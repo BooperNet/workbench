@@ -49,7 +49,7 @@ MAX_TEXT = 20000  # a long text: summary, issue body
 MAX_OPTION = 200
 MIN_OPTIONS, MAX_OPTIONS = 2, 6
 # What makes two requests the same, whatever else they say.
-SAME = ("kind", "domain", "name", "repo", "permission", "question")
+SAME = ("kind", "domain", "name", "repo", "permission", "question", "port")
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26")
 
@@ -124,6 +124,15 @@ TOOLS = [
          "suggested_value": _text("Your best guess, if you have one. The user decides the value.",
                                   MAX_VALUE),
          "reason": REASON}, optional=("suggested_value",))},
+    {"name": "request_preview",
+     "description": "Ask the user to open a web server you run in this workbench in their own "
+                    "browser, at a private preview URL behind their sign-in (WB_PREVIEW_URL), "
+                    "for example to show a UI change. Start the server first, listening on "
+                    "0.0.0.0 (not localhost) at that port. Only one port is shown at a time.",
+     "inputSchema": _schema({
+         "port": {"type": "integer", "minimum": 1024, "maximum": 65535,
+                  "description": "The port your server listens on."},
+         "reason": REASON})},
     {"name": "ask_user",
      "description": "Ask the user to make a decision, with ready-made answers. They pick one or "
                     "write their own. Use it when the choice is really theirs, not for "
@@ -664,6 +673,18 @@ class AgentApi:
                     raise ToolError("suggested_value must be one line")
                 what["suggested"] = value
             return self._request(agent, what, reason)
+        if name == "request_preview":
+            port = args.get("port")
+            if type(port) is not int or not 1024 <= port <= 65535:
+                raise ToolError("port must be a number from 1024 to 65535")
+            now = agent.get("preview") or {}
+            if now.get("port") == port:
+                return (f"Port {port} is already shown at {now.get('url')}. Tell the user that "
+                        "URL; it works while your server runs.")
+            text = self._request(agent, {"kind": "preview", "port": port}, reason)
+            if now:
+                text += f" Port {now.get('port')} is shown now."
+            return text
         repo = clean(args.get("repo"), "repo", 140)
         if not REPO_RE.match(repo):
             raise ToolError("repo must be OWNER/NAME")

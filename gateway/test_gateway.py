@@ -751,7 +751,7 @@ class Requests(Base):
         tools = json.loads((await self.rpc("tools/list")).content)["result"]["tools"]
         self.assertEqual([t["name"] for t in tools], [
             "request_egress", "list_credentials", "request_secret", "request_repo",
-            "request_variable", "ask_user", "propose_plan", "submit_result", "check_requests",
+            "request_variable", "request_preview", "ask_user", "propose_plan", "submit_result", "check_requests",
             "report_status"])
 
     async def test_bad_http(self):

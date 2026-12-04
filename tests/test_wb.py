@@ -1256,6 +1256,63 @@ class AgentRequests(unittest.TestCase):
         self.assertEqual(s, {"status": "unknown", "detail": "cannot resume: gone"})
 
 
+    # previews ------------------------------------------------------------------
+
+    def test_preview_request(self):
+        rid = self.ask(kind="preview", port=5173)
+        [r] = wb.load_requests("t")
+        self.assertEqual(wb.request_target(r), "a preview of port 5173")
+        self.refused(rid, expiry="1h", narrowed="3000")
+        out = self.decide(rid, approve=True, expiry="run")
+        self.assertEqual(out["granted"], "https://pv-t.boopernet.dev")
+        w = wb.load_wb("t")
+        self.assertNotIn("preview", w)  # the setup is unchanged
+        self.assertEqual(wb.effective(w)["preview"], {"port": 5173})
+        self.assertEqual(self.policy()["agent"]["preview"],
+                         {"port": 5173, "url": "https://pv-t.boopernet.dev"})
+        # Live at once, so the agent knows once it has seen the decision.
+        self.seen(rid)
+        self.assertTrue(wb.load_requests("t")[0]["delivered"])
+        # It ends with the run.
+        self.run_status(RUN, "done")
+        self.sweep()
+        self.assertIsNone(self.policy()["agent"]["preview"])
+
+    def test_preview_setup_wins_over_requests(self):
+        self.decide(self.ask(kind="preview", port=5173), approve=True, expiry="1h")
+        w = wb.load_wb("t")
+        wb.set_preview(w, "3000")
+        wb.save_wb(w)
+        with self.assertRaises(wb.WbError):
+            self.decide(self.ask("rq-00000002", kind="preview", port=4000), approve=True, expiry="1h")
+        w = wb.load_wb("t")
+        wb.set_preview(w, "3000")
+        self.assertEqual(wb.effective(w)["preview"], {"port": 3000})
+        wb.set_preview(w, "off")
+        self.assertEqual(wb.effective(w)["preview"], {"port": 5173})
+
+    def test_preview_ports(self):
+        w = wb.load_wb("t")
+        for bad in ("80", "0", "65536", "abc", "", "5173.0", "-1"):
+            with self.assertRaises(wb.WbError, msg=bad):
+                wb.set_preview(w, bad)
+        wb.set_preview(w, "5173")
+        self.assertEqual(w["preview"], {"port": 5173})
+        self.refused(self.ask(kind="preview", port=22), expiry="1h")
+
+    def test_no_preview_for_read_only_roles(self):
+        w = {**wb.load_wb("t"), "role": "planner"}
+        with self.assertRaises(wb.WbError):
+            wb.set_preview(w, "5173")
+        wb.save_wb(w)
+        self.refused(self.ask(kind="preview", port=5173), expiry="1h")
+
+    def test_preview_env(self):
+        env = wb.workbench_env(CFG, wb.load_wb("t"), "run")
+        self.assertIn("WB_PREVIEW_URL=https://pv-t.boopernet.dev", env)
+        self.assertIn("__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS=pv-t.boopernet.dev", env)
+
+
 def limits(five=0.83, seven=0.23, **info):
     reset = 1795909200
     return json.dumps({"type": "rate_limit_event", "rate_limit_info": {
@@ -1263,6 +1320,94 @@ def limits(five=0.83, seven=0.23, **info):
             "five_hour": {"utilization": five, "resetsAt": reset, "status": "allowed"},
             "seven_day": {"utilization": seven, "resetsAt": reset, "status": "allowed"}},
         **info}})
+
+
+class PreviewContainers(unittest.TestCase):
+    """sync_preview against a fake Podman."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        home = Path(self.tmp.name)
+        self.calls = []
+        self.containers = {"wb-t-gw": "running"}
+        self.labels = {}
+        self.patches = [mock.patch.object(wb, "WB_HOME", home),
+                        mock.patch.object(wb, "podman", self.podman),
+                        mock.patch.dict(os.environ, {"WB_GATEWAY_IMAGE": ""})]
+        for p in self.patches:
+            p.start()
+        self.wb = wb.normalize_wb({"name": "t", "mode": "rc", "github": "none",
+                                   "repos": ["O/a"], "preview": {"port": 5173}}, CFG)
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def podman(self, *args, check=True, **kw):
+        self.calls.append(args)
+        ok = SimpleNamespace(returncode=0, stdout="", stderr="")
+        if args[:1] == ("inspect",):
+            if args[1] not in self.containers:
+                return SimpleNamespace(returncode=1, stdout="", stderr="no such")
+            if "{{.State.Status}}" in args:
+                return SimpleNamespace(returncode=0, stdout=self.containers[args[1]], stderr="")
+            return SimpleNamespace(returncode=0, stdout=self.labels.get(args[1], ""), stderr="")
+        if args[0] in ("container", "network", "secret") and args[1] == "exists":
+            known = args[0] != "container" or args[2] in self.containers
+            return SimpleNamespace(returncode=0 if known else 1, stdout="", stderr="")
+        if args[:2] == ("rm", "-f"):
+            self.containers.pop(args[2], None)
+        if args[:2] == ("run", "-d"):
+            self.containers[args[args.index("--name") + 1]] = "running"
+        return ok
+
+    def runs(self, name):
+        return [c for c in self.calls if c[:2] == ("run", "-d") and c[c.index("--name") + 1] == name]
+
+    def test_starts_router_and_sidecar(self):
+        self.assertEqual(wb.sync_preview(CFG, self.wb), "on")
+        [router] = self.runs("wb-preview-router")
+        self.assertIn("boopernet-tunnel:alias=preview-router", router)
+        self.assertIn("preview_role=router", router)
+        self.assertFalse(any(a.startswith("wb-t") for a in router))  # on no workbench network
+        self.assertNotIn("--secret", router)
+        [side] = self.runs("wb-t-preview")
+        nets = [side[i + 1] for i, a in enumerate(side) if a == "--network"]
+        self.assertEqual(nets, ["wb-t", "boopernet-tunnel"])
+        self.assertIn("reverse:http://wb-t-workbench:5173@8080", side)
+        self.assertIn("preview_host=pv-t.boopernet.dev", side)
+        self.assertIn("--read-only", side)
+        self.assertIn(f"{wb.PREVIEW_PORT_LABEL}=5173", side)
+        self.assertFalse(any("wb_claude" in a or "github" in a for a in side))
+
+    def test_port_change_replaces_sidecar(self):
+        self.containers.update({"wb-t-preview": "running", "wb-preview-router": "running"})
+        self.labels["wb-t-preview"] = "3000"
+        wb.sync_preview(CFG, self.wb)
+        self.assertIn(("rm", "-f", "wb-t-preview"), self.calls)
+        self.assertEqual(len(self.runs("wb-t-preview")), 1)
+        self.assertEqual(self.runs("wb-preview-router"), [])
+
+    def test_same_port_keeps_sidecar(self):
+        self.containers.update({"wb-t-preview": "running", "wb-preview-router": "running"})
+        self.labels["wb-t-preview"] = "5173"
+        self.assertEqual(wb.sync_preview(CFG, self.wb), "on")
+        self.assertEqual(self.runs("wb-t-preview"), [])
+
+    def test_off_stopped_or_locked_removes_it(self):
+        for change in ("off", "stopped", "locked"):
+            self.containers = {"wb-t-gw": "running", "wb-t-preview": "running"}
+            w = dict(self.wb)
+            if change == "off":
+                w.pop("preview")
+            elif change == "stopped":
+                self.containers["wb-t-gw"] = "exited"
+            else:
+                wb.write_json(wb.lock_path("t"), {"at": "now"})
+            self.assertEqual(wb.sync_preview(CFG, w), "off", change)
+            self.assertNotIn("wb-t-preview", self.containers, change)
+            self.assertEqual(self.runs("wb-t-preview"), [])
 
 
 class TrustedAuthors(unittest.TestCase):

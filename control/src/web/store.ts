@@ -180,6 +180,7 @@ export function requestTarget(r: AgentRequest): string {
     case "repo": return `${r.repo} (${r.permission})`;
     case "variable": return r.name;
     case "question": return r.question;
+    case "preview": return `port ${r.port}`;
   }
 }
 
@@ -199,7 +200,8 @@ export function applyDecision(s: State, id: string, d: Decision): State {
   if (req.kind === "question") return answerQuestion(s, req, d);
   const decided: AgentRequest = { ...req, state: d.approve ? "approved" : "denied", decidedAt: nowIso(), decision: d };
   let next: State = { ...s, requests: s.requests.map((r) => (r.id === id ? decided : r)) };
-  const value = d.narrowed ?? (req.kind === "egress" ? req.domain : req.kind === "repo" ? req.permission : req.kind === "variable" ? d.value ?? "" : req.scope);
+  const value = d.narrowed ?? (req.kind === "egress" ? req.domain : req.kind === "repo" ? req.permission : req.kind === "variable" ? d.value ?? ""
+    : req.kind === "preview" ? String(req.port) : req.scope);
   if (d.approve && req.kind === "egress") {
     const entry: AllowEntry = { host: value, addedBy: "request", requestId: id, expires: expiryIso(d.expiry) };
     next = {
@@ -228,6 +230,16 @@ export function applyDecision(s: State, id: string, d: Decision): State {
       workbenches: next.workbenches.map((w) => (w.name === req.workbench ? { ...w, additions: [...(w.additions ?? []), added] } : w)),
     };
   }
+  if (d.approve && req.kind === "preview") {
+    next = {
+      ...next,
+      workbenches: next.workbenches.map((w) => (w.name !== req.workbench || w.preview?.addedBy === "user" ? w : {
+        ...w,
+        preview: { port: req.port, url: `https://pv-${w.name}.boopernet.dev`, addedBy: "request", requestId: id, expires: expiryIso(d.expiry) },
+        additions: [...(w.additions ?? []), { requestId: id, kind: req.kind, what: `preview of port ${req.port}`, expires: expiryIso(d.expiry) }],
+      })),
+    };
+  }
   if (d.approve && req.kind === "repo") {
     next = {
       ...next,
@@ -236,7 +248,7 @@ export function applyDecision(s: State, id: string, d: Decision): State {
     };
   }
   const verb = d.approve ? (d.narrowed ? "approved with changes" : "approved") : "denied";
-  const what = req.kind === "egress" ? value : req.kind === "repo" ? `${req.repo} (${value})` : `${req.name} (${value})`;
+  const what = req.kind === "egress" ? value : req.kind === "repo" ? `${req.repo} (${value})` : req.kind === "preview" ? `preview of port ${req.port}` : `${req.name} (${value})`;
   next = withAudit(next, "you", `${verb} ${req.kind}`, `${what} for ${req.workbench}`,
     d.approve ? `expires ${EXPIRY_LABEL[d.expiry ?? "never"]}` : d.note);
   return toast(next, `${d.approve ? "Approved" : "Denied"}: ${what}`);
@@ -585,6 +597,19 @@ export const actions = {
     let next: State = { ...state, workbenches: state.workbenches.map((w) => (w.name === name ? { ...w, model } : w)) };
     next = withAudit(next, "you", "changed model", name, model ?? "Claude Code's default");
     set(toast(next, `${name}: ${model ?? "default model"} from the next run`));
+  },
+
+  /** The preview setting: a port, or null for off. */
+  setPreview(name: string, port: number | null) {
+    const url = `https://pv-${name}.boopernet.dev`;
+    let next: State = {
+      ...state,
+      workbenches: state.workbenches.map((w) => (w.name !== name ? w
+        : port === null ? { ...w, preview: w.preview?.addedBy === "request" ? w.preview : undefined }
+        : { ...w, preview: { port, url, addedBy: "user" } })),
+    };
+    next = withAudit(next, "you", port === null ? "turned preview off" : "turned preview on", name, port === null ? undefined : `port ${port}, ${url}`);
+    set(toast(next, port === null ? `${name}: preview off` : `${name}: port ${port} at ${url}`));
   },
 
   setLogOnly(name: string, logOnly: boolean) {
@@ -1020,6 +1045,8 @@ export interface CreateInput {
   startPrompt?: string;
   /** Undefined: Claude Code's default. Headless only. */
   model?: string;
+  /** Show this port at the workbench's preview address. */
+  preview?: number;
   /** Link to a plan: its setup is used, and a headless one becomes the scheduler's target. */
   plan?: string;
 }
@@ -1059,6 +1086,7 @@ function mockCreateWorkbench(input: CreateInput): void {
     gateway: "running", memoryMb: input.mode === "interactive" ? 1536 : 1024, created: nowIso(),
     logOnly: input.logOnly, allow: input.allow.map((host) => ({ host, addedBy: "user" })),
     ...(input.model ? { model: input.model } : {}),
+    ...(input.preview ? { preview: { port: input.preview, url: `https://pv-${input.name}.boopernet.dev`, addedBy: "user" as const } } : {}),
     loggedIn: input.mode === "interactive" ? false : undefined,
   };
   let next: State = { ...state, workbenches: [...state.workbenches, wb] };

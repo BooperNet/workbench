@@ -110,6 +110,38 @@ describe("request API", () => {
     expect(actions.indexOf("requested egress")).toBeGreaterThan(actions.indexOf("approved with changes egress"));
   });
 
+  it("shows previews: requests, the setting, and approved ones", async () => {
+    ctx.ask("rq-00000001", { kind: "preview", port: 5173 });
+    ctx.ask("rq-00000002", { kind: "preview", port: "5173; rm -rf" });
+    let s = (await app.inject("/api/state")).json();
+    expect(s.requests).toHaveLength(1);
+    expect(s.requests[0]).toMatchObject({ kind: "preview", port: 5173, state: "pending" });
+    expect(s.workbenches[0].preview).toBeUndefined();
+    ctx.workbench({ additions: [{ id: "rq-00000001", kind: "preview", port: 5173, created: "2026-11-29T10:02:00Z", run: RUN }] });
+    s = (await app.inject("/api/state")).json();
+    expect(s.workbenches[0].preview).toEqual({ port: 5173, url: "https://pv-demo.boopernet.dev", addedBy: "request", requestId: "rq-00000001", untilRun: RUN });
+    expect(s.workbenches[0].additions[0].what).toBe("preview of port 5173");
+    // The setting wins, and the domain comes from wb's config.
+    writeFileSync(join(ctx.home, "config.json"), JSON.stringify({ preview: { domain: "Example.dev" } }));
+    ctx.workbench({ preview: { port: 3000 }, additions: [{ id: "rq-00000001", kind: "preview", port: 5173, created: "2026-11-29T10:02:00Z" }] });
+    s = (await app.inject("/api/state")).json();
+    expect(s.workbenches[0].preview).toEqual({ port: 3000, url: "https://pv-demo.example.dev", addedBy: "user" });
+  });
+
+  it("turns the preview setting on and off through wb", async () => {
+    const at = "/api/workbenches/demo/preview";
+    expect((await post(at, { port: 5173 })).statusCode).toBe(200);
+    expect((await post(at, { port: null })).statusCode).toBe(200);
+    for (const bad of [{ port: 80 }, { port: 70000 }, { port: "5173" }, { port: 5173.5 }, {}, { port: 5173, extra: 1 }]) {
+      expect((await post(at, bad)).statusCode).toBe(400);
+    }
+    expect((await post(at, { port: 5173 }, "https://pv-demo.boopernet.dev")).statusCode).toBe(403);
+    expect(ctx.ran("preview").map((c) => c.cmd)).toEqual([["preview", "demo", "5173", "--json"], ["preview", "demo", "off", "--json"]]);
+    const actions = readAudit(ctx.cfg.dataDir).map((a) => a.action);
+    expect(actions).toContain("turned preview on");
+    expect(actions).toContain("turned preview off");
+  });
+
   it("refuses bad decisions before running wb", async () => {
     ctx.ask("rq-00000001");
     expect((await post(url, { approve: true })).statusCode).toBe(400);

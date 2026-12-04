@@ -32,7 +32,9 @@ function SecretEffect({ r }: { r: Extract<AgentRequest, { kind: "secret" }> }) {
 }
 
 export function DecideForm({ r, onDone }: { r: AccessRequest; onDone: () => void }) {
-  const requested = r.kind === "egress" ? r.domain : r.kind === "repo" ? r.permission : r.kind === "variable" ? r.suggested ?? "" : r.scope;
+  const requested = r.kind === "egress" ? r.domain : r.kind === "repo" ? r.permission : r.kind === "variable" ? r.suggested ?? ""
+    : r.kind === "preview" ? String(r.port) : r.scope;
+  const url = useStore((s) => s.workbenches.find((w) => w.name === r.workbench)?.preview);
   const [value, setValue] = useState(requested);
   const [expiry, setExpiry] = useState<Expiry>(r.runId ? "run" : "1h");
   const missing = useStore((s) => r.kind === "secret" && !s.credentials.some((c) => c.name === r.name));
@@ -70,6 +72,15 @@ export function DecideForm({ r, onDone }: { r: AccessRequest; onDone: () => void
         </label>
       )}
       {r.kind === "secret" && <SecretEffect r={r} />}
+      {r.kind === "preview" && (
+        <div className="field">
+          <span>Approving shows port {r.port} of {r.workbench}</span>
+          <small className="muted">
+            At its preview address, only to you (Cloudflare Access), while the workbench runs.
+            {url && <> It shows port {url.port} now{url.addedBy === "user" ? ", from its setting: change that instead" : "; this replaces it"}.</>}
+          </small>
+        </div>
+      )}
       <div className="field">
         <span>Expires</span>
         <Segmented label="Expiry" value={expiry} onChange={setExpiry}

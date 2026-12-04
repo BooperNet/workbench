@@ -21,7 +21,7 @@ import { Planner, PROPOSAL_RE, type AcceptEditsInput, type AcceptInput, type Pro
 import { Plans, type RunInfo, type StartInput } from "./plans.ts";
 import { Services } from "./services.ts";
 import type { Reading } from "./schedule.ts";
-import { MODEL_RE } from "../shared/types.ts";
+import { MODEL_RE, PREVIEW_PORT_MAX, PREVIEW_PORT_MIN } from "../shared/types.ts";
 import { LABEL, NAME_RE, REQUEST_RE, RUN_RE, StateReader, gatewayEvents, parseContainers, parseStream, readAudit, readJson, threadRun, toRun, type Container } from "./state.ts";
 
 export { NAME_RE, RUN_RE };
@@ -589,14 +589,15 @@ export class Control {
 
   // --- workbenches ----------------------------------------------------------
 
-  async createWorkbench(input: { name: string; spec: WorkbenchSpec; role?: "planner" | "job"; model?: string; startIssue?: { repo: string; number: number }; startPrompt?: string }): Promise<Workbench> {
+  async createWorkbench(input: { name: string; spec: WorkbenchSpec; role?: "planner" | "job"; model?: string; preview?: number; startIssue?: { repo: string; number: number }; startPrompt?: string }): Promise<Workbench> {
     const { name, spec } = input;
     if (!NAME_RE.test(name)) throw new CommandError("name: lower-case letters, digits and dashes, max 20");
     const model = checkModel(input.model);
     await this.checkRepos(spec.grants.map((g) => g.repo));
+    const preview = input.preview === undefined ? undefined : checkPort(input.preview);
     await this.locks.run(`wb:${name}`, () => this.wb(["create", name, "--mode", "run", ...(input.role ? ["--role", input.role] : []),
-      ...(model ? [`--model=${model}`] : []), "--spec", "-", "--json"], JSON.stringify(spec)));
-    this.audit("created workbench", name, [describeSpec(spec), model && `model ${model}`].filter(Boolean).join(", "));
+      ...(model ? [`--model=${model}`] : []), ...(preview ? [`--preview=${preview}`] : []), "--spec", "-", "--json"], JSON.stringify(spec)));
+    this.audit("created workbench", name, [describeSpec(spec), model && `model ${model}`, preview && `preview of port ${preview}`].filter(Boolean).join(", "));
     if (input.startIssue || input.startPrompt) {
       await this.startRun(name, { repo: input.startIssue?.repo, issue: input.startIssue?.number, prompt: input.startPrompt });
     }
@@ -660,6 +661,16 @@ export class Control {
       throw new CommandError(`${what}, but ${workbench} wasn't destroyed: ${(e as Error).message}. Destroy it from its settings.`, 424);
     }
     return { message: `${what} and destroyed ${workbench}` };
+  }
+
+  /** The preview setting: a port, or null for off. Approved requests are separate (revoke them). */
+  async setPreview(name: string, port: number | null): Promise<{ url?: string; running: boolean }> {
+    this.getWorkbench(name, []);
+    const p = port === null ? null : checkPort(port);
+    const out = await this.locks.run(`wb:${name}`, () =>
+      this.wbJson<{ url: string | null; running: boolean }>(["preview", name, p === null ? "off" : String(p), "--json"]));
+    this.audit(p === null ? "turned preview off" : "turned preview on", name, p === null ? undefined : `port ${p}, ${out.url}`);
+    return { url: out.url ?? undefined, running: out.running };
   }
 
   async setLogOnly(name: string, logOnly: boolean): Promise<void> {
@@ -1127,6 +1138,13 @@ export class Control {
   }
 }
 
+function checkPort(port: number): number {
+  if (!Number.isInteger(port) || port < PREVIEW_PORT_MIN || port > PREVIEW_PORT_MAX) {
+    throw new CommandError(`port: a number from ${PREVIEW_PORT_MIN} to ${PREVIEW_PORT_MAX}`);
+  }
+  return port;
+}
+
 function checkModel(model: string | undefined): string | undefined {
   const m = model?.trim();
   if (!m || m === "default") return undefined;
@@ -1147,6 +1165,7 @@ function setupHosts(w: Workbench): string[] {
 function describeRequest(r: AgentRequest): string {
   if (r.kind === "egress") return r.domain;
   if (r.kind === "question") return `“${r.question.replace(/\s+/g, " ").slice(0, 200)}”`;
+  if (r.kind === "preview") return `port ${r.port}`;
   return r.kind === "secret" || r.kind === "variable" ? r.name : `${r.repo} (${r.permission})`;
 }
 

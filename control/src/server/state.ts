@@ -95,6 +95,7 @@ interface RawWorkbench {
   allow?: string[];
   github?: "app" | "pat" | "none";
   log_only?: boolean;
+  preview?: { port: number };
   created?: string;
   model?: string | null;
   /** The run thread whose run-only additions apply (its first round's id). */
@@ -106,6 +107,7 @@ type RawAddition = { id: string; expires?: string; run?: string } & (
   | { kind: "egress"; host: string }
   | { kind: "secret"; name: string; envVar: string }
   | { kind: "variable"; name: string; value: string }
+  | { kind: "preview"; port: number }
   | { kind: "repo"; grant: RepoGrant });
 
 /** A decision in requests.json (written by `wb decide` and `wb sweep`). */
@@ -342,8 +344,14 @@ export class StateReader {
     }
     const additions: Addition[] = added.map((a) => ({
       ...meta(a), kind: a.kind,
-      what: a.kind === "egress" ? a.host : a.kind === "secret" ? `${a.envVar} (${a.name})` : a.kind === "variable" ? `${a.name}=${a.value}` : `${a.grant.repo} (${a.grant.contents})`,
+      what: a.kind === "egress" ? a.host : a.kind === "secret" ? `${a.envVar} (${a.name})` : a.kind === "variable" ? `${a.name}=${a.value}`
+        : a.kind === "preview" ? `preview of port ${a.port}` : `${a.grant.repo} (${a.grant.contents})`,
     }));
+    // As in wb: the setting wins, otherwise the newest approval.
+    const url = this.previewUrl(name);
+    const approved = [...added].reverse().find((a) => a.kind === "preview");
+    const preview: Workbench["preview"] = w.preview ? { port: w.preview.port, url, addedBy: "user" }
+      : approved?.kind === "preview" ? { port: approved.port, url, addedBy: "request", ...meta(approved) } : undefined;
     return {
       name: w.name,
       mode: w.mode === "rc" ? "interactive" : "headless",
@@ -357,6 +365,7 @@ export class StateReader {
       allow,
       additions,
       logOnly: !!w.log_only,
+      ...(preview ? { preview } : {}),
       ...(w.model ? { model: w.model } : {}),
       gateway,
       memoryMb: w.mode === "rc" ? 1536 : runMemoryMb,
@@ -406,7 +415,7 @@ export class StateReader {
         decision: d?.approve === undefined ? undefined : { approve: d.approve, narrowed: d.narrowed, expiry: d.expiry, note: d.note, answer: d.answer },
         // As in wb: the agent knows what check_requests told it, unless the
         // access only arrives with the next round.
-        delivered: !!d?.delivered || (seen.has(id) && (state !== "approved" || e.kind === "egress" || e.kind === "variable")),
+        delivered: !!d?.delivered || (seen.has(id) && (state !== "approved" || e.kind === "egress" || e.kind === "variable" || e.kind === "preview")),
       };
       if (e.kind === "egress") return [{ ...base, kind: "egress", domain: String(e.domain) }];
       if (e.kind === "secret") {
@@ -423,6 +432,9 @@ export class StateReader {
       }
       if (e.kind === "repo") {
         return [{ ...base, kind: "repo", repo: String(e.repo), permission: e.permission === "write" ? "write" : "read" }];
+      }
+      if (e.kind === "preview" && Number.isInteger(e.port)) {
+        return [{ ...base, kind: "preview", port: Number(e.port) }];
       }
       return [];
     });
@@ -500,6 +512,12 @@ export class StateReader {
       rotated: c.rotated,
       usedBy: workbenches.filter((w) => w.credentials.some((b) => b.name === name)).map((w) => w.name),
     }));
+  }
+
+  /** https://pv-<name>.<domain>, the domain from wb's config (as in wb). */
+  previewUrl(name: string): string {
+    const domain = readJson<{ preview?: { domain?: string } }>(join(this.wbHome, "config.json"), {}).preview?.domain ?? "boopernet.dev";
+    return `https://pv-${name}.${domain}`.toLowerCase();
   }
 
   baseFromConfig(): string[] {

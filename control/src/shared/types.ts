@@ -142,6 +142,11 @@ export interface Workbench {
    */
   additions?: Addition[];
   logOnly: boolean;
+  /**
+   * Its web server shown at `url` behind Access, from its setting (`addedBy`
+   * "user") or an approved request. Shown while the workbench runs.
+   */
+  preview?: Preview;
   /** The model its runs use, or undefined for Claude Code's default. */
   model?: string;
   gateway: "running" | "stopped" | "missing";
@@ -151,6 +156,19 @@ export interface Workbench {
   loggedIn?: boolean;
   currentRunId?: string;
 }
+
+export interface Preview {
+  port: number;
+  url: string;
+  addedBy: "user" | "request";
+  requestId?: string;
+  expires?: Iso;
+  untilRun?: string;
+}
+
+/** Ports a preview can show (an unprivileged process can listen on them). */
+export const PREVIEW_PORT_MIN = 1024;
+export const PREVIEW_PORT_MAX = 65535;
 
 export interface AllowEntry {
   host: string; // "example.com" or "*.example.com"
@@ -212,7 +230,7 @@ export type RunEvent =
 
 // --- Agent requests ---------------------------------------------------------
 
-export type RequestKind = "egress" | "secret" | "repo" | "variable" | "question";
+export type RequestKind = "egress" | "secret" | "repo" | "variable" | "question" | "preview";
 /** A question is "answered", or "denied" when dismissed without an answer. */
 export type RequestState = "pending" | "approved" | "answered" | "denied" | "expired";
 
@@ -263,7 +281,13 @@ export interface QuestionRequest extends RequestBase {
   options: string[];
 }
 
-export type AgentRequest = EgressRequest | SecretRequest | RepoRequest | VariableRequest | QuestionRequest;
+/** Show a port of the workbench in the user's browser, at its preview URL. */
+export interface PreviewRequest extends RequestBase {
+  kind: "preview";
+  port: number;
+}
+
+export type AgentRequest = EgressRequest | SecretRequest | RepoRequest | VariableRequest | QuestionRequest | PreviewRequest;
 
 export type Expiry = "run" | "1h" | "24h" | "7d" | "never";
 

@@ -16,6 +16,7 @@ function warnings(r: AgentRequest): string[] {
   if (r.kind === "egress" && r.domain.startsWith("*.")) w.push("Wildcard: covers every subdomain. Narrow it if you can.");
   if (r.kind === "variable") w.push("Agents can read the value, and it can end up in logs. Never enter a secret.");
   if (r.kind === "secret") w.push("The agent can use everything the stored credential allows, whatever scope it asked for.");
+  if (r.kind === "preview") w.push("You'll see a page the agent wrote, on a boopernet.dev address. Don't sign in or approve anything on it.");
   return w;
 }
 
@@ -24,6 +25,7 @@ const KIND = {
   secret: { icon: "key", title: "Credential" },
   repo: { icon: "repo", title: "Repository access" },
   variable: { icon: "terminal", title: "Variable" },
+  preview: { icon: "eye", title: "Preview" },
 } as const;
 
 export type AccessRequest = Exclude<AgentRequest, { kind: "question" }>;
@@ -47,6 +49,7 @@ export function RequestCard({ r }: { r: AccessRequest }) {
         {r.kind === "secret" && <>{r.name}<span className="target-sub">{r.hosts.length ? `stored, for ${r.hosts.join(", ")}` : "not stored, or has no hosts"}</span></>}
         {r.kind === "variable" && r.name}
         {r.kind === "repo" && <>{r.repo}<span className="target-sub">{r.permission}</span></>}
+        {r.kind === "preview" && <>port {r.port}<span className="target-sub">shown at its preview address, behind your sign-in</span></>}
       </div>
       <div className="row gap-s wrap small">
         <a className="chip" href={href({ name: "workbench", wb: r.workbench, tab: "overview" })}>

@@ -333,6 +333,55 @@ podman exec -it wb-pair-rc tmux attach -t rc              # answer the RC prompt
 Gateways and rc containers have `restart: unless-stopped`, so
 `podman-restart.service` brings them back after a VM restart.
 
+## Previews
+
+A workbench can show a web server it runs (a dev server, say) in your browser
+at `https://pv-<name>.boopernet.dev`, behind Cloudflare Access. It's off by
+default. Turn it on with a port, or let an agent ask for one with
+`request_preview` and approve it like any other request:
+
+```sh
+bin/wb create web --repo BooperNet/sandbox --mode rc --preview 5173
+bin/wb preview web 3000     # change the port
+bin/wb preview web off      # turn it off (approved requests: wb revoke)
+bin/wb preview web          # what's shown, and where
+```
+
+The panel has the same switch when you create a workbench and in its settings.
+An approved request lasts until it expires; the setting wins over it.
+
+```text
+cloudflared ─▶ wb-preview-router ─▶ wb-<name>-preview ─▶ wb-<name>-workbench:<port>
+(*.boopernet.dev)  (tunnel network)   (tunnel + wb-<name>)    (rc or run container)
+```
+
+- **The router** (one for all workbenches) only maps `pv-<name>` to that
+  workbench's sidecar. It's on the tunnel network only, holds no secrets, and
+  never joins a workbench's network, so one workbench can't reach another's
+  preview.
+- **The sidecar** runs only while the preview is on and the gateway runs, and
+  never while the workbench is locked. It verifies the Access JWT itself
+  (signature, issuer, the previews app's AUD, your email), so anything else on
+  the tunnel network, and the workbench itself, gets a 403. Then it removes
+  Access's headers and `CF_*` cookies, so the agent's code never sees your
+  token, and drops `Set-Cookie` headers with a `Domain`, which would reach your
+  other services. Both run [`gateway/preview.py`](gateway/preview.py) in the
+  gateway image.
+- **The server** must listen on `0.0.0.0`. Workbenches get `WB_PREVIEW_URL`,
+  and Vite accepts the preview's host name through
+  `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS`. Other dev servers that check the
+  Host header need it added to their allowed hosts.
+- **The page is the agent's.** It's on a boopernet.dev address, so treat it as
+  untrusted: don't sign in or approve anything on it. Every service on
+  boopernet.dev must reject writes from a foreign `Origin`, as the control
+  plane and phone-remote do, because a preview is on the same site.
+
+One-time setup: the infra change (wildcard DNS, Tunnel route and Access app
+for `*.boopernet.dev`), then store its AUD (`terraform output -raw
+preview_access_aud`) with `bin/wb secret preview-access-aud`. The email list
+is phone-remote's secret, `phone_remote_allowed_emails`. Existing rc
+containers get the `wb-<name>-workbench` alias when they're recreated.
+
 ## Remote Control trial
 
 `compose.yaml` is the Phase 0 trial: one container named `workbench` with
