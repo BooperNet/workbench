@@ -45,7 +45,9 @@ export function loginUrl(output: string): string | undefined {
     let u: URL;
     try { u = new URL(m[0]); } catch { continue; }
     if (u.username || u.password || u.port) continue;
-    if (AUTHORIZE.some((a) => u.origin === a.origin && u.pathname === a.path) && u.searchParams.has("state")) return u.href;
+    // The query's shape changes between Claude Code versions (state=…, or one
+    // opaque token), so only the page is checked, and that it has a query.
+    if (AUTHORIZE.some((a) => u.origin === a.origin && u.pathname === a.path) && u.search.length > 1) return u.href;
   }
   return undefined;
 }
