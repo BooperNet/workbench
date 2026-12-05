@@ -1,4 +1,5 @@
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
+import fastifyRateLimit from "@fastify/rate-limit";
 import fastifyStatic from "@fastify/static";
 import { existsSync } from "node:fs";
 import { z } from "zod";
@@ -170,6 +171,8 @@ const logger = {
 export async function buildApp(cfg: Config, control: Control, authenticate: BrowserAuthenticator): Promise<FastifyInstance> {
   const app = Fastify({ logger, trustProxy: false, bodyLimit: 64 * 1024 });
   app.decorateRequest("userEmail", "");
+  // Only on routes that start processes in a workbench (the login console).
+  await app.register(fastifyRateLimit, { global: false });
 
   app.addHook("onSend", async (_req, reply) => {
     reply.header("Content-Security-Policy",
@@ -237,12 +240,14 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
     return { ok: true };
   });
   // Login console (interactive workbenches): the login command and fixed keys only.
-  app.post("/api/workbenches/:wb/login", async (req) => control.startLogin(params(req).wb!));
-  app.post("/api/workbenches/:wb/login/code", async (req) =>
+  // Each starts a process in the workbench, so each is rate-limited.
+  const limit = (max: number) => ({ config: { rateLimit: { max, timeWindow: "1 minute" } } });
+  app.post("/api/workbenches/:wb/login", limit(10), async (req) => control.startLogin(params(req).wb!));
+  app.post("/api/workbenches/:wb/login/code", limit(10), async (req) =>
     control.submitLogin(params(req).wb!, p(Bodies.loginCode, req.body).code));
-  app.delete("/api/workbenches/:wb/login", async (req) => { await control.cancelLogin(params(req).wb!); return { ok: true }; });
-  app.get("/api/workbenches/:wb/console", async (req) => control.consoleScreen(params(req).wb!));
-  app.post("/api/workbenches/:wb/console/keys", async (req) => {
+  app.delete("/api/workbenches/:wb/login", limit(20), async (req) => { await control.cancelLogin(params(req).wb!); return { ok: true }; });
+  app.get("/api/workbenches/:wb/console", limit(30), async (req) => control.consoleScreen(params(req).wb!));
+  app.post("/api/workbenches/:wb/console/keys", limit(60), async (req) => {
     await control.consoleKey(params(req).wb!, p(Bodies.consoleKey, req.body).key);
     return { ok: true };
   });

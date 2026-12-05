@@ -129,6 +129,15 @@ describe("API", () => {
     expect(ctx.calls.filter((x) => x.cmd.includes("exec"))).toHaveLength(0);
   });
 
+  it("rate-limits the console's routes", async () => {
+    const codes: number[] = [];
+    for (let i = 0; i < 32; i++) codes.push((await app.inject("/api/workbenches/demo/console")).statusCode);
+    expect(codes.slice(0, 30).every((c) => c === 409)).toBe(true);
+    expect(codes.slice(30)).toEqual([429, 429]);
+    // Other routes aren't limited.
+    for (let i = 0; i < 40; i++) expect((await app.inject("/api/state")).statusCode).toBe(200);
+  });
+
   it("shows the planner's proposals, and refines or rejects them", async () => {
     const dir = join(ctx.home, "workbenches", "planner");
     const run = "20261130-100000-aaaa";
