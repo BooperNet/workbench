@@ -38,11 +38,14 @@ describe("login URLs", () => {
   it("accepts only claude.ai's authorize page", () => {
     expect(loginUrl(`Visit:\n${URL_OK}\nPaste code here if prompted >`)).toBe(URL_OK);
     expect(loginUrl("https://claude.com/cai/oauth/authorize?state=1")).toBe("https://claude.com/cai/oauth/authorize?state=1");
+    // Claude Code 2.1.337: one opaque token as the query.
+    expect(loginUrl("visit:\nhttps://claude.ai/oauth/authorize?z-LZdeSbyUn_jej-wB\nPaste code")).toBe("https://claude.ai/oauth/authorize?z-LZdeSbyUn_jej-wB");
     for (const bad of [
       "https://claude.ai.evil.example/oauth/authorize?state=1",
       "https://evil.example/oauth/authorize?state=1&x=https://claude.ai",
       "https://claude.ai/login?state=1",
-      "https://claude.ai/oauth/authorize",                 // no state
+      "https://claude.ai/oauth/authorize",                 // no query
+      "https://claude.ai/oauth/authorize?",
       "https://user@claude.ai/oauth/authorize?state=1",
       "https://claude.ai:8443/oauth/authorize?state=1",
       "http://claude.ai/oauth/authorize?state=1",
