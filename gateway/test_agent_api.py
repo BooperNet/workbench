@@ -263,3 +263,16 @@ class RequestPreview(unittest.TestCase):
         agent = {**AGENT, "preview": {"port": 5173, "url": "https://pv-t.example.dev"}}
         self.assertIn("already shown at https://pv-t.example.dev", self.ask(5173, agent))
         self.assertIn("Port 5173 is shown now", self.ask(3000, agent))
+
+
+class InteractiveRequests(unittest.TestCase):
+    def test_no_blocked_advice_without_a_run(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        api = AgentApi(d.name)
+        text = api.call("request_egress", {"domain": "example.org", "reason": "docs"},
+                        {**AGENT, "run": None}, lambda h: False)
+        self.assertIn("control panel", text)
+        self.assertNotIn("BLOCKED", text)
+        self.assertIn("BLOCKED", api.call("request_egress", {"domain": "example.com", "reason": "docs"},
+                                          AGENT, lambda h: False))

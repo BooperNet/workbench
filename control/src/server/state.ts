@@ -211,6 +211,8 @@ export function threadRun(rounds: RawRun[]): Run {
 
 export class StateReader {
   private wbHome: string;
+  /** Interactive workbenches: whether a claude.ai login exists (the control plane checks it). */
+  readonly logins = new Map<string, boolean>();
   constructor(wbHome: string) { this.wbHome = wbHome; }
 
   /** Names come from requests. They're checked here too, so no path can leave $WB_HOME. */
@@ -325,7 +327,8 @@ export class StateReader {
     const running = runningThread && threadRun(runningThread);
     const latest = threads[0] && threadRun(threads[0]);
     let state: Workbench["state"] = "idle";
-    if (gateway !== "running") state = "stopped";
+    const rc = w.mode === "rc" ? mine.find((c) => c.name === `wb-${name}-rc`) : undefined;
+    if (gateway !== "running" || (w.mode === "rc" && rc?.state !== "running")) state = "stopped";
     else if (running) state = "running";
     else if (latest?.status === "blocked") state = "blocked";
     const grants = w.grants ?? [];
@@ -369,6 +372,7 @@ export class StateReader {
       ...(w.model ? { model: w.model } : {}),
       gateway,
       memoryMb: w.mode === "rc" ? 1536 : runMemoryMb,
+      ...(w.mode === "rc" ? { loggedIn: this.logins.get(name) ?? false } : {}),
       created: w.created ?? "",
       currentRunId: running?.id,
     };

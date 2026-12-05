@@ -348,6 +348,10 @@ class AgentApi:
                 "event": "request", "id": rid,
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "run": run, **what, "reason": reason})
+        if run is None:  # an interactive session: no run to block or resume
+            return (f"Request {rid} was sent to the user, who decides in the workbench control "
+                    "panel, not in this chat. Tell them you asked, continue with work that doesn't "
+                    "need it, and use check_requests later.")
         return (f"Request {rid} was sent to the user, who hasn't responded yet. Continue with "
                 "work that doesn't need it and use check_requests later. If nothing else is left, "
                 "end your final message with BLOCKED; the run resumes when the user has "

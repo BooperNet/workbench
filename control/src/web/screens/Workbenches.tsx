@@ -189,6 +189,12 @@ function Overview({ w, runs, current }: { w: Workbench; runs: Run[]; current?: R
           <a className="btn primary" href={href({ name: "console", wb: w.name })}>Open login console</a>
         </Card>
       )}
+      {w.mode === "interactive" && w.loggedIn && (
+        <Card className="callout">
+          <p><Icon name="terminal" size={15} /> Remote Control runs as <span className="mono">{w.name}</span>{w.state === "stopped" ? " when the workbench runs" : ""}: open the Claude app → Code to start a session.</p>
+          <a className="btn" href={href({ name: "console", wb: w.name })}>Its screen and prompts</a>
+        </Card>
+      )}
       <Section title="Repositories">
         <ul className="list">
           {w.grants.map((g) => (

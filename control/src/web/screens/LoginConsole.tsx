@@ -1,64 +1,62 @@
-import { useEffect, useRef, useState } from "react";
-import { Card, Empty, Icon } from "../components/ui";
+import { useCallback, useEffect, useState } from "react";
+import { Card, Empty, Icon, Section, Untrusted } from "../components/ui";
 import { href } from "../router";
 import { actions, useStore } from "../store";
 
-type Step = "idle" | "url" | "verifying" | "rc-prompt" | "done" | "declined";
+type Step = "idle" | "starting" | "url" | "verifying" | "done";
 
-interface Line { kind: "sys" | "out" | "in" | "ok" | "err"; text: string }
+/** Keys for Remote Control's first-run prompts; the server allows these only. */
+const KEYS: { key: string; label: string }[] = [
+  { key: "Enter", label: "Enter" }, { key: "y", label: "y" }, { key: "n", label: "n" },
+  { key: "1", label: "1" }, { key: "2", label: "2" }, { key: "Up", label: "↑" }, { key: "Down", label: "↓" },
+  { key: "Escape", label: "Esc" },
+];
 
 /**
- * Browser terminal attached (via the Podman exec API) to `claude auth login`
- * in the workbench. It is not a shell: the only input it sends is the login
- * code and the answers to Remote Control's first-run prompt.
+ * Logs an interactive workbench in to claude.ai. Not a terminal: the server
+ * runs only `claude auth login` in the workbench, shows its link only if it
+ * is claude.ai's, and sends nothing but the pasted code. Remote Control's
+ * screen is shown as untrusted text, answered with a few fixed keys.
  */
 export function LoginConsole({ wb }: { wb: string }) {
   const w = useStore((s) => s.workbenches.find((x) => x.name === wb));
-  const [step, setStep] = useState<Step>(w?.loggedIn ? "done" : "idle");
-  const [lines, setLines] = useState<Line[]>([]);
+  const [step, setStep] = useState<Step>("idle");
+  const [url, setUrl] = useState("");
   const [code, setCode] = useState("");
-  const termRef = useRef<HTMLDivElement>(null);
-  const say = (...l: Line[]) => setLines((x) => [...x, ...l]);
+  const [screen, setScreen] = useState<string>();
 
-  useEffect(() => { termRef.current?.scrollTo({ top: termRef.current.scrollHeight }); }, [lines]);
+  const look = useCallback(async () => {
+    const r = await actions.consoleScreen(wb);
+    if (r) setScreen(r.screen);
+  }, [wb]);
+
+  // Remote Control's screen, while the workbench runs: refreshed every few seconds.
+  const running = !!w && w.mode === "interactive" && w.state !== "stopped";
+  useEffect(() => {
+    if (!running) return;
+    void look();
+    const t = setInterval(() => void look(), 5000);
+    return () => clearInterval(t);
+  }, [running, look]);
+  useEffect(() => () => actions.cancelLogin(wb), [wb]);
 
   if (!w) return <div className="screen"><Empty>No workbench {wb}.</Empty></div>;
-  if (w.mode !== "interactive") return <div className="screen"><Empty>{wb} is headless and uses a setup-token; it has no login.</Empty></div>;
+  if (w.mode !== "interactive") return <div className="screen"><Empty>{wb} is headless and uses the stored token; it has no login.</Empty></div>;
 
-  const fakeUrl = "https://claude.ai/oauth/authorize?code=true&client_id=…&state=7Yq…";
-  const codeOk = /^[A-Za-z0-9_#-]{20,}$/.test(code.trim());
+  const codeOk = /^[A-Za-z0-9_#.~-]{10,1024}$/.test(code.trim());
 
-  function start() {
-    setLines([]);
-    say({ kind: "sys", text: `podman exec wb-${wb}-rc claude auth login` },
-        { kind: "out", text: "Opening a browser is not possible here. Visit this URL to log in:" },
-        { kind: "out", text: fakeUrl },
-        { kind: "out", text: "Paste code here if prompted >" });
-    setStep("url");
+  async function start() {
+    setStep("starting");
+    const u = await actions.startLogin(wb);
+    if (u) { setUrl(u); setStep("url"); } else setStep("idle");
   }
 
-  function submitCode() {
-    say({ kind: "in", text: "•".repeat(12) + " (code hidden)" });
-    setCode("");
+  async function send() {
     setStep("verifying");
-    setTimeout(() => {
-      say({ kind: "ok", text: "Login successful. Logged in to claude.ai." },
-          { kind: "sys", text: `podman exec -t wb-${wb}-rc tmux send-keys -t rc …` },
-          { kind: "out", text: "Enable Remote Control for this environment? Sessions will appear in claude.ai/code and the Claude app. (y/n)" });
-      setStep("rc-prompt");
-    }, 1200);
-  }
-
-  function answer(yes: boolean) {
-    say({ kind: "in", text: yes ? "y" : "n" });
-    if (yes) {
-      say({ kind: "ok", text: `Remote Control is running as “${wb}”.` });
-      actions.completeLogin(wb);
-      setStep("done");
-    } else {
-      say({ kind: "err", text: "Remote Control not enabled. The loop will ask again in 15 s." });
-      setStep("declined");
-    }
+    const ok = await actions.submitLogin(wb, code.trim());
+    setCode("");
+    setStep(ok ? "done" : "idle");
+    void look();
   }
 
   return (
@@ -70,53 +68,67 @@ export function LoginConsole({ wb }: { wb: string }) {
       </header>
 
       <Card className="console-guard">
-        <p className="small"><Icon name="shield" size={14} /> Not a shell. This console runs only <span className="mono">claude auth login</span> and answers Remote Control's first prompt. Nothing else can be typed into the workbench.</p>
+        <p className="small"><Icon name="shield" size={14} /> Not a shell. This runs only <span className="mono">claude auth login</span> in the workbench, and answers Remote Control's prompts with the keys below. Nothing else can be typed into it.</p>
       </Card>
 
-      <div className="terminal" ref={termRef} role="log" aria-live="polite">
-        {lines.length === 0 && <div className="t-line t-sys">wb-{wb}-rc · {w.loggedIn ? "logged in" : "not logged in"}</div>}
-        {lines.map((l, i) => (
-          <div key={i} className={`t-line t-${l.kind}`}>{l.kind === "sys" ? "$ " : l.kind === "in" ? "> " : ""}{l.text}</div>
-        ))}
-        {step === "verifying" && <div className="t-line t-out"><span className="live-dot" /> verifying…</div>}
-      </div>
+      {!running && <Empty>{wb} isn't running. Start it from its settings first.</Empty>}
 
-      {step === "idle" && (
-        <div className="actions"><button className="btn primary" onClick={start}><Icon name="terminal" size={15} /> Start login</button></div>
+      {running && (step === "idle" || step === "starting") && (
+        <Card>
+          <p className="small">{w.loggedIn ? <><Icon name="check" size={14} /> Logged in to claude.ai.</> : "Not logged in yet."}</p>
+          <div className="actions">
+            <button className="btn primary" disabled={step === "starting"} onClick={() => void start()}>
+              <Icon name="key" size={15} /> {step === "starting" ? "Starting…" : w.loggedIn ? "Log in again" : "Log in"}
+            </button>
+          </div>
+        </Card>
       )}
+
       {step === "url" && (
         <div className="form">
           <ol className="steps small">
-            <li>Open the login URL on this phone and approve.</li>
-            <li>Copy the code claude.ai shows, paste it below.</li>
+            <li>Open the claude.ai link, sign in and approve.</li>
+            <li>Copy the code claude.ai shows, and paste it here.</li>
           </ol>
-          <div className="row gap-s">
-            <button className="btn" onClick={() => navigator.clipboard?.writeText(fakeUrl)}>Copy URL</button>
-            <span className="muted tiny">(mockup: the URL isn't real)</span>
+          <div className="row gap-s wrap">
+            <a className="btn primary" href={url} target="_blank" rel="noopener noreferrer"><Icon name="external" size={15} /> Open claude.ai</a>
+            <button type="button" className="btn" onClick={() => void navigator.clipboard?.writeText(url)}>Copy link</button>
           </div>
+          <small className="muted mono ellipsis">{new URL(url).origin}{new URL(url).pathname}</small>
           <label className="field">
             <span>Login code</span>
             <input className="mono" type="password" value={code} onChange={(e) => setCode(e.target.value)}
               placeholder="paste code" autoComplete="off" autoCapitalize="off" spellCheck={false} />
-            <small className="muted">Sent to the login prompt only, never stored or logged by the control plane. Any 20+ characters work in the mockup.</small>
+            <small className="muted">Sent to the login command only. The control plane doesn't store or log it.</small>
           </label>
-          <div className="actions"><button className="btn primary" disabled={!codeOk} onClick={submitCode}>Send code</button></div>
+          <div className="actions">
+            <button type="button" className="btn" onClick={() => { actions.cancelLogin(wb); setStep("idle"); }}>Cancel</button>
+            <button type="button" className="btn primary" disabled={!codeOk} onClick={() => void send()}>Send code</button>
+          </div>
         </div>
       )}
-      {(step === "rc-prompt" || step === "declined") && (
-        <div className="actions">
-          <button className="btn" onClick={() => answer(false)}>No</button>
-          <button className="btn primary" onClick={() => answer(true)}>Enable Remote Control</button>
-        </div>
-      )}
+
+      {step === "verifying" && <Card><p className="small"><span className="live-dot" /> Checking the login…</p></Card>}
+
       {step === "done" && (
         <Card className="outcome ok">
-          <p><Icon name="check" size={15} /> {wb} is logged in. Open the Claude app → Code to start a session in it.</p>
-          <div className="actions">
-            <button className="btn" onClick={start}>Log in again</button>
-            <a className="btn primary" href={href({ name: "workbench", wb, tab: "overview" })}>Done</a>
-          </div>
+          <p><Icon name="check" size={15} /> {wb} is logged in. Remote Control starts within 15 seconds. If it asks something below, answer it there.</p>
         </Card>
+      )}
+
+      {running && (
+        <Section title="Remote Control" action={<button type="button" className="link" onClick={() => void look()}>Refresh</button>}>
+          {screen !== undefined
+            ? <Untrusted label="Its screen (written by the workbench)">{screen || "(empty)"}</Untrusted>
+            : <p className="muted small">Loading…</p>}
+          <div className="row gap-s wrap">
+            {KEYS.map((k) => (
+              <button key={k.key} type="button" className="btn mono"
+                onClick={() => { void actions.consoleKey(wb, k.key).then(() => setTimeout(() => void look(), 800)); }}>{k.label}</button>
+            ))}
+          </div>
+          <p className="fine">When it says it's waiting for sessions, open the Claude app → Code: the environment is named {wb}.</p>
+        </Section>
       )}
     </div>
   );

@@ -644,13 +644,30 @@ export const actions = {
     set(toast(next, scheduler === "running" ? "Scheduler running" : "Scheduler paused"));
   },
 
-  completeLogin(name: string) {
-    let next: State = {
-      ...state,
-      workbenches: state.workbenches.map((w) => (w.name === name ? { ...w, loggedIn: true } : w)),
-    };
-    next = withAudit(next, "you", "logged in to claude.ai", name, "via login console");
+  /** Login console (mock): a fake link; any code logs in. */
+  startLogin(name: string): Promise<string | undefined> {
+    set(toast(state, `Login started for ${name}`));
+    return Promise.resolve("https://claude.ai/oauth/authorize?code=true&client_id=mock&state=mock");
+  },
+
+  submitLogin(name: string, _code: string): Promise<boolean> {
+    let next: State = { ...state, workbenches: state.workbenches.map((w) => (w.name === name ? { ...w, loggedIn: true } : w)) };
+    next = withAudit(next, "you", "logged in to claude.ai", name);
     set(toast(next, `${name} is logged in; Remote Control is starting`));
+    return Promise.resolve(true);
+  },
+
+  cancelLogin(_name: string) {},
+
+  consoleScreen(name: string): Promise<{ screen: string; loggedIn: boolean } | undefined> {
+    const w = state.workbenches.find((x) => x.name === name);
+    return Promise.resolve({ loggedIn: !!w?.loggedIn, screen: w?.loggedIn
+      ? `Remote Control is active. Waiting for sessions as “${name}”…`
+      : "No claude.ai login yet. Log in from the workbench's page in the control\npanel (Log in). Rechecking every 15s." });
+  },
+
+  consoleKey(_name: string, _key: string): Promise<void> {
+    return Promise.resolve();
   },
 
   /** Append the next scripted event to the running run (live streaming demo). */

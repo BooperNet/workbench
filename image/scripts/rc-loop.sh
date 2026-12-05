@@ -31,11 +31,32 @@ if [ ! -d "$dir/.git" ]; then
     commit -q --allow-empty -m "Seed trial repo"
 fi
 
+# Sessions get the workbench's own tools (requests, previews) and rules, as
+# headless runs do. Home is a volume, so this is redone at every start.
+claude mcp remove --scope user workbench >/dev/null 2>&1 || true
+claude mcp add --scope user --transport http workbench http://workbench.internal/mcp >/dev/null \
+  || echo "couldn't add the workbench MCP server"
+mkdir -p "$HOME/.claude"
+rules="@/usr/local/share/workbench/interactive.md"
+grep -qxF "$rules" "$HOME/.claude/CLAUDE.md" 2>/dev/null || echo "$rules" >> "$HOME/.claude/CLAUDE.md"
+
+# The container is the sandbox, so the workbench's checkouts are trusted
+# without the folder-trust prompt.
+trust() {
+  local cfg="$HOME/.claude.json" tmp
+  [ -s "$cfg" ] || echo '{}' > "$cfg"
+  tmp=$(mktemp)
+  jq --arg d "$1" '.projects[$d].hasTrustDialogAccepted = true' "$cfg" > "$tmp" && cat "$tmp" > "$cfg"
+  rm -f "$tmp"
+}
+trust "$dir"
+for r in ${WB_REPOS:-}; do trust "/workspace/${r#*/}"; done
+
 while true; do
   if [ ! -s "$creds" ]; then
-    echo "No claude.ai login yet. From the host, run:"
-    echo "  podman exec -it -w $dir $container claude"
-    echo "then /login, accept the trust prompt, and quit. Rechecking every 15s."
+    echo "No claude.ai login yet. Log in from the workbench's page in the control"
+    echo "panel (Log in), or on the Mac: podman exec -it $container claude auth login"
+    echo "Rechecking every 15s."
     while [ ! -s "$creds" ]; do sleep 15; done
   fi
 
