@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import type { Run, Workbench } from "../../shared/types";
+import { PREVIEW_PORT_MAX, PREVIEW_PORT_MIN, type Run, type Workbench } from "../../shared/types";
 import { CredentialList } from "../components/CredentialList";
 import { EgressList } from "../components/EgressList";
 import { VariablesEditor } from "../components/VariableList";
@@ -9,7 +9,7 @@ import { RunPill, runLabel, WorkbenchPill } from "../components/status";
 import { Card, Empty, Icon, KeyVal, Pill, Section, Segmented, Sheet } from "../components/ui";
 import { ModelPicker, modelLabel } from "../components/ModelPicker";
 export { NewWorkbench } from "./NewWorkbench";
-import { duration, relTime, runName, shortRepo, tokens } from "../format";
+import { duration, relTime, runName, shortRepo, tokens, validPort } from "../format";
 import { summary, tokenGroups } from "../grants";
 import { go, href, type Route } from "../router";
 import { actions, isLive, useStore, workbenchActions } from "../store";
@@ -64,6 +64,7 @@ export function WorkbenchList() {
               <div className="row gap-s wrap tiny">
                 <span className={`gw gw-${w.gateway}`}><Icon name="shield" size={12} /> gateway {w.gateway}</span>
                 {w.logOnly && <Pill tone="warn">log-only</Pill>}
+                {w.preview && <Pill tone="info">preview :{w.preview.port}</Pill>}
                 <span className="muted">GitHub: {w.github}</span>
               </div>
             </Card>
@@ -174,6 +175,12 @@ function Overview({ w, runs, current }: { w: Workbench; runs: Run[]; current?: R
           <div className="row between"><span className="small muted">Running now</span><RunPill status={current.status} /></div>
           <p className="title">{runName(current)}</p>
           <div className="small muted">{duration(current.started)} · {current.turns} turns · {tokens(current.usage?.outputTokens ?? 0)} output tokens</div>
+        </Card>
+      )}
+      {w.preview && (
+        <Card className="callout">
+          <p><Icon name="eye" size={15} /> Port {w.preview.port} is shown at <PreviewLink url={w.preview.url} />
+            {w.state === "stopped" ? " when the workbench runs" : ""}.</p>
         </Card>
       )}
       {w.mode === "interactive" && !w.loggedIn && (
@@ -342,6 +349,12 @@ function Settings({ w }: { w: Workbench }) {
       </Section>
       </>}
 
+      {w.role !== "planner" && w.role !== "job" && (
+        <Section title="Preview">
+          <PreviewSetting key={`${w.preview?.addedBy}:${w.preview?.port}`} w={w} />
+        </Section>
+      )}
+
       <Section title="Recent egress" action={<a className="link" href={href({ name: "activity", tab: "egress" })}>All</a>}>
         <EgressList entries={egress.slice(0, 5)} />
       </Section>
@@ -390,6 +403,46 @@ function Settings({ w }: { w: Workbench }) {
           </button>
         </div>
       </Section>
+    </>
+  );
+}
+
+/** The page is the agent's: no opener, no referrer back to the panel. */
+function PreviewLink({ url }: { url: string }) {
+  return <a className="link mono" href={url} target="_blank" rel="noopener noreferrer">{url.replace(/^https:\/\//, "")}</a>;
+}
+
+function PreviewSetting({ w }: { w: Workbench }) {
+  const own = w.preview?.addedBy === "user" ? w.preview.port : undefined;
+  const [on, setOn] = useState(own !== undefined);
+  const [port, setPort] = useState(String(own ?? 5173));
+  const ok = !on || validPort(port);
+  const changed = on ? Number(port) !== own : own !== undefined;
+  return (
+    <>
+      <div className="setting">
+        <div><strong>Show a port</strong>
+          <p className="muted small">
+            A web server in the workbench, at its preview address, only to you (Cloudflare Access) and only while the workbench runs.
+            The server must listen on 0.0.0.0. Agents can also ask for one.
+          </p></div>
+        <input type="checkbox" className="switch" aria-label="Show a port" checked={on} onChange={(e) => setOn(e.target.checked)} />
+      </div>
+      {on && (
+        <label className="field">
+          <span>Port</span>
+          <input className="mono" inputMode="numeric" value={port} onChange={(e) => setPort(e.target.value.trim())} />
+          {!ok && <small className="error">A port from {PREVIEW_PORT_MIN} to {PREVIEW_PORT_MAX}</small>}
+        </label>
+      )}
+      {w.preview && (
+        <p className="small">Now: port {w.preview.port} at <PreviewLink url={w.preview.url} />
+          {w.preview.addedBy === "request" ? " (approved request; revoke it under Approved requests)" : ""}</p>
+      )}
+      <p className="fine">The page is written by the agent. Don't sign in or approve anything on it.</p>
+      <div className="actions">
+        <button className="btn" disabled={!ok || !changed} onClick={() => actions.setPreview(w.name, on ? Number(port) : null)}>Save</button>
+      </div>
     </>
   );
 }

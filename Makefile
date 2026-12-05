@@ -15,7 +15,7 @@ test: test-gateway test-wb test-scripts
 test-gateway:
 	podman build -q -t $(GATEWAY_IMAGE) gateway >/dev/null
 	podman run --rm --read-only --tmpfs /tmp --entrypoint python3 $(GATEWAY_IMAGE) \
-	  -m unittest test_gateway test_agent_api test_github_guard test_leak_check
+	  -m unittest test_gateway test_agent_api test_github_guard test_leak_check test_preview
 
 test-wb:
 	podman run --rm --read-only --tmpfs /tmp -v "$(CURDIR)":/src:ro -w /src \

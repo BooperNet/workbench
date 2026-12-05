@@ -1,0 +1,133 @@
+"""Tests for preview.py (run in the gateway image: `make test-gateway`)."""
+
+import base64
+import json
+import time
+import unittest
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+import preview
+
+ISS = "https://team.example.com"
+AUD = "aud-123"
+EMAILS = {"me@example.com"}
+
+
+def b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def jwk(key, kid):
+    n = key.public_key().public_numbers()
+    return {"kty": "RSA", "kid": kid, "alg": "RS256",
+            "n": b64(n.n.to_bytes((n.n.bit_length() + 7) // 8, "big")),
+            "e": b64(n.e.to_bytes(3, "big"))}
+
+
+def sign(key, claims, kid="k1", alg="RS256"):
+    head = b64(json.dumps({"alg": alg, "kid": kid}).encode())
+    body = b64(json.dumps(claims).encode())
+    sig = key.sign(f"{head}.{body}".encode(), padding.PKCS1v15(), hashes.SHA256())
+    return f"{head}.{body}.{b64(sig)}"
+
+
+KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+OTHER = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+class Routing(unittest.TestCase):
+    def test_preview_hosts(self):
+        self.assertEqual(preview.route("pv-web.boopernet.dev", "boopernet.dev"), "wb-web-preview")
+        self.assertEqual(preview.route("PV-Web.boopernet.dev:443", "boopernet.dev"), "wb-web-preview")
+
+    def test_everything_else(self):
+        for host in (None, "", "workbench.boopernet.dev", "pv-.boopernet.dev",
+                     "pv-_selftest.boopernet.dev", "pv-a.b.boopernet.dev", "pv-web.boopernet.dev.evil.com",
+                     "pv-web.boopernetxdev", "pv-1abc.boopernet.dev",
+                     "pv-abcdefghijklmnopqrstu.boopernet.dev", "pv-web%2e.boopernet.dev"):
+            self.assertIsNone(preview.route(host, "boopernet.dev"), host)
+
+
+class Tokens(unittest.TestCase):
+    def setUp(self):
+        self.fetches = 0
+
+        def fetch():
+            self.fetches += 1
+            return {"keys": [jwk(KEY, "k1")]}
+        self.keys = preview.Keys("https://x", fetch)
+        self.keys.refresh(time.time())
+
+    def claims(self, **over):
+        now = int(time.time())
+        return {"iss": ISS, "aud": [AUD], "email": "Me@Example.com", "exp": now + 600,
+                "nbf": now - 5, **over}
+
+    def check(self, token):
+        return preview.verify(token, self.keys, ISS, AUD, EMAILS, time.time())
+
+    def test_valid(self):
+        self.assertEqual(self.check(sign(KEY, self.claims())), "me@example.com")
+        self.assertEqual(self.check(sign(KEY, self.claims(aud=AUD))), "me@example.com")
+
+    def test_refused(self):
+        now = int(time.time())
+        bad = [
+            "", "x", "a.b", "a.b.c.d", "a.b.c",
+            sign(OTHER, self.claims()),                    # someone else's key
+            sign(KEY, self.claims(), kid="nope"),          # unknown key
+            sign(KEY, self.claims(), alg="HS256"),         # not RS256
+            sign(KEY, self.claims(iss="https://evil")),
+            sign(KEY, self.claims(aud=["other"])),         # another Access app
+            sign(KEY, self.claims(exp=now - 3600)),
+            sign(KEY, self.claims(exp="soon")),
+            sign(KEY, self.claims(nbf=now + 3600)),
+            sign(KEY, self.claims(email="else@example.com")),
+            sign(KEY, self.claims(email="")),
+            sign(KEY, {k: v for k, v in self.claims().items() if k != "exp"}),
+        ]
+        for token in bad:
+            with self.assertRaises(preview.AuthError, msg=token[:40]):
+                self.check(token)
+
+    def test_tampered_body(self):
+        head, _, sig = sign(KEY, self.claims()).split(".")
+        body = b64(json.dumps(self.claims(email="me@example.com", aud=[AUD, "x"])).encode())
+        with self.assertRaises(preview.AuthError):
+            self.check(f"{head}.{body}.{sig}")
+
+    def test_refresh_is_rate_limited(self):
+        now = time.time()
+        self.keys.refresh(now)
+        self.keys.refresh(now + 1)
+        self.assertEqual(self.fetches, 1)
+        self.keys.refresh(now + preview.KEYS_RETRY + 1)
+        self.assertEqual(self.fetches, 2)
+
+    def test_failed_fetch_keeps_keys(self):
+        def broken():
+            raise OSError("down")
+        self.keys._fetch = broken
+        with self.assertLogs("preview", "WARNING"):
+            self.keys.refresh(time.time() + 3 * preview.KEYS_RETRY)
+        self.assertIsNotNone(self.keys.get("k1"))
+
+
+class Cookies(unittest.TestCase):
+    def test_strip_access_cookies(self):
+        self.assertEqual(preview.strip_cookies("CF_Authorization=abc; theme=dark; CF_Binding=x"),
+                         "theme=dark")
+        self.assertEqual(preview.strip_cookies("CF_Authorization=abc"), "")
+        self.assertEqual(preview.strip_cookies("a=1;b=2"), "a=1; b=2")
+
+    def test_domain_cookies(self):
+        self.assertTrue(preview.has_domain("s=1; Path=/; Domain=.boopernet.dev"))
+        self.assertTrue(preview.has_domain("s=1; domain=boopernet.dev; Secure"))
+        self.assertFalse(preview.has_domain("s=1; Path=/; Secure; HttpOnly"))
+        self.assertFalse(preview.has_domain("domain=1; Path=/"))  # a cookie named "domain"
+
+
+if __name__ == "__main__":
+    unittest.main()

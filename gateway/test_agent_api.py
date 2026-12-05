@@ -229,3 +229,37 @@ class ProposePlan(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RequestPreview(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.api = AgentApi(self.dir.name)
+
+    def ask(self, port, agent=AGENT):
+        return self.api.call("request_preview", {"port": port, "reason": "show the UI"},
+                             agent, lambda h: False)
+
+    def stored(self):
+        path = os.path.join(self.dir.name, "requests.jsonl")
+        with open(path) as f:
+            return [json.loads(x) for x in f]
+
+    def test_stored(self):
+        self.assertIn("was sent to the user", self.ask(5173))
+        [r] = self.stored()
+        self.assertEqual((r["kind"], r["port"], r["run"]), ("preview", 5173, "r1"))
+        self.assertIn("Already requested", self.ask(5173))
+        self.ask(3000)  # another port is another request
+        self.assertEqual(len(self.stored()), 2)
+
+    def test_bad_ports(self):
+        for port in (80, 0, 65536, "5173", 5173.0, True, None):
+            with self.assertRaises(ToolError, msg=repr(port)):
+                self.ask(port)
+
+    def test_already_on(self):
+        agent = {**AGENT, "preview": {"port": 5173, "url": "https://pv-t.example.dev"}}
+        self.assertIn("already shown at https://pv-t.example.dev", self.ask(5173, agent))
+        self.assertIn("Port 5173 is shown now", self.ask(3000, agent))

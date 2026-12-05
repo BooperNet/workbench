@@ -1,3 +1,4 @@
+import { PREVIEW_PORT_MAX, PREVIEW_PORT_MIN } from "../shared/types";
 export function relTime(iso: string, now = Date.now()): string {
   const s = Math.round((now - new Date(iso).getTime()) / 1000);
   const future = s < 0;
@@ -88,4 +89,10 @@ export function runName(r: { issue?: number; issueTitle: string }): string {
 /** "hello#4", or "prompt" for runs without an issue. */
 export function runRef(r: { repo: string; issue?: number }): string {
   return r.issue ? `${shortRepo(r.repo)}#${r.issue}` : "prompt";
+}
+
+/** A preview's port, as typed: digits, from PREVIEW_PORT_MIN to PREVIEW_PORT_MAX. */
+export function validPort(port: string): boolean {
+  const n = Number(port);
+  return /^\d{1,5}$/.test(port) && n >= PREVIEW_PORT_MIN && n <= PREVIEW_PORT_MAX;
 }

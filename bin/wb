@@ -8,6 +8,9 @@ A workbench is:
   wb-<name>-home, wb-<name>-workspace   volumes
   wb-<name>-rc      interactive Remote Control container   (mode rc)
   wb-<name>-run-<id> one container per non-interactive run (mode run)
+  wb-<name>-preview  preview sidecar, only while a preview is on (`wb preview`):
+                     shows the workbench's port at https://pv-<name>.<domain>
+  wb-preview-router  one for all previews, on the Tunnel's network
 
 Host state (policy, CA, logs, run records) lives in $WB_HOME, default
 ~/.local/share/boopernet-workbench. Only the gateway mounts it; a workbench
@@ -82,6 +85,12 @@ PLANNER_GRANT = {"contents": "read", "pullRequests": "read", "issues": "read",
 SECRET_CLAUDE = "wb_claude_token"
 SECRET_GITHUB_PAT = "wb_github_pat"
 SECRET_GITHUB_APP_KEY = "wb_github_app_key"
+SECRET_PREVIEW_AUD = "wb_preview_access_aud"
+# The user's email allowlist, shared with phone-remote and the control plane.
+SECRET_ALLOWED_EMAILS = "phone_remote_allowed_emails"
+
+PREVIEW_ROUTER = "wb-preview-router"
+PREVIEW_PORT_LABEL = "dev.boopernet.workbench.preview-port"
 
 DEFAULT_CONFIG = {
     # Shared allowlist for every workbench. Measure with `--log-only` and
@@ -130,6 +139,15 @@ DEFAULT_CONFIG = {
     "rc_memory": "1536m",
     "gateway_memory": "192m",
     "runs_keep": 3,
+    # Previews: a workbench's web server at https://pv-<name>.<domain>, behind
+    # Cloudflare Access (see gateway/preview.py). The Tunnel sends *.<domain>
+    # to the router; Access's AUD for it is the Podman secret
+    # wb_preview_access_aud (`wb secret preview-access-aud`).
+    "preview": {
+        "domain": "boopernet.dev",
+        "network": "boopernet-tunnel",
+        "team": "boopernet-auth.cloudflareaccess.com",
+    },
 }
 
 # Requests the GitHub credential is never used for, whatever its scope. This is
@@ -180,7 +198,7 @@ VAR_PREFIXES = ("ANTHROPIC_", "CLAUDE_", "MCP_", "GH_", "GITHUB_", "LD_", "DYLD_
 MAX_VARIABLES = 30
 MAX_VALUE = 500
 MAX_ANSWER = 1000
-REQUEST_KINDS = ("egress", "secret", "repo", "variable", "question")
+REQUEST_KINDS = ("egress", "secret", "repo", "variable", "question", "preview")
 REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
 HOST_RE = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 
@@ -228,8 +246,10 @@ def load_config() -> dict:
     if CONFIG_PATH.exists():
         user = read_json(CONFIG_PATH)
         gh = {**cfg["github"], **user.get("github", {})}
+        preview = {**cfg["preview"], **user.get("preview", {})}
         cfg.update(user)
         cfg["github"] = gh
+        cfg["preview"] = preview
     return cfg
 
 
@@ -345,6 +365,10 @@ def effective(wb: dict, now: float | None = None) -> dict:
         elif a["kind"] == "variable":
             if a["name"] not in env_names(out):
                 out["variables"].append({"name": a["name"], "value": a["value"]})
+        elif a["kind"] == "preview":
+            # The setup wins; otherwise the newest approval.
+            if not wb.get("preview"):
+                out["preview"] = {"port": a["port"]}
         elif a["kind"] == "repo":
             have = next((g for g in out["grants"]
                          if g["repo"].lower() == a["grant"]["repo"].lower()), None)
@@ -395,7 +419,7 @@ def load_requests(name: str) -> list[dict]:
         # The agent already knows what check_requests told it, unless the
         # access only arrives with the next round.
         told = r["id"] in seen and (r["state"] != "approved"
-                                     or r["kind"] in ("egress", "variable"))
+                                     or r["kind"] in ("egress", "variable", "preview"))
         r["delivered"] = bool(d.get("delivered")) or told
         r["decided"] = d
     return rows
@@ -436,6 +460,8 @@ def request_target(r: dict) -> str:
         return f"variable {r['name']}"
     if r["kind"] == "question":
         return f"question \"{' '.join(r['question'].split())[:200]}\""
+    if r["kind"] == "preview":
+        return f"a preview of port {r['port']}"
     return f"{r['permission']} access to {r['repo']}"
 
 
@@ -507,6 +533,15 @@ def make_addition(cfg: dict, wb: dict, req: dict, decision: dict) -> tuple[dict,
             raise WbError(f"{var['name']} is already set")
         add.update(var)
         granted = f"{var['name']}={var['value']}"
+    elif req["kind"] == "preview":
+        if narrowed:
+            raise WbError("a preview has a port, not a narrower form")
+        if wb.get("role") in READ_ONLY_ROLES:
+            raise WbError(f"a {wb['role']} workbench can't have a preview")
+        if wb.get("preview"):
+            raise WbError(f"its setting shows port {wb['preview']['port']}; change that instead")
+        add["port"] = validate_port(req.get("port"))
+        granted = preview_url(cfg, wb["name"])
     else:
         perm = narrowed or req["permission"]
         if perm == "write" and wb.get("role") in READ_ONLY_ROLES:
@@ -643,6 +678,25 @@ def claude_secret() -> dict:
     }
 
 
+def validate_port(port: object) -> int:
+    """A preview's port: one an unprivileged process can listen on."""
+    try:
+        n = int(str(port), 10)
+    except ValueError:
+        raise WbError(f"port must be a number: {port!r}") from None
+    if not 1024 <= n <= 65535:
+        raise WbError("port must be between 1024 and 65535")
+    return n
+
+
+def preview_host(cfg: dict, name: str) -> str:
+    return f"pv-{name}.{cfg['preview']['domain']}".lower()
+
+
+def preview_url(cfg: dict, name: str) -> str:
+    return f"https://{preview_host(cfg, name)}"
+
+
 def validate_host(h: str) -> str:
     h = h.strip().lower().rstrip(".")
     if not HOST_RE.match(h):
@@ -671,6 +725,9 @@ def build_policy(cfg: dict, wb: dict) -> dict:
                          "delivery": c["delivery"]} for n, c in sorted(load_creds().items())],
         # A planner's proposal may only use these: the repos the user picked.
         "repos": list(wb.get("repos", [])),
+        # The preview now, so request_preview can say it is already on.
+        "preview": ({**effective(wb)["preview"], "url": preview_url(cfg, wb["name"])}
+                    if effective(wb).get("preview") else None),
         # So the gateway can refuse a request the user could never approve.
         "reserved_env": {"names": sorted(RESERVED_ENV | VAR_RESERVED),
                          "prefixes": [*RESERVED_PREFIXES, *VAR_PREFIXES],
@@ -927,6 +984,10 @@ def workbench_env(cfg: dict, wb: dict, mode: str) -> list[str]:
         "GIT_TERMINAL_PROMPT": "0",
         "GH_NO_UPDATE_NOTIFIER": "1",
         "DISABLE_AUTOUPDATER": "1",
+        # Where a preview of this workbench shows (if one is on). Vite refuses
+        # unknown Host headers; this adds the preview's.
+        "WB_PREVIEW_URL": preview_url(cfg, wb["name"]),
+        "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS": preview_host(cfg, wb["name"]),
     }
     if wb.get("github", "none") != "none":
         env["GH_TOKEN"] = PLACEHOLDER
@@ -1209,8 +1270,84 @@ def start_rc(cfg: dict, wb: dict) -> None:
     podman("run", "-d", "--name", cname, "--label", f"{LABEL}={n}",
            "--restart", "unless-stopped", *hardening(), "-t", "-i",
            "--memory", cfg["rc_memory"], "--cpus", "2",
-           "--network", f"wb-{n}",
+           "--network", f"wb-{n}:alias=wb-{n}-workbench",
            *workbench_mounts(wb), *workbench_env(cfg, wb, "rc"), WORKBENCH_IMAGE)
+
+
+# --------------------------------------------------------------------------
+# previews (see gateway/preview.py)
+
+
+def preview_args(mode: str) -> list[str]:
+    return ["--mode", mode, "--set", "confdir=/tmp/mitm", "--set", "keep_host_header=true",
+            "--set", "connection_strategy=lazy", "--set", "stream_large_bodies=1m",
+            "--set", "flow_detail=0", "--set", "termlog_verbosity=warn", "-s", "/app/preview.py"]
+
+
+def ensure_router(cfg: dict) -> None:
+    """The one router for all previews, on the tunnel network only."""
+    if exists("container", PREVIEW_ROUTER):
+        if not outdated(PREVIEW_ROUTER, "WB_GATEWAY_IMAGE"):
+            podman("start", PREVIEW_ROUTER)
+            return
+        podman("rm", "-f", PREVIEW_ROUTER)
+    p = cfg["preview"]
+    if not exists("network", p["network"]):
+        raise WbError(f"there is no network {p['network']} for previews")
+    podman("run", "-d", "--name", PREVIEW_ROUTER, "--label", f"{LABEL}=_preview",
+           "--restart", "unless-stopped", *hardening(), "--memory", "128m",
+           "--network", f"{p['network']}:alias=preview-router", "--tmpfs", "/tmp:size=16m",
+           "--entrypoint", "mitmdump", GATEWAY_IMAGE,
+           *preview_args("reverse:http://127.0.0.1:9@8080"),
+           "--set", "preview_role=router", "--set", f"preview_domain={p['domain']}")
+
+
+def sync_preview(cfg: dict, wb: dict) -> str:
+    """Start, replace or remove a workbench's preview sidecar to match its setting.
+
+    It runs while the preview is on and the gateway runs, never while the
+    workbench is locked. Returns "on" or "off".
+    """
+    n = wb["name"]
+    cname = f"wb-{n}-preview"
+    port = (effective(wb).get("preview") or {}).get("port")
+    gw = podman("inspect", f"wb-{n}-gw", "--format", "{{.State.Status}}", check=False)
+    up = gw.returncode == 0 and gw.stdout.strip() == "running"
+    if not port or not up or n.startswith("_") or os.path.lexists(lock_path(n)):
+        if exists("container", cname):
+            podman("rm", "-f", cname)
+        return "off"
+    if exists("container", cname):
+        have = podman("inspect", cname, "--format",
+                      f'{{{{index .Config.Labels "{PREVIEW_PORT_LABEL}"}}}}').stdout.strip()
+        if have == str(port) and not outdated(cname, "WB_GATEWAY_IMAGE"):
+            ensure_router(cfg)
+            podman("start", cname)
+            return "on"
+        podman("rm", "-f", cname)
+    need_secret(SECRET_PREVIEW_AUD)
+    need_secret(SECRET_ALLOWED_EMAILS)
+    ensure_router(cfg)
+    p = cfg["preview"]
+    podman("run", "-d", "--name", cname, "--label", f"{LABEL}={n}",
+           "--label", f"{PREVIEW_PORT_LABEL}={port}",
+           "--restart", "unless-stopped", *hardening(), "--memory", "128m",
+           "--network", f"wb-{n}", "--network", p["network"], "--tmpfs", "/tmp:size=16m",
+           "--secret", f"{SECRET_PREVIEW_AUD},target=access_aud,uid=1000,mode=0400",
+           "--secret", f"{SECRET_ALLOWED_EMAILS},target=allowed_emails,uid=1000,mode=0400",
+           "--entrypoint", "mitmdump", GATEWAY_IMAGE,
+           *preview_args(f"reverse:http://wb-{n}-workbench:{port}@8080"),
+           "--set", "preview_role=sidecar", "--set", f"preview_host={preview_host(cfg, n)}",
+           "--set", f"preview_team={p['team']}")
+    return "on"
+
+
+def try_sync_preview(cfg: dict, wb: dict) -> None:
+    """For changes that aren't about the preview: a problem there is only reported."""
+    try:
+        sync_preview(cfg, wb)
+    except WbError as e:
+        print(f"wb: preview of {wb['name']}: {e}", file=sys.stderr)
 
 
 def containers_of(name: str) -> list[dict]:
@@ -1534,13 +1671,14 @@ def start_run(cfg: dict, wb: dict, run_id: str, cmd: list[str], meta: dict,
     plant_decoys(cfg, wb)
     podman("run", "-d", "--name", cname, "--label", f"{LABEL}={n}",
            *hardening(), "--memory", cfg["run_memory"], "--cpus", "2",
-           "--network", f"wb-{n}",
+           "--network", f"wb-{n}:alias=wb-{n}-workbench",
            *workbench_mounts(wb), *workbench_env(cfg, wb, "run"),
            "-e", f"WB_RUN_ID={root}", "-e", f"WB_KEEP_RUNS={' '.join(keep)}",
            *[a for k, v in (env or {}).items() for a in ("-e", f"{k}={v}")],
            *(["-e", f"WB_MODEL={model}"] if model else []),
            *(["-e", f"WB_ROLE={wb['role']}"] if wb.get("role") in READ_ONLY_ROLES else []),
            WORKBENCH_IMAGE, *cmd)
+    try_sync_preview(cfg, wb)
     return meta
 
 
@@ -1653,7 +1791,8 @@ def cmd_build(args: argparse.Namespace) -> None:
 
 def cmd_secret(args: argparse.Namespace) -> None:
     name = {"claude": SECRET_CLAUDE, "github-pat": SECRET_GITHUB_PAT,
-            "github-app-key": SECRET_GITHUB_APP_KEY}[args.kind]
+            "github-app-key": SECRET_GITHUB_APP_KEY,
+            "preview-access-aud": SECRET_PREVIEW_AUD}[args.kind]
     if sys.stdin.isatty():
         print(f"Paste the value for {name}, then Ctrl-D:", file=sys.stderr)
     value = sys.stdin.read()
@@ -1755,12 +1894,15 @@ def cmd_create(args: argparse.Namespace) -> None:
     wb = {"name": name, "mode": args.mode, "github": auth, "model": validate_model(args.model), "role": role,
           "created": now_iso(), "allow": [], "credentials": [], "log_only": False}
     apply_spec(cfg, wb, spec)
+    if args.preview is not None:
+        set_preview(wb, args.preview)
     save_wb(wb)
     write_policy(cfg, wb)
     ensure_networks(name)
     start_gateway(cfg, wb)
     if args.mode == "rc":
         start_rc(cfg, wb)
+    try_sync_preview(cfg, wb)
     if args.json:
         print(json.dumps(wb))
         return
@@ -1796,6 +1938,7 @@ def cmd_ls(args: argparse.Namespace) -> None:
         print(f"{n:20} {wb['mode']:4} gw={gw}{extra}  repos={','.join(wb['repos'])}"
               f"{'  LOG-ONLY' if wb.get('log_only') else ''}"
               f"{'  NO-DECOYS' if wb.get('decoys') is False else ''}"
+              f"{'  PREVIEW=' + str(effective(wb)['preview']['port']) if effective(wb).get('preview') else ''}"
               f"{'  LOCKED' if os.path.lexists(lock_path(n)) else ''}")
 
 
@@ -1841,6 +1984,38 @@ def cmd_model(args: argparse.Namespace) -> None:
           f"{args.name}: model now {wb['model'] or 'Claude Code default'} (from the next run)")
 
 
+def set_preview(wb: dict, value: str) -> None:
+    """The setup's preview: a port, or "off"."""
+    if value == "off":
+        wb.pop("preview", None)
+        return
+    if wb.get("role") in READ_ONLY_ROLES:
+        raise WbError(f"a {wb['role']} workbench can't have a preview")
+    wb["preview"] = {"port": validate_port(value)}
+
+
+def cmd_preview(args: argparse.Namespace) -> None:
+    """Show, turn on (a port) or turn off a workbench's preview. Approved
+    requests can also turn one on; `wb revoke` ends those."""
+    cfg = load_config()
+    wb = load_wb(args.name)
+    if args.port is not None:
+        set_preview(wb, args.port)
+        save_wb(wb)
+    state = sync_preview(cfg, wb)
+    eff = effective(wb).get("preview")
+    out = {"setting": wb.get("preview"), "port": eff and eff["port"],
+           "url": preview_url(cfg, wb["name"]) if eff else None, "running": state == "on"}
+    if args.json:
+        print(json.dumps(out))
+    elif not eff:
+        print(f"{args.name}: no preview")
+    else:
+        print(f"{args.name}: port {eff['port']} at {out['url']}"
+              + ("" if wb.get("preview") else " (approved request)")
+              + ("" if state == "on" else "; shows when the workbench runs"))
+
+
 def cmd_mode(args: argparse.Namespace) -> None:
     cfg = load_config()
     wb = load_wb(args.name)
@@ -1857,6 +2032,7 @@ def apply_live(cfg: dict, wb: dict) -> str:
     or "next-run" (a run is in progress; mounts change after it).
     """
     live = write_policy(cfg, wb)
+    try_sync_preview(cfg, wb)
     cname = f"wb-{wb['name']}-gw"
     if not exists("container", cname):
         return "pending"
@@ -2410,6 +2586,7 @@ def cmd_start(args: argparse.Namespace) -> None:
     start_gateway(cfg, wb)
     if wb["mode"] == "rc":
         start_rc(cfg, wb)
+    try_sync_preview(cfg, wb)
     print(f"started {wb['name']}")
 
 
@@ -2443,7 +2620,7 @@ def recreate(cfg: dict, wb: dict, with_rc: bool) -> None:
     n = wb["name"]
     for c in containers_of(n):
         name = c["Names"][0]
-        if name in (f"wb-{n}-gw", f"wb-{n}-rc"):
+        if name in (f"wb-{n}-gw", f"wb-{n}-rc", f"wb-{n}-preview"):
             podman("rm", "-f", name)
     ensure_networks(n)
     # Saved first, as a new gateway may need a policy from the same version, and
@@ -2453,6 +2630,7 @@ def recreate(cfg: dict, wb: dict, with_rc: bool) -> None:
     write_policy(cfg, wb)
     if with_rc:
         start_rc(cfg, wb)
+    try_sync_preview(cfg, wb)
 
 
 def cmd_recreate(args: argparse.Namespace) -> None:
@@ -2588,6 +2766,13 @@ def release_switch() -> None:
         except Exception as e:  # noqa: BLE001
             print(f"{n}: FAILED: {e}", file=sys.stderr)
             failed.append(n)
+    if exists("container", PREVIEW_ROUTER):
+        try:
+            ensure_router(cfg)
+            print("preview router: moved")
+        except WbError as e:
+            print(f"preview router: FAILED: {e}", file=sys.stderr)
+            failed.append("the preview router")
     if failed:
         raise WbError(f"couldn't move {', '.join(failed)}")
 
@@ -2656,7 +2841,7 @@ def main(argv: list[str] | None = None) -> None:
     s.set_defaults(func=cmd_build)
 
     s = sub.add_parser("secret", help="store a secret from stdin as a Podman secret")
-    s.add_argument("kind", choices=["claude", "github-pat", "github-app-key"])
+    s.add_argument("kind", choices=["claude", "github-pat", "github-app-key", "preview-access-aud"])
     s.set_defaults(func=cmd_secret)
 
     s = sub.add_parser("create", help="create a workbench")
@@ -2672,6 +2857,7 @@ def main(argv: list[str] | None = None) -> None:
                    "from a brief and end with a plan proposal or a result (default: coder)")
     s.add_argument("--log-only", action="store_true", help="allow everything, just log")
     s.add_argument("--model", help="model for runs (default: Claude Code's default)")
+    s.add_argument("--preview", metavar="PORT", help="show this port at https://pv-<name>.<domain>")
     s.set_defaults(func=cmd_create)
 
     s = sub.add_parser("ls", help="list workbenches")
@@ -2719,6 +2905,12 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("model", nargs="?", help="model ID or alias, or `default` for Claude Code's default")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_model)
+
+    s = sub.add_parser("preview", help="show, set (a port) or turn off a workbench's preview")
+    s.add_argument("name")
+    s.add_argument("port", nargs="?", help="a port from 1024 to 65535, or off")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_preview)
 
     s = sub.add_parser("run", help="start a non-interactive run for an issue")
     s.add_argument("name")

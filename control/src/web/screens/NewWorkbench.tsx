@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
-import type { Plan, WorkbenchMode, WorkbenchSpec } from "../../shared/types";
+import { PREVIEW_PORT_MAX, PREVIEW_PORT_MIN, type Plan, type WorkbenchMode, type WorkbenchSpec } from "../../shared/types";
 import { SetupEditor } from "../components/SetupEditor";
 import { ModelPicker, modelLabel } from "../components/ModelPicker";
 import { variablesError } from "../components/VariableList";
 import { IssuePill } from "../components/status";
 import { credentialHosts } from "../credentials";
 import { Card, Icon, Pill, Segmented } from "../components/ui";
-import { shortRef, shortRepo } from "../format";
+import { shortRef, shortRepo, validPort } from "../format";
 import { recommendation, summary, tokenGroups } from "../grants";
 import { go, href } from "../router";
 import { actions, baseHosts, isLive, useStore } from "../store";
@@ -94,6 +94,7 @@ export function NewWorkbench() {
   const [nameEdited, setNameEdited] = useState(false);
   const [startNow, setStartNow] = useState(true);
   const [model, setModelState] = useState<{ id?: string; ok: boolean }>({ ok: true });
+  const [preview, setPreview] = useState<{ on: boolean; port: string }>({ on: false, port: "5173" });
   const [firstPrompt, setFirstPrompt] = useState("");
   const [creating, setCreating] = useState(false);
   const live = isLive();
@@ -132,6 +133,7 @@ export function NewWorkbench() {
     !plan && issue && !spec.grants.some((g) => g.repo === issue.repo) && "Include the issue's repository",
     plan && linkedSetup.grants.length === 0 && "The plan has no setup yet; set it up in plan settings first",
     mode === "headless" && !model.ok && "Type a model ID or alias, or pick one from the list",
+    preview.on && !validPort(preview.port) && `Preview: a port from ${PREVIEW_PORT_MIN} to ${PREVIEW_PORT_MAX}`,
   ].filter(Boolean) as string[];
   const tokens = tokenGroups(effective.grants);
   const credHosts = credentialHosts(effective.credentials.map((c) => c.name), allCreds).filter((h) => !effective.hosts.includes(h)).length;
@@ -151,6 +153,7 @@ export function NewWorkbench() {
           name, mode, grants: spec.grants, github: "app", allow: spec.hosts, logOnly: !!spec.logOnly,
           credentials: spec.credentials, variables: spec.variables ?? [], plan: planId || undefined,
           model: mode === "headless" ? model.id : undefined,
+          preview: preview.on ? Number(preview.port) : undefined,
           startIssue: !plan && mode === "headless" && startNow ? issue : undefined,
           startPrompt: !plan && mode === "headless" && startNow && firstPrompt.trim() ? firstPrompt.trim() : undefined,
         }).then((ok) => {
@@ -242,6 +245,18 @@ export function NewWorkbench() {
           </div>
         )}
 
+        <label className="setting">
+          <div><strong>Show a port</strong><p className="muted small">A web server in the workbench, at its preview address behind your sign-in, while it runs. Agents can also ask for one.</p></div>
+          <input type="checkbox" className="switch" checked={preview.on} onChange={(e) => { const on = e.target.checked; setPreview((p) => ({ ...p, on })); }} />
+        </label>
+        {preview.on && (
+          <label className="field">
+            <span>Port</span>
+            <input className="mono" inputMode="numeric" value={preview.port} onChange={(e) => { const port = e.target.value.trim(); setPreview((p) => ({ ...p, port })); }} />
+            <small className="muted">The server must listen on 0.0.0.0. Shown at <span className="mono">pv-{name || "…"}.boopernet.dev</span>.</small>
+          </label>
+        )}
+
         {!plan && mode === "headless" && (issue || firstPrompt.trim()) && (
           <label className="setting">
             <div><strong>Start the run right away</strong><p className="muted small">Otherwise start it later from the workbench.</p></div>
@@ -258,6 +273,7 @@ export function NewWorkbench() {
             {effective.credentials.map((c) => <li key={c.name}>Env <span className="mono">{c.envVar}</span> ← {c.name}</li>)}
             {(effective.variables ?? []).map((v, i) => <li key={i}>Env <span className="mono">{v.name}={v.value}</span></li>)}
             {mode === "headless" && <li>Model: {modelLabel(model.id)}</li>}
+            {preview.on && <li>Preview of port {preview.port} at <span className="mono">pv-{name || "…"}.boopernet.dev</span></li>}
             {mode === "interactive" && <li>Interactive container, 1536 MB; log in from its console</li>}
             {!plan && mode === "headless" && (issue || firstPrompt.trim()) && <li>{startNow ? "Then runs" : "Ready to run"} {issue ? `${shortRepo(issue.repo)}#${issue.number}` : "your prompt"}{issue && firstPrompt.trim() ? " with your instructions" : ""}</li>}
             {plan && mode === "headless" && <li>Becomes the scheduler's workbench for {plan.title}</li>}
