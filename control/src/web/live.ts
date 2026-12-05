@@ -180,7 +180,7 @@ const liveActions: Partial<typeof actions> = {
   async createWorkbench(input: CreateInput) {
     const spec: WorkbenchSpec = { grants: input.grants, hosts: input.allow, credentials: input.credentials, variables: input.variables ?? [], logOnly: input.logOnly };
     const w = await act(`Creating ${input.name}…`, () => api<Workbench>("POST", "/api/workbenches", {
-      name: input.name, spec,
+      name: input.name, spec, mode: input.mode,
       ...(input.model ? { model: input.model } : {}),
       ...(input.preview ? { preview: input.preview } : {}),
       ...(input.startIssue ? { startIssue: { repo: input.startIssue.repo, number: input.startIssue.number } } : {}),
@@ -457,7 +457,28 @@ const liveActions: Partial<typeof actions> = {
     return !!(await act("Rejecting…", () => api("POST", `/api/planner/proposals/${enc(id)}/reject`, {}), () => "Proposal rejected"));
   },
   decideDeployment: notLive("Deployments (Phase 6)"),
-  completeLogin: notLive("Interactive workbenches (Phase 6)"),
+  async startLogin(name) {
+    const r = await act("Starting the login…", () => api<{ url: string }>("POST", `/api/workbenches/${enc(name)}/login`, {}));
+    return r?.url;
+  },
+  async submitLogin(name, code) {
+    const r = await act(undefined, () => api<{ loggedIn: boolean }>("POST", `/api/workbenches/${enc(name)}/login/code`, { code }),
+      () => `${name} is logged in`);
+    return !!r?.loggedIn;
+  },
+  cancelLogin(name) {
+    void api("DELETE", `/api/workbenches/${enc(name)}/login`).catch(() => undefined);
+  },
+  async consoleScreen(name) {
+    try {
+      return await api<{ screen: string; loggedIn: boolean }>("GET", `/api/workbenches/${enc(name)}/console`);
+    } catch {
+      return undefined;
+    }
+  },
+  async consoleKey(name, key) {
+    await act(undefined, () => api("POST", `/api/workbenches/${enc(name)}/console/keys`, { key }));
+  },
   tick: () => {},
 };
 

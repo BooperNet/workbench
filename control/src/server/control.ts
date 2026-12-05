@@ -5,7 +5,7 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
-  AgentRequest, AuditEntry, Credential, Decision, EgressEntry, ManagedRepo, NetworkRule, NotifyInfo, PullRequest, Run, RunEvent, Workbench, WorkbenchSpec,
+  AgentRequest, AuditEntry, Credential, Decision, EgressEntry, ManagedRepo, NetworkRule, NotifyInfo, PullRequest, Run, RunEvent, Workbench, WorkbenchMode, WorkbenchSpec,
 } from "../shared/types.ts";
 import { parseAutomerge, parseReleaseReview, type Automerge, type Config, type ReleaseReviewConfig } from "./config.ts";
 import { loadJob, ReleaseReview, type JobDefinition } from "./jobs.ts";
@@ -14,6 +14,7 @@ import { CommandError, Locks, wbError, type Exec } from "./exec.ts";
 import type { GitHub, OpenIssue } from "./github.ts";
 import { DEPS_PERMISSIONS, MergeGitHub } from "./merge-github.ts";
 import { DependabotMerger, Merger } from "./merger.ts";
+import { KEYS, LoginConsole, type ConsoleKey, type Spawner } from "./login.ts";
 import { Notifier } from "./notify.ts";
 import { PlanGitHub } from "./plan-github.ts";
 import { PlanOps, type Actor, type PlanView, type StandaloneView, type UnplannedView, type UsageView } from "./plan-ops.ts";
@@ -89,11 +90,14 @@ export class Control {
   readonly plannerName: string;
   private ticking = false;
   private scheduling = false;
+  private readonly login: LoginConsole;
+  private loginsCheckedAt = 0;
   /** Failed automatic resumes, by the blocked round's id. */
   private resumeFailures = new Map<string, { tries: number; error: string; workbench: string }>();
 
-  constructor(cfg: Config, exec: Exec, github: GitHub, notifier = new Notifier(cfg.dataDir, cfg.ntfyServer)) {
+  constructor(cfg: Config, exec: Exec, github: GitHub, notifier = new Notifier(cfg.dataDir, cfg.ntfyServer), spawner?: Spawner) {
     this.cfg = cfg;
+    this.login = new LoginConsole(cfg.podman, spawner);
     this.exec = exec;
     this.github = github;
     this.state = new StateReader(cfg.wbHome);
@@ -589,15 +593,19 @@ export class Control {
 
   // --- workbenches ----------------------------------------------------------
 
-  async createWorkbench(input: { name: string; spec: WorkbenchSpec; role?: "planner" | "job"; model?: string; preview?: number; startIssue?: { repo: string; number: number }; startPrompt?: string }): Promise<Workbench> {
+  async createWorkbench(input: { name: string; spec: WorkbenchSpec; mode?: WorkbenchMode; role?: "planner" | "job"; model?: string; preview?: number; startIssue?: { repo: string; number: number }; startPrompt?: string }): Promise<Workbench> {
     const { name, spec } = input;
     if (!NAME_RE.test(name)) throw new CommandError("name: lower-case letters, digits and dashes, max 20");
+    const interactive = input.mode === "interactive";
+    if (interactive && (input.role || input.model || input.startIssue || input.startPrompt)) {
+      throw new CommandError("an interactive workbench has no role, model or first run: it uses your claude.ai login and Remote Control");
+    }
     const model = checkModel(input.model);
     await this.checkRepos(spec.grants.map((g) => g.repo));
     const preview = input.preview === undefined ? undefined : checkPort(input.preview);
-    await this.locks.run(`wb:${name}`, () => this.wb(["create", name, "--mode", "run", ...(input.role ? ["--role", input.role] : []),
+    await this.locks.run(`wb:${name}`, () => this.wb(["create", name, "--mode", interactive ? "rc" : "run", ...(input.role ? ["--role", input.role] : []),
       ...(model ? [`--model=${model}`] : []), ...(preview ? [`--preview=${preview}`] : []), "--spec", "-", "--json"], JSON.stringify(spec)));
-    this.audit("created workbench", name, [describeSpec(spec), model && `model ${model}`, preview && `preview of port ${preview}`].filter(Boolean).join(", "));
+    this.audit("created workbench", name, [interactive && "interactive", describeSpec(spec), model && `model ${model}`, preview && `preview of port ${preview}`].filter(Boolean).join(", "));
     if (input.startIssue || input.startPrompt) {
       await this.startRun(name, { repo: input.startIssue?.repo, issue: input.startIssue?.number, prompt: input.startPrompt });
     }
@@ -661,6 +669,87 @@ export class Control {
       throw new CommandError(`${what}, but ${workbench} wasn't destroyed: ${(e as Error).message}. Destroy it from its settings.`, 424);
     }
     return { message: `${what} and destroyed ${workbench}` };
+  }
+
+  // --- interactive workbenches: login console ---------------------------------
+
+  /** An interactive workbench whose rc container runs and that isn't locked. */
+  private async liveRc(name: string): Promise<Workbench> {
+    const w = this.getWorkbench(name, await this.containers());
+    if (w.mode !== "interactive") throw new CommandError(`${name} is headless: it uses the stored token, not a login`, 409);
+    if (this.state.lockedAt(name)) throw new CommandError(`${name} is locked`, 423);
+    if (w.state === "stopped") throw new CommandError(`${name} isn't running; start it first`, 409);
+    return w;
+  }
+
+  async startLogin(name: string): Promise<{ url: string }> {
+    await this.liveRc(name);
+    await this.endLoginProcess(name);
+    const url = await this.login.start(name);
+    this.audit("started claude.ai login", name);
+    return { url };
+  }
+
+  async submitLogin(name: string, code: string): Promise<{ loggedIn: boolean }> {
+    await this.liveRc(name);
+    try {
+      await this.login.submit(name, code);
+    } finally {
+      await this.endLoginProcess(name);
+    }
+    const loggedIn = await this.checkLogin(name);
+    this.audit(loggedIn ? "logged in to claude.ai" : "claude.ai login failed", name);
+    if (!loggedIn) throw new CommandError("claude.ai didn't accept that code; start the login again", 422);
+    return { loggedIn };
+  }
+
+  async cancelLogin(name: string): Promise<void> {
+    if (!NAME_RE.test(name)) return;
+    this.login.cancel(name);
+    if (this.state.workbench(name, [], 0)?.mode === "interactive") await this.endLoginProcess(name);
+  }
+
+  /** Stopping `podman exec` can leave the login running in the container. */
+  private async endLoginProcess(name: string): Promise<void> {
+    await this.exec([this.cfg.podman, "exec", `wb-${name}-rc`, "pkill", "-KILL", "-f", "^claude auth login"], { timeoutMs: 15_000 });
+  }
+
+  /** What `claude auth status` says. Only the boolean is used: the container is the agent's. */
+  private async checkLogin(name: string): Promise<boolean> {
+    const r = await this.exec([this.cfg.podman, "exec", `wb-${name}-rc`, "claude", "auth", "status"], { timeoutMs: 60_000 });
+    let ok = false;
+    try { ok = r.code === 0 && (JSON.parse(r.stdout) as { loggedIn?: unknown }).loggedIn === true; } catch { ok = false; }
+    this.state.logins.set(name, ok);
+    return ok;
+  }
+
+  /** Remote Control's screen (its tmux pane), as untrusted text. */
+  async consoleScreen(name: string): Promise<{ screen: string; loggedIn: boolean }> {
+    const w = await this.liveRc(name);
+    const r = await this.exec([this.cfg.podman, "exec", `wb-${name}-rc`, "tmux", "capture-pane", "-p", "-t", "rc", "-S", "-40"], { timeoutMs: 15_000 });
+    if (r.code !== 0) throw new CommandError("Couldn't read Remote Control's screen", 502);
+    return { screen: r.stdout.replace(/\s+$/, "").slice(-4000), loggedIn: !!w.loggedIn };
+  }
+
+  /** One key from a fixed set, for Remote Control's first-run prompts. Never text. */
+  async consoleKey(name: string, key: ConsoleKey): Promise<void> {
+    if (!(KEYS as readonly string[]).includes(key)) throw new CommandError("not an allowed key");
+    await this.liveRc(name);
+    const r = await this.exec([this.cfg.podman, "exec", `wb-${name}-rc`, "tmux", "send-keys", "-t", "rc", key], { timeoutMs: 15_000 });
+    if (r.code !== 0) throw new CommandError("Couldn't send the key", 502);
+    this.audit("answered Remote Control prompt", name, key);
+  }
+
+  /** Every 30 s: whether each running interactive workbench has a login (a file test, no claude start). */
+  private async refreshLogins(containers: Container[]): Promise<void> {
+    if (Date.now() - this.loginsCheckedAt < 30_000) return;
+    this.loginsCheckedAt = Date.now();
+    for (const w of this.workbenches(containers)) {
+      if (w.mode !== "interactive") continue;
+      if (!containers.some((c) => c.name === `wb-${w.name}-rc` && c.state === "running")) continue;
+      const r = await this.exec([this.cfg.podman, "exec", `wb-${w.name}-rc`, "test", "-s", "/home/agent/.claude/.credentials.json"], { timeoutMs: 15_000 });
+      this.state.logins.set(w.name, r.code === 0);
+    }
   }
 
   /** The preview setting: a port, or null for off. Approved requests are separate (revoke them). */
@@ -782,6 +871,7 @@ export class Control {
     try {
       const containers = await this.containers();
       await this.stopLocked(containers);
+      await this.refreshLogins(containers).catch((e) => logError("check logins", e));
       await this.collectFinished(containers);
       await this.sweep();
       this.announce();

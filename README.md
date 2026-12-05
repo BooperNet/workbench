@@ -322,13 +322,28 @@ zero. `wb usage --check` runs Claude for one turn with no tools, volumes or
 repositories, behind its own temporary gateway (`_usage`) that only allows
 `api.anthropic.com`.
 
-**Interactive workbench** (Remote Control behind the gateway):
+**Interactive workbench** (Remote Control behind the gateway). Create it in
+the panel (Mode: Interactive), which opens its **login console**, or on the
+Mac:
 
 ```sh
 bin/wb create pair --repo BooperNet/sandbox --mode rc
-podman exec -it -w /workspace/sandbox wb-pair-rc claude   # /login, trust folder, /exit
-podman exec -it wb-pair-rc tmux attach -t rc              # answer the RC prompt; Ctrl-b d
+podman exec -it wb-pair-rc claude auth login     # or the panel's login console
+podman exec -it wb-pair-rc tmux attach -t rc     # if Remote Control asks something; Ctrl-b d
 ```
+
+The login console isn't a terminal. The control plane runs only
+`claude auth login --claudeai` in the rc container, shows its link only if it
+is claude.ai's authorize page, and sends back nothing but the code you paste.
+It shows Remote Control's tmux screen as untrusted text, and answers its
+prompts with a fixed set of keys (Enter, y, n, 1, 2, 3, arrows, Esc). The login
+lives in the home volume. Sessions get the `workbench` MCP tools (requests,
+`request_preview`) and the rules in
+[`image/scripts/interactive.md`](image/scripts/interactive.md), and the
+checkouts are trusted without the folder-trust prompt. Both are set up again
+at each start, so existing rc containers get them after `wb recreate`. In an
+interactive session, requests have no run: approve them for a time, and the
+agent checks `check_requests` instead of ending BLOCKED.
 
 Gateways and rc containers have `restart: unless-stopped`, so
 `podman-restart.service` brings them back after a VM restart.

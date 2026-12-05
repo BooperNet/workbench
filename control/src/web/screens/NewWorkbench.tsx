@@ -125,7 +125,6 @@ export function NewWorkbench() {
   const nameError = !name ? "" : !/^[a-z][a-z0-9-]{0,19}$/.test(name) ? "Lower-case letters, digits and dashes; max 20"
     : existing.includes(name) ? "Already exists" : "";
   const problems = [
-    live && mode === "interactive" && "Interactive workbenches come in Phase 6; create headless ones for now",
     !name && "Give it a name",
     nameError,
     !plan && spec.grants.length === 0 && "Pick at least one repository",
@@ -158,7 +157,7 @@ export function NewWorkbench() {
           startPrompt: !plan && mode === "headless" && startNow && firstPrompt.trim() ? firstPrompt.trim() : undefined,
         }).then((ok) => {
           setCreating(false);
-          if (ok) go({ name: "workbench", wb: name, tab: "overview" });
+          if (ok) go(mode === "interactive" ? { name: "console", wb: name } : { name: "workbench", wb: name, tab: "overview" });
         });
       }}>
         <div className="field">

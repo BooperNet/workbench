@@ -9,6 +9,7 @@ import { MAX_RUNS_LIMIT } from "./schedule.ts";
 import { Control, CRED_RE, NAME_RE, REPO_RE } from "./control.ts";
 import { CommandError } from "./exec.ts";
 import { MODEL_RE, PREVIEW_PORT_MAX, PREVIEW_PORT_MIN } from "../shared/types.ts";
+import { KEYS } from "./login.ts";
 
 declare module "fastify" {
   interface FastifyRequest { userEmail: string }
@@ -116,6 +117,7 @@ const Bodies = {
   create: z.object({
     name: z.string().regex(NAME_RE),
     spec,
+    mode: z.enum(["headless", "interactive"]).default("headless"),
     model: model.optional(),
     preview: port.optional(),
     startIssue: z.object({ repo: z.string().regex(REPO_RE), number: z.number().int().positive() }).optional(),
@@ -125,6 +127,8 @@ const Bodies = {
   power: z.object({ on: z.boolean() }),
   logOnly: z.object({ logOnly: z.boolean() }),
   preview: z.object({ port: port.nullable() }).strict(),
+  loginCode: z.object({ code: z.string().min(1).max(1100) }).strict(),
+  consoleKey: z.object({ key: z.enum(KEYS) }).strict(),
   model: z.object({ model: model.nullable() }).strict(),
   run: z.object({
     repo: z.string().regex(REPO_RE).optional(),
@@ -217,7 +221,7 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
   // --- workbenches --------------------------------------------------------------
   app.post("/api/workbenches", async (req) => {
     const b = p(Bodies.create, req.body);
-    return control.createWorkbench({ name: b.name, spec: { ...b.spec, logOnly: !!b.spec.logOnly }, model: b.model, preview: b.preview, startIssue: b.startIssue, startPrompt: b.startPrompt });
+    return control.createWorkbench({ name: b.name, spec: { ...b.spec, logOnly: !!b.spec.logOnly }, mode: b.mode, model: b.model, preview: b.preview, startIssue: b.startIssue, startPrompt: b.startPrompt });
   });
   app.put("/api/workbenches/:wb/setup", async (req) => {
     const b = p(Bodies.setup, req.body);
@@ -230,6 +234,16 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
   });
   app.post("/api/workbenches/:wb/log-only", async (req) => {
     await control.setLogOnly(params(req).wb!, p(Bodies.logOnly, req.body).logOnly);
+    return { ok: true };
+  });
+  // Login console (interactive workbenches): the login command and fixed keys only.
+  app.post("/api/workbenches/:wb/login", async (req) => control.startLogin(params(req).wb!));
+  app.post("/api/workbenches/:wb/login/code", async (req) =>
+    control.submitLogin(params(req).wb!, p(Bodies.loginCode, req.body).code));
+  app.delete("/api/workbenches/:wb/login", async (req) => { await control.cancelLogin(params(req).wb!); return { ok: true }; });
+  app.get("/api/workbenches/:wb/console", async (req) => control.consoleScreen(params(req).wb!));
+  app.post("/api/workbenches/:wb/console/keys", async (req) => {
+    await control.consoleKey(params(req).wb!, p(Bodies.consoleKey, req.body).key);
     return { ok: true };
   });
   app.post("/api/workbenches/:wb/preview", async (req) =>

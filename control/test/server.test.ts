@@ -103,6 +103,32 @@ describe("API", () => {
     expect(JSON.parse(c.input!)).toMatchObject({ grants: [grant], hosts: ["example.org"], logOnly: false });
   });
 
+  it("creates interactive workbenches, without a model or a first run", async () => {
+    const grant = { repo: "O/hello", contents: "read", pullRequests: "none", issues: "none", actions: "none", checks: "none" };
+    const spec = { grants: [grant], hosts: [], credentials: [] };
+    await post("/api/workbenches", { name: "pair", spec, mode: "interactive", preview: 5173 });
+    const c = ctx.calls.find((x) => x.cmd.includes("create"))!;
+    expect(c.cmd).toEqual(["python3", "wb", "create", "pair", "--mode", "rc", "--preview=5173", "--spec", "-", "--json"]);
+    const before = ctx.calls.length;
+    expect((await post("/api/workbenches", { name: "pair2", spec, mode: "interactive", model: "opus" })).statusCode).toBe(400);
+    expect((await post("/api/workbenches", { name: "pair3", spec, mode: "interactive", startPrompt: "go" })).statusCode).toBe(400);
+    expect((await post("/api/workbenches", { name: "pair4", spec, mode: "rc" })).statusCode).toBe(400);
+    expect(ctx.calls.slice(before).filter((x) => x.cmd.includes("create"))).toHaveLength(0);
+  });
+
+  it("keeps the login console to interactive workbenches and fixed keys", async () => {
+    // demo is headless: no login, no console.
+    expect((await post("/api/workbenches/demo/login", {})).statusCode).toBe(409);
+    expect((await app.inject("/api/workbenches/demo/console")).statusCode).toBe(409);
+    expect((await post("/api/workbenches/demo/console/keys", { key: "Enter" })).statusCode).toBe(409);
+    for (const key of ["C-c", "ls\n", "y; rm -rf /", ""]) {
+      expect((await post("/api/workbenches/demo/console/keys", { key })).statusCode).toBe(400);
+    }
+    expect((await post("/api/workbenches/demo/login/code", { code: "x", extra: 1 })).statusCode).toBe(400);
+    expect((await post("/api/workbenches/--help/login", {})).statusCode).toBe(404);
+    expect(ctx.calls.filter((x) => x.cmd.includes("exec"))).toHaveLength(0);
+  });
+
   it("shows the planner's proposals, and refines or rejects them", async () => {
     const dir = join(ctx.home, "workbenches", "planner");
     const run = "20261130-100000-aaaa";

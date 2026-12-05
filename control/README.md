@@ -17,9 +17,11 @@ permissions, hosts and credentials; start, stop, destroy; log-only), runs
 themselves), plans and the scheduler, plain variables, phone
 notifications, network rules,
 credentials, PR approve / merge / send back, the audit log and egress.
-**Still mock data** (`?mock`, or when no server answers): interactive
-workbenches and deployments (Phase 6). In live mode those parts are hidden or
-empty.
+**Interactive workbenches** (Phase 6): created here, logged in to claude.ai
+through the login console (`src/server/login.ts`: only `claude auth login`,
+the pasted code, and fixed keys for Remote Control's prompts). Linking one to
+a plan isn't live yet. **Still mock data** (`?mock`, or when no server
+answers): deployments. In live mode those parts are hidden or empty.
 
 ```sh
 npm install
