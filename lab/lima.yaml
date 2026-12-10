@@ -1,0 +1,32 @@
+# The autonomous lab's VM (docs: autonomous-lab-plan.md). Create it with
+# `bin/lab create`, never with limactl directly: Lima ignores `mounts: []`
+# and shares the Mac home folder unless it's created with --mount-none.
+base: template://fedora
+vmType: vz
+cpus: 4
+memory: 4GiB
+disk: 40GiB
+
+# Lima ignores this (see above). `bin/lab check` fails if anything is mounted.
+mounts: []
+
+containerd:
+  system: false
+  user: false
+
+# The first matching rule wins. Only the lab's ingress reaches the Mac, on its
+# loopback. Every other port opened in the VM stays in the VM.
+portForwards:
+- guestIP: "127.0.0.1"
+  guestPort: 8480
+  hostIP: "127.0.0.1"
+  hostPort: 8480
+- guestIP: "127.0.0.1"
+  guestPortRange: [1, 65535]
+  proto: any
+  ignore: true
+- guestIP: "0.0.0.0"
+  guestIPMustBeZero: false
+  guestPortRange: [1, 65535]
+  proto: any
+  ignore: true

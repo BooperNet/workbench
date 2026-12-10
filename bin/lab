@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""lab: the autonomous lab's VM (docs: autonomous-lab-plan.md, build step 2).
+
+The lab is a Lima VM with its own kernel, next to the Podman machine. Inside
+it, agents get only the unprivileged `lab` user and its rootless Podman.
+Everything else in it (root, the firewall, DNS, later the gateway and the
+heartbeat) is the Mac side's, set up by lab/provision.sh.
+
+  lab create      create and start the VM, provision it, run the wall checks
+  lab provision   run lab/provision.sh again (safe to repeat)
+  lab check       wall checks against the running VM; fails if any wall is open
+  lab up | down   start or stop the VM
+  lab status      the VM's state
+  lab destroy     delete the VM and everything in it
+
+Lima shares the Mac home folder unless the VM is created with --mount-none,
+even with `mounts: []` in lab/lima.yaml, so always create it through here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LAB_DIR = ROOT / "lab"
+INSTANCE = os.environ.get("LAB_INSTANCE", "lab")
+LAB_USER = "lab"
+INGRESS_PORT = 8480
+CHECK_IMAGE = "docker.io/library/alpine:3"
+LIMACTL = os.environ.get("LIMACTL", "limactl")
+
+
+class LabError(Exception):
+    pass
+
+
+def run(args: list[str], *, input: str | None = None, check: bool = True,
+        capture: bool = True, timeout: float | None = 600) -> subprocess.CompletedProcess:
+    return subprocess.run(args, input=input, text=True, check=check,
+                          capture_output=capture, timeout=timeout)
+
+
+def limactl(*args: str, **kw) -> subprocess.CompletedProcess:
+    return run([LIMACTL, *args], **kw)
+
+
+def shell(script: str, *, user: str = "root", **kw) -> subprocess.CompletedProcess:
+    """Runs a sh script in the VM as root or as the lab user."""
+    if user == "root":
+        cmd = ["sudo", "sh", "-c", script]
+    else:
+        # A login shell, with the runtime dir rootless Podman needs.
+        cmd = ["sudo", "-u", user, "-i", "sh", "-c",
+               f'export XDG_RUNTIME_DIR=/run/user/$(id -u); {script}']
+    return limactl("shell", "--workdir", "/", INSTANCE, "--", *cmd, **kw)
+
+
+def instance() -> dict | None:
+    out = limactl("list", "--json", check=False).stdout
+    for line in out.splitlines():
+        line = line.strip()
+        if line:
+            item = json.loads(line)
+            if item.get("name") == INSTANCE:
+                return item
+    return None
+
+
+def require_running() -> None:
+    inst = instance()
+    if not inst:
+        raise LabError(f"no VM named {INSTANCE}; run `lab create`")
+    if inst.get("status") != "Running":
+        raise LabError(f"the VM is {inst.get('status')}; run `lab up`")
+
+
+# --- commands ------------------------------------------------------------------
+
+def cmd_create(_: argparse.Namespace) -> None:
+    if instance():
+        raise LabError(f"a VM named {INSTANCE} already exists")
+    limactl("create", "--name", INSTANCE, "--tty=false", "--mount-none",
+            str(LAB_DIR / "lima.yaml"), capture=False)
+    limactl("start", "--tty=false", INSTANCE, capture=False)
+    cmd_provision(_)
+    if not cmd_check(_):
+        raise LabError("the VM was created, but a wall check failed (above)")
+
+
+def cmd_provision(_: argparse.Namespace) -> None:
+    require_running()
+    # Through stdin, so no file in the VM can be swapped between copy and run.
+    script = (LAB_DIR / "provision.sh").read_text()
+    limactl("shell", "--workdir", "/", INSTANCE, "--", "sudo", "bash", "-s",
+            input=script, capture=False)
+
+
+def cmd_up(_: argparse.Namespace) -> None:
+    if not instance():
+        raise LabError(f"no VM named {INSTANCE}; run `lab create`")
+    limactl("start", "--tty=false", INSTANCE, capture=False)
+
+
+def cmd_down(_: argparse.Namespace) -> None:
+    limactl("stop", INSTANCE, capture=False)
+
+
+def cmd_status(_: argparse.Namespace) -> None:
+    inst = instance()
+    if not inst:
+        print(f"{INSTANCE}: not created")
+        return
+    print(f"{INSTANCE}: {inst.get('status')}, {inst.get('cpus')} CPUs, "
+          f"{inst.get('memory', 0) // 2**30} GiB memory, "
+          f"{inst.get('disk', 0) // 2**30} GiB disk")
+
+
+def cmd_destroy(args: argparse.Namespace) -> None:
+    if not instance():
+        print(f"{INSTANCE}: nothing to delete")
+        return
+    if not args.yes:
+        answer = input(f"Delete the VM {INSTANCE} and everything in it? "
+                       f"Type its name to confirm: ")
+        if answer.strip() != INSTANCE:
+            raise LabError("not deleted")
+    limactl("delete", "-f", INSTANCE, capture=False)
+
+
+# --- wall checks --------------------------------------------------------------------
+
+class Checks:
+    def __init__(self) -> None:
+        self.failed: list[str] = []
+
+    def result(self, name: str, ok: bool, detail: str = "") -> None:
+        print(f"{'ok  ' if ok else 'FAIL'}  {name}{': ' + detail if detail else ''}")
+        if not ok:
+            self.failed.append(name)
+
+    def blocked(self, name: str, script: str, user: str = LAB_USER) -> None:
+        """The script must fail when run as `user`."""
+        r = shell(script, user=user, check=False, timeout=60)
+        self.result(name, r.returncode != 0,
+                    "" if r.returncode != 0 else "it succeeded")
+
+
+def mac_listener() -> tuple[HTTPServer, int]:
+    class Quiet(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *a) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Quiet)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, server.server_address[1]
+
+
+def mac_port_open(port: int) -> bool:
+    with socket.socket() as s:
+        s.settimeout(2)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def check_ingress(c: Checks) -> None:
+    """The one way in: a lab container on the ingress port reaches the Mac's
+    loopback. Skipped while the real ingress has the port."""
+    name = "lab-check-ingress"
+    if shell(f"ss -Htln 'sport = :{INGRESS_PORT}' | grep -q .", check=False).returncode == 0:
+        c.result(f"ingress port {INGRESS_PORT} reaches the Mac", True,
+                 "skipped, the port is in use in the VM")
+        return
+    marker = f"lab-ingress-{random.randrange(10**9)}"
+    reply = f'printf "HTTP/1.0 200 OK\\r\\n\\r\\n{marker}\\n"'
+    shell(f"podman rm -f {name} >/dev/null 2>&1; podman run -d --name {name} "
+          f"-p 127.0.0.1:{INGRESS_PORT}:80 --pull=never {CHECK_IMAGE} "
+          f"sh -c 'while true; do {reply} | nc -l -p 80; done' >/dev/null",
+          user=LAB_USER, check=False)
+    body = ""
+    try:
+        for _ in range(8):  # Lima polls for listening ports.
+            r = run(["curl", "-s", "-m", "3", f"http://127.0.0.1:{INGRESS_PORT}/"],
+                    check=False, timeout=10)
+            body = r.stdout
+            if marker in body:
+                break
+            time.sleep(2)
+    finally:
+        shell(f"podman rm -f -t 0 {name} >/dev/null 2>&1", user=LAB_USER, check=False)
+    c.result(f"ingress port {INGRESS_PORT} reaches the Mac", marker in body)
+
+
+def cmd_check(_: argparse.Namespace) -> bool:
+    require_running()
+    c = Checks()
+
+    # Host access: nothing from the Mac is mounted.
+    mounts = shell("mount", check=False).stdout
+    shared = [l for l in mounts.splitlines()
+              if any(t in l for t in (" virtiofs ", " 9p ", "sshfs"))]
+    c.result("no Mac folders mounted", not shared, "; ".join(shared))
+
+    # The wall itself, and the boot guard behind it.
+    rules = shell("nft list table inet labwall", check=False)
+    c.result("labwall loaded", rules.returncode == 0 and "reject" in rules.stdout)
+    c.result("lab's services need the wall at boot", shell(
+        "systemctl is-enabled -q nftables && "
+        "grep -q Requires=nftables.service "
+        f"/etc/systemd/system/user@$(id -u {LAB_USER}).service.d/labwall.conf",
+        check=False).returncode == 0)
+
+    # No privileges, and other users' homes are closed.
+    c.blocked("lab can't sudo", "sudo -n true")
+    c.blocked("lab can't read other homes",
+              # Succeeds (a failure) if any other home can be listed.
+              f"for h in /home/*/; do [ \"$h\" = /home/{LAB_USER}/ ] && continue; "
+              f"ls \"$h\" >/dev/null 2>&1 && exit 0; done; exit 1")
+
+    # Ports opened in the VM stay in the VM (the ingress port is the exception).
+    ports = random.sample(range(20000, 30000), 2)
+    shell(f"(nohup python3 -m http.server {ports[0]} --bind 0.0.0.0 >/dev/null 2>&1 &); "
+          f"(nohup python3 -m http.server {ports[1]} --bind 127.0.0.1 >/dev/null 2>&1 &)",
+          user=LAB_USER, check=False)
+    time.sleep(4)  # Lima polls for listening ports.
+    for p in ports:
+        c.result(f"port {p} opened in the VM isn't on the Mac", not mac_port_open(p))
+    shell(f"pkill -u {LAB_USER} -f 'http.server'", check=False)
+
+    # Network: lab reaches nothing but the gateway port. Root still gets out,
+    # which shows the checks themselves work.
+    server, port = mac_listener()
+    try:
+        mac = f"curl -sf -m 5 -o /dev/null http://host.lima.internal:{port}/"
+        c.result("root reaches the Mac (control)",
+                 shell(mac, check=False).returncode == 0)
+        c.blocked("lab can't reach the Mac", mac)
+    finally:
+        server.shutdown()
+    c.result("root reaches the internet (control)", shell(
+        "curl -4 -s -m 5 -o /dev/null http://1.1.1.1/", check=False).returncode == 0)
+    c.blocked("lab can't reach the internet (IPv4)", "curl -4 -s -m 5 -o /dev/null http://1.1.1.1/")
+    c.blocked("lab can't reach the internet (IPv6)",
+              "curl -6 -s -m 5 -o /dev/null 'http://[2606:4700:4700::1111]/'")
+    c.blocked("lab can't resolve names", "getent hosts example.com")
+    c.result("no resolver socket any user can reach",
+             shell("test -e /run/systemd/resolve/io.systemd.Resolve", check=False).returncode != 0)
+
+    # The same from a rootless container, the way agents will actually run.
+    # Root pulls the image (lab can't), and hands it to lab's storage.
+    loaded = shell(f"podman pull -q {CHECK_IMAGE} >/dev/null && podman save {CHECK_IMAGE} "
+                   f"| sudo -u {LAB_USER} -i podman load -q >/dev/null", check=False)
+    if loaded.returncode != 0:
+        c.result("rootless container checks", False, "couldn't load the check image")
+    else:
+        server, port = mac_listener()
+        try:
+            base = f"podman run --rm --pull=never {CHECK_IMAGE} "
+            c.blocked("lab container can't reach the Mac",
+                      base + f"wget -q -T 5 -O /dev/null http://host.lima.internal:{port}/")
+        finally:
+            server.shutdown()
+        c.blocked("lab container can't reach the internet",
+                  f"podman run --rm --pull=never {CHECK_IMAGE} wget -q -T 5 -O /dev/null http://1.1.1.1/")
+        c.blocked("lab container can't resolve names",
+                  f"podman run --rm --pull=never {CHECK_IMAGE} nslookup example.com")
+
+        check_ingress(c)
+
+    print()
+    if c.failed:
+        print(f"{len(c.failed)} wall check(s) FAILED: {', '.join(c.failed)}")
+        return False
+    print("all wall checks passed")
+    return True
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="lab", description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("create", help="create, provision and check the VM")
+    sub.add_parser("provision", help="run lab/provision.sh in the VM again")
+    sub.add_parser("check", help="wall checks; exits 1 if any fails")
+    sub.add_parser("up", help="start the VM")
+    sub.add_parser("down", help="stop the VM")
+    sub.add_parser("status", help="the VM's state")
+    d = sub.add_parser("destroy", help="delete the VM and everything in it")
+    d.add_argument("--yes", action="store_true", help="don't ask")
+    args = p.parse_args(argv)
+    try:
+        ok = globals()[f"cmd_{args.cmd}"](args)
+    except (LabError, subprocess.CalledProcessError) as e:
+        print(f"lab: {e}", file=sys.stderr)
+        sys.exit(1)
+    if ok is False:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
