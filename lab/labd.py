@@ -327,11 +327,14 @@ def run_args(cfg: dict, name: str, interactive: bool = False, probe: bool = Fals
     return args + [RUN_IMAGE]
 
 
-def start_run(cfg: dict) -> str:
+NEXT_THING = "Do the next most useful thing for the lab, then stop."
+
+
+def start_run(cfg: dict, task: str = NEXT_THING, extra: str = "") -> str:
     name = f"lab-run-{now_id()}"
+    system = prompt(cfg) + (f"\n\n{extra.strip()}" if extra else "")
     cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose",
-           "--dangerously-skip-permissions", "--append-system-prompt", prompt(cfg),
-           "Do the next most useful thing for the lab, then stop."]
+           "--dangerously-skip-permissions", "--append-system-prompt", system, task]
     if cfg.get("model"):
         cmd[1:1] = ["--model", cfg["model"]]
     as_lab(*run_args(cfg, name), *cmd)
@@ -495,6 +498,107 @@ def waiting_for(p: dict | None) -> str | None:
     return None
 
 
+# --- the weekend summary -------------------------------------------------------------
+#
+# "summary": "Fri 21:00-Sat 12:00" (local time): in that span, one run a week
+# writes the user's weekend summary, before any other run. It ignores the pace
+# and the active hours, but not the ceiling. A failed one is retried, up to
+# SUMMARY_TRIES times.
+
+SUMMARY = STATE / "summary.json"
+SUMMARY_TRIES = 3
+SUMMARY_TASK = "Write this week's weekend summary for the user, as your instructions say, then stop."
+
+
+def summary_week(cfg: dict, now: float) -> str:
+    return datetime.fromtimestamp(now, tz_of(cfg)).strftime("%G-W%V")
+
+
+def run_result(name: str) -> bool | None:
+    """Whether a collected run ended in success; None while it isn't collected."""
+    path = STATE / "runs" / f"{name}.jsonl"
+    if not path.exists():
+        return None
+    for line in reversed(path.read_text(errors="replace").splitlines()[-50:]):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and e.get("type") == "result":
+            return e.get("subtype") == "success" and not e.get("is_error")
+    return False
+
+
+def summary_state(cfg: dict, now: float) -> dict:
+    try:
+        st = json.loads(SUMMARY.read_text())
+    except (OSError, ValueError):
+        st = {}
+    week = summary_week(cfg, now)
+    if st.get("week") != week:
+        st = {"week": week, "runs": [], "done": False}
+    if st["runs"] and not st["done"] and run_result(st["runs"][-1]):
+        st["done"] = True
+    return st
+
+
+def summary_due(cfg: dict, now: float) -> bool:
+    if not cfg.get("summary") or not in_span(parse_span(cfg["summary"]), now, tz_of(cfg)):
+        return False
+    st = summary_state(cfg, now)
+    if st["done"] or len(st["runs"]) >= SUMMARY_TRIES:
+        return False
+    return not st["runs"] or run_result(st["runs"][-1]) is False
+
+
+def week_numbers(cfg: dict, now: float, events: list[dict]) -> str:
+    p = pace(cfg, now, events)
+    usage = next((e for e in reversed(events) if e.get("event") == "usage"), None)
+    pauses = sum(1 for e in events if e.get("why") == "usage-ceiling"
+                 and (parse_ts(e.get("ts")) or 0) > now - WEEK)
+    lines = []
+    if p and p.get("share"):
+        lines.append(f"- The lab's own use of the weekly window: {p['used']:.0%} "
+                     f"(its share: {p['share']:.0%} by the reset; {p['allowed'] or 0:.0%} by now).")
+    if usage:
+        w = usage.get("windows") or {}
+        lines.append(f"- The whole subscription's weekly window: {w.get('seven_day', 0):.0%} used "
+                     "(the user's use included).")
+    lines.append(f"- Model requests refused at the usage ceiling: {pauses}.")
+    return "\n".join(lines)
+
+
+def week_walls(events: list[dict], now: float, top: int = 25) -> str:
+    groups: dict[tuple, dict] = {}
+    for e in events:
+        if e.get("action") != "deny" or e.get("why") == "usage-ceiling":
+            continue
+        if (parse_ts(e.get("ts")) or 0) <= now - WEEK:
+            continue
+        key = (e.get("why"), e.get("host"), e.get("method"))
+        g = groups.setdefault(key, {"n": 0, "path": e.get("path"), "reason": e.get("reason") or e.get("error")})
+        g["n"] += 1
+    if not groups:
+        return "None."
+    rows = sorted(groups.items(), key=lambda kv: -kv[1]["n"])[:top]
+    return "\n".join(f"- {g['n']}× {why or '?'}: {method or ''} {host}{g['path'] or ''}"
+                     + (f" ({str(g['reason'])[:160]})" if g["reason"] else "")
+                     for (why, host, method), g in rows)
+
+
+def start_summary(cfg: dict, now: float) -> str:
+    events = tail_log(200_000)
+    extra = ((SRC / "lab" / "summary-prompt.md").read_text()
+             .replace("{week}", summary_week(cfg, now))
+             .replace("{numbers}", week_numbers(cfg, now, events))
+             .replace("{walls}", week_walls(events, now)))
+    st = summary_state(cfg, now)
+    name = start_run(cfg, SUMMARY_TASK, extra)
+    st["runs"].append(name)
+    SUMMARY.write_text(json.dumps(st))
+    return name
+
+
 # --- commands -------------------------------------------------------------------------
 
 def cmd_tick(_: argparse.Namespace) -> None:
@@ -509,7 +613,12 @@ def cmd_tick(_: argparse.Namespace) -> None:
     if recently_at_ceiling(ceiling_backoff(cfg)):
         log("at the usage ceiling; no new run")
         return
-    p = pace(cfg, time.time())
+    now = time.time()
+    if summary_due(cfg, now):
+        if not running_runs():
+            start_summary(cfg, now)
+        return  # nothing else starts until this week's summary is written
+    p = pace(cfg, now)
     why = waiting_for(p)
     if why == "off-hours":
         return

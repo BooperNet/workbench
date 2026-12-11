@@ -564,6 +564,11 @@ export function mockLab(): LabView & { mockEvents: RunEvent[] } {
     pace: { active: true, share: 0.75, used: 0.18, allowed: 0.24, weekResets: new Date(now + 4 * 86_400_000).toISOString() },
     usage: { ts: ago(1), readable: true, five_hour: 0.31, seven_day: 0.22 },
     org: "BooperLab",
+    asks: [
+      { kind: "weekend-summary", repo: "lab", number: 12, title: "Weekend summary: week 2026-W50", updated: ago(90), url: "https://github.com/BooperLab/lab/issues/12" },
+      { kind: "user-test", repo: "bike", number: 7, title: "Try the crosshair editor on your phone", updated: ago(300), url: "https://github.com/BooperLab/bike/issues/7" },
+      { kind: "user-blocker", repo: "bike", number: 5, title: "Planetiler needs 3 GiB for eastern Norway", updated: ago(600), url: "https://github.com/BooperLab/bike/issues/5" },
+    ],
     runs: [
       { name: `lab-run-${stamp(6)}`, state: "running", started: ago(6) },
       { name: `lab-run-${stamp(22)}`, state: "finished", started: ago(22),

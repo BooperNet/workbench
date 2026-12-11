@@ -57,6 +57,18 @@ describe("lab view", () => {
     expect(setup(status({ waiting: "pace" })).lab.view().state).toBe("pace");
   });
 
+  it("reads what the lab asks of the user, from its org only", () => {
+    const gh = { org: "BooperLab", items: [], repos: [], asks: [
+      { kind: "user-test", repo: "bike", number: 4, title: "Try it", updated: "2026-12-11T12:00:00Z", url: "https://github.com/BooperLab/bike/issues/4" },
+      { kind: "user-blocker", repo: "bike", number: 5, title: "Elsewhere", url: "https://github.com/Other/bike/issues/5" },
+      { kind: "something", repo: "bike", number: 6, title: "Odd", url: "https://github.com/BooperLab/bike/issues/6" },
+    ] };
+    const v = setup(status(), gh).lab.view();
+    expect(v.asks).toEqual([{ kind: "user-test", repo: "bike", number: 4, title: "Try it", updated: "2026-12-11T12:00:00Z",
+      url: "https://github.com/BooperLab/bike/issues/4" }]);
+    expect(setup(status()).lab.view().asks).toEqual([]);
+  });
+
   it("reads the pace and the night limit", () => {
     const v = setup(status({ night: true, ceiling: "five_hour=1,seven_day=0.95",
       pace: { active: true, share: 0.75, used: 0.1, allowed: 0.3, week_resets: 1797458400 } })).lab.view();

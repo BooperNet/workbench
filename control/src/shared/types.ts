@@ -605,6 +605,12 @@ export interface LabWallHit { ts: Iso; host: string; path?: string; why?: string
 
 export interface LabService { name: string; image: string; state: string; status: string; url?: string }
 
+/** Something the lab asks of the user: a label on an open issue (lab/run-prompt.md). */
+export interface LabAsk {
+  kind: "weekend-summary" | "user-blocker" | "user-test";
+  repo: string; number: number; title: string; updated?: Iso; url: string;
+}
+
 export interface LabActivity {
   kind: "pr" | "issue"; repo: string; number: number; title: string;
   state: string; merged: boolean; user?: string; updated: Iso; url: string;
@@ -634,6 +640,7 @@ export interface LabView {
   services: LabService[];
   org?: string;
   activity: LabActivity[];
+  asks: LabAsk[];
   repos: { name: string; updated?: Iso; url: string }[];
   requests: LabRequest[];
   errors: string[];
