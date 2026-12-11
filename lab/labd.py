@@ -60,7 +60,15 @@ ALLOW = [
     "registry-1.docker.io", "auth.docker.io", "production.cloudflare.docker.com",
     "ghcr.io", "pkg-containers.githubusercontent.com", "quay.io", "*.quay.io",
     # Debian and Alpine packages inside images
-    "deb.debian.org", "dl-cdn.alpinelinux.org",
+    "deb.debian.org", "security.debian.org", "dl-cdn.alpinelinux.org",
+    # Browsers for Playwright tests
+    "cdn.playwright.dev", "playwright.download.prss.microsoft.com",
+    # Map data for the charter (read-only data hosts): OSM extracts, Planetiler's
+    # water polygons and Natural Earth, Valhalla's elevation tiles (one public
+    # bucket), Kartverket's map cache, and map fonts
+    "download.geofabrik.de", "osmdata.openstreetmap.de", "naciscdn.org",
+    "elevation-tiles-prod.s3.amazonaws.com", "elevation-tiles-prod.s3.us-east-1.amazonaws.com",
+    "cache.kartverket.no", "protomaps.github.io",
 ]
 
 
