@@ -3,6 +3,7 @@
 
 import importlib.machinery
 import importlib.util
+import json
 import re
 import shutil
 import subprocess
@@ -221,3 +222,32 @@ class Labd(unittest.TestCase):
         for what, _, refusal in labd.PROBES:
             if refusal is not None:
                 self.assertTrue(refusal.strip(), what)
+
+
+class Sync(unittest.TestCase):
+    def test_run_summary(self):
+        text = "\n".join([
+            json.dumps({"type": "system", "subtype": "init"}),
+            json.dumps({"type": "assistant", "message": {"content": []}}),
+            json.dumps({"type": "result", "subtype": "success", "result": "Merged #6", "duration_ms": 900,
+                        "num_turns": 4}),
+        ])
+        self.assertEqual(lab.run_summary(text),
+                         {"result": "Merged #6", "ok": True, "duration_ms": 900, "turns": 4})
+        self.assertEqual(lab.run_summary("not json\n{broken"), {})
+
+    def test_only_start_and_stop_are_carried_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            lab_dir = Path(d)
+            (lab_dir / "requests").mkdir()
+            good, bad, odd = "0123456789abcdef", "fedcba9876543210", "../../x"
+            (lab_dir / "requests" / f"{good}.json").write_text('{"action": "stop"}')
+            (lab_dir / "requests" / f"{bad}.json").write_text('{"action": "destroy"}')
+            (lab_dir / "requests" / f"{odd}.json".replace("/", "_")).write_text('{"action": "stop"}')
+            with mock.patch.object(lab, "labd", return_value=done("stopped")) as call:
+                lab.handle_requests(lab_dir)
+            self.assertEqual([c.args[0] for c in call.call_args_list], ["stop"])
+            results = {p.stem: json.loads(p.read_text()) for p in (lab_dir / "results").glob("*.json")}
+            self.assertTrue(results[good]["ok"])
+            self.assertFalse(results[bad]["ok"])
+            self.assertEqual(list((lab_dir / "requests").glob("*.json")), [])

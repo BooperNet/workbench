@@ -588,3 +588,49 @@ export const MODELS: { id: string; label: string }[] = [
   { id: "claude-haiku-5-5", label: "Haiku 5.5" },
 ];
 export const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._[\]-]{0,79}$/;
+
+// --- The autonomous lab --------------------------------------------------------
+// Copied out of the lab VM by `bin/lab sync` on the Mac. Everything here
+// except the lab's own state was written or caused by the lab's agents.
+
+export interface LabRun {
+  name: string;
+  state: "running" | "finished";
+  started?: Iso;
+  /** From the run's last result line (agent text). */
+  summary?: { result?: string; ok?: boolean; durationMs?: number; turns?: number };
+}
+
+export interface LabWallHit { ts: Iso; host: string; path?: string; why?: string; reason?: string; method?: string }
+
+export interface LabService { name: string; image: string; state: string; status: string; url?: string }
+
+export interface LabActivity {
+  kind: "pr" | "issue"; repo: string; number: number; title: string;
+  state: string; merged: boolean; user?: string; updated: Iso; url: string;
+}
+
+export interface LabRequest {
+  id: string; action: "start" | "stop"; at: Iso; pending: boolean;
+  result?: { ok: boolean; message: string; at: Iso };
+}
+
+export interface LabView {
+  /** When `bin/lab sync` last ran; stale if that's a few minutes ago. */
+  synced?: Iso;
+  stale: boolean;
+  vm: string;
+  state: "running" | "stopped" | "locked" | "ceiling" | "vm-down" | "unknown";
+  gateway?: string;
+  maxRuns?: number;
+  ceiling?: { five_hour: number; seven_day: number };
+  usage?: { ts?: Iso; readable?: boolean; five_hour?: number; seven_day?: number };
+  runs: LabRun[];
+  walls: LabWallHit[];
+  services: LabService[];
+  org?: string;
+  activity: LabActivity[];
+  repos: { name: string; updated?: Iso; url: string }[];
+  requests: LabRequest[];
+  errors: string[];
+}

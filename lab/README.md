@@ -58,6 +58,28 @@ Every tick (`labd.py tick`, as root) saves finished runs' output to
 the lab isn't stopped or locked, hasn't hit the usage ceiling lately, and
 fewer than `max_runs` are running.
 
+## Watching it
+
+The control plane's **Lab** tab (workbench.boopernet.dev, `#/lab`) shows:
+- the lab's state and usage against its share
+- the runs going now, with their logs
+- finished runs with their summaries
+- BooperLab's recent issues and PRs
+- what's deployed
+- the walls the gateway enforced
+
+It also has Start and Stop.
+
+The control plane can't reach the lab VM, and nothing in the lab can reach
+the control plane. `bin/lab sync` bridges them from the Mac, as a LaunchAgent
+that runs every minute (`bin/lab sync --install`):
+- It copies `labd export` (status), run logs (`labd runlog`) and BooperLab's
+  GitHub activity (the user's `gh`) to `$WB_HOME/lab`.
+- It carries out the start/stop requests the tab leaves in
+  `$WB_HOME/lab/requests`. Nothing else is accepted.
+
+The LaunchAgent runs this checkout's `bin/lab`.
+
 ## Walls
 
 | Wall | How |

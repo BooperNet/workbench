@@ -2,7 +2,7 @@
 // screens always look current.
 import type { ProposalView } from "../server/planner";
 import type {
-  AgentRequest, AuditEntry, Credential, Deployment, EgressEntry, IssueContent, ManagedRepo, NetworkRule, Plan, PlanIssue, PullRequest,
+  AgentRequest, AuditEntry, Credential, Deployment, EgressEntry, IssueContent, LabView, ManagedRepo, NetworkRule, Plan, PlanIssue, PullRequest,
   RepoGrant, Run, RunEvent, ServicesView, StandaloneIssue, UnplannedIssue, UsageReading, Workbench,
 } from "../shared/types";
 
@@ -552,6 +552,42 @@ export function mockServices(): ServicesView {
         workdir: "/Users/me/Developer/BooperNet/workbench",
         containers: [{ name: "workbench", state: "running", status: "Up 2 days", image: "localhost/boopernet-workbench:latest" }],
       },
+    ],
+  };
+}
+
+export function mockLab(): LabView & { mockEvents: RunEvent[] } {
+  const stamp = (min: number) => new Date(now - min * 60_000).toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+  return {
+    synced: ago(0.5), stale: false, vm: "Running", state: "running", gateway: "running", maxRuns: 2,
+    ceiling: { five_hour: 0.5, seven_day: 0.75 },
+    usage: { ts: ago(1), readable: true, five_hour: 0.31, seven_day: 0.22 },
+    org: "BooperLab",
+    runs: [
+      { name: `lab-run-${stamp(6)}`, state: "running", started: ago(6) },
+      { name: `lab-run-${stamp(22)}`, state: "finished", started: ago(22),
+        summary: { ok: true, durationMs: 14 * 60_000, turns: 41, result: "Opened PR #7: crosshair editor with add/move/delete and snapping. Reviewed PR #6 (Valhalla compose service) and merged it." } },
+      { name: `lab-run-${stamp(48)}`, state: "finished", started: ago(48),
+        summary: { ok: false, durationMs: 60 * 60_000, turns: 120, result: "Planetiler build for eidsvoll ran out of memory at 2 GiB; wrote up the measurements in issue #5." } },
+    ],
+    walls: [{ ts: ago(30), host: "api.github.com", path: "/orgs/BooperLab/repos", method: "POST", why: "github-write",
+      reason: "creating a repository: say \"private\": true; GitHub would make it public" }],
+    services: [{ name: "bike-valhalla", image: "ghcr.io/valhalla/valhalla:latest", state: "running", status: "Up 2 hours" },
+      { name: "bike-backend", image: "localhost/bike-backend:latest", state: "running", status: "Up 20 minutes", url: "https://lab-bike.boopernet.dev" }],
+    activity: [
+      { kind: "pr", repo: "bike-companion", number: 7, title: "Crosshair editor: add, move and delete waypoints", state: "open", merged: false, user: "booperlabs[bot]", updated: ago(8), url: "https://github.com/BooperLab/bike-companion/pull/7" },
+      { kind: "pr", repo: "bike-companion", number: 6, title: "Valhalla service for Eidsvoll", state: "closed", merged: true, user: "booperlabs[bot]", updated: ago(25), url: "https://github.com/BooperLab/bike-companion/pull/6" },
+      { kind: "issue", repo: "bike-companion", number: 5, title: "Planetiler needs more than 2 GiB for eastern Norway", state: "open", merged: false, user: "booperlabs[bot]", updated: ago(45), url: "https://github.com/BooperLab/bike-companion/issues/5" },
+    ],
+    repos: [{ name: "bike-companion", url: "https://github.com/BooperLab/bike-companion", updated: ago(8) },
+      { name: "lab", url: "https://github.com/BooperLab/lab", updated: ago(90) }],
+    requests: [], errors: [],
+    mockEvents: [
+      { t: ago(22), type: "workbench", msg: "session 1a2b · claude-opus-5-5" },
+      { t: ago(21), type: "text", text: "Reading the lab's open issues and PRs to pick up where the last run stopped." },
+      { t: ago(21), type: "tool", name: "Bash", arg: "gh pr list -R BooperLab/bike-companion" },
+      { t: ago(21), type: "tool_result", ok: true, summary: "#6 Valhalla service for Eidsvoll (review requested)" },
+      { t: ago(9), type: "result", status: "done", text: "Opened PR #7 and merged #6 after review." },
     ],
   };
 }
