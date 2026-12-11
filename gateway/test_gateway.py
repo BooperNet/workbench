@@ -560,6 +560,29 @@ def multi_policy(path):
             f.write(val)
 
 
+class GroupOf(unittest.TestCase):
+    def test_named_groups_only_cover_their_repos(self):
+        src = gw.GitHubAppSource("1", "2", "/x", [{"repositories": ["hello"]},
+                                                  {"repositories": ["docs"]}])
+        self.assertEqual(src.group_of("booper/docs"), 1)
+        self.assertIsNone(src.group_of("booper/infra"))
+        with self.assertRaises(gw.SecretError):
+            src.get("booper/infra")
+
+    def test_installation_wide_group_covers_new_repos(self):
+        # The lab's single group names no repos; repos the agents create
+        # after start-up must still get its token.
+        src = gw.GitHubAppSource("1", "2", "/x", [{"repositories": [], "permissions": {}}])
+        self.assertEqual(src.group_of("BooperLab/bike"), 0)
+        self.assertEqual(src.group_of(None), 0)
+
+    def test_named_group_wins_over_installation_wide(self):
+        src = gw.GitHubAppSource("1", "2", "/x", [{"repositories": []},
+                                                  {"repositories": ["docs"]}])
+        self.assertEqual(src.group_of("booper/docs"), 1)
+        self.assertEqual(src.group_of("booper/other"), 0)
+
+
 class Multi(Base):
     async def asyncSetUp(self):
         await super().asyncSetUp()

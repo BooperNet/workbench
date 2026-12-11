@@ -29,7 +29,7 @@ isn't committed:
  "git_name": "booperlabs[bot]", "git_email": "<bot id>+booperlabs[bot]@users.noreply.github.com",
  "trusted": ["<your login>", "booperlabs[bot]"],
  "ceiling": "five_hour=0.5,seven_day=0.75",
- "interval_minutes": 15, "max_runs": 2, "run_timeout_minutes": 60, "run_memory": "2g"}
+ "interval_minutes": 2, "ceiling_backoff_minutes": 15, "model": "opus", "max_runs": 2, "run_timeout_minutes": 60, "run_memory": "2g"}
 ```
 
 To see what the agents deploy, turn on the lab's preview in the main Podman

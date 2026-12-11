@@ -218,6 +218,23 @@ class Labd(unittest.TestCase):
         self.assertIn("Focus on tests.", text)
         self.assertNotRegex(text, r"\{(org|trusted|timeout|max_runs|ingress)\}")
 
+    def test_tick_backs_off_by_ceiling_minutes_not_interval(self):
+        cfg = {**CFG, "interval_minutes": 2, "ceiling_backoff_minutes": 15}
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(labd, "STOPPED", Path(d) / "stopped"), \
+                mock.patch.object(labd, "config", return_value=cfg), \
+                mock.patch.object(labd, "start_gateway"), mock.patch.object(labd, "harvest"), \
+                mock.patch.object(labd, "locked", return_value=False), \
+                mock.patch.object(labd, "running_runs", return_value=[]), \
+                mock.patch.object(labd, "start_run") as start, \
+                mock.patch.object(labd, "recently_at_ceiling", return_value=True) as ceil:
+            labd.cmd_tick(None)
+        ceil.assert_called_once_with(15.0)
+        start.assert_not_called()
+
+    def test_ceiling_backoff_defaults_to_15(self):
+        self.assertEqual(labd.ceiling_backoff({}), 15.0)
+
     def test_probes_require_the_gateways_own_refusal(self):
         for what, _, refusal in labd.PROBES:
             if refusal is not None:
