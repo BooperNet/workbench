@@ -390,7 +390,7 @@ def handle_requests(lab_dir: Path) -> None:
         f.unlink(missing_ok=True)
 
 
-ASK_LABELS = ("weekend-summary", "user-blocker", "user-test")
+ASK_LABELS = ("weekend-summary",)  # the only place the lab asks the user for anything
 
 
 def github_activity() -> dict:

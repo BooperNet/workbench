@@ -217,33 +217,23 @@ export function Lab() {
   );
 }
 
-const ASK: Record<LabAsk["kind"], [Tone, string]> = {
-  "weekend-summary": ["accent", "summary"],
-  "user-blocker": ["danger", "blocker"],
-  "user-test": ["info", "to test"],
-};
-
-/** The lab's open asks: its latest weekend summary, then blockers, then things to test. */
+/** The lab's latest open weekend summary: the only place it asks you for anything. */
 function WaitingOnYou({ asks }: { asks: LabAsk[] }) {
   const summary = asks.filter((a) => a.kind === "weekend-summary").sort((a, b) => b.number - a.number)[0];
-  const rest = asks.filter((a) => a.kind !== "weekend-summary")
-    .sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "user-blocker" ? -1 : 1));
   return (
-    <Section title="Waiting on you" count={rest.length + (summary ? 1 : 0)}>
-      {!summary && rest.length === 0 ? <Empty>The lab hasn't asked you for anything. Its weekend summary comes on Friday evening.</Empty> : (
+    <Section title="Waiting on you" count={summary ? 1 : 0}>
+      {!summary ? <Empty>Nothing open. The lab's weekend summary comes on Friday evening.</Empty> : (
         <ul className="plain lab-activity">
-          {[...(summary ? [summary] : []), ...rest].map((a) => (
-            <li key={a.url} className="row gap-s">
-              <Pill tone={ASK[a.kind][0]}>{ASK[a.kind][1]}</Pill>
-              <a href={a.url} target="_blank" rel="noreferrer noopener" className="grow ellipsis">
-                <span className="muted mono tiny">{a.repo}#{a.number}</span> <span title="Written by the lab's agents">{a.title}</span>
-              </a>
-              {a.updated && <span className="tiny muted nowrap">{relTime(a.updated)}</span>}
-            </li>
-          ))}
+          <li className="row gap-s">
+            <Pill tone="accent">summary</Pill>
+            <a href={summary.url} target="_blank" rel="noreferrer noopener" className="grow ellipsis">
+              <span className="muted mono tiny">{summary.repo}#{summary.number}</span> <span title="Written by the lab's agents">{summary.title}</span>
+            </a>
+            {summary.updated && <span className="tiny muted nowrap">{relTime(summary.updated)}</span>}
+          </li>
         </ul>
       )}
-      <p className="fine">Open issues the lab labelled for you. Answer on GitHub: the next run reads it. Titles are written by the lab's agents.</p>
+      <p className="fine">What the lab wants you to try, decide or unblock, once a week. Answer in the issue: the next run reads it.</p>
     </Section>
   );
 }

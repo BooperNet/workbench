@@ -49,8 +49,9 @@ How much the lab may use:
   `lab` repo (`lab/summary-prompt.md`). It covers what to test, blockers only
   the user can resolve, what shipped, incidents and backups, the walls hit, and
   next week and spend. The gateway's refusals and the week's spend are put in
-  its prompt, since runs can't read the gateway log. During the week, runs
-  label issues `user-test` and `user-blocker`; the Lab tab lists those and the
+  its prompt, since runs can't read the gateway log. It's the only place the
+  lab asks the user for anything: runs don't mention them elsewhere, and only
+  label issues `user-blocker` for the summary to pick up. The Lab tab shows the
   latest summary under "Waiting on you".
 - `ceiling` is the gateway's hard limit, and `night` replaces some of its
   limits during those hours. The weekly limit is only a backstop: it counts
