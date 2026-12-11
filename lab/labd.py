@@ -483,6 +483,70 @@ def cmd_install(_: argparse.Namespace) -> None:
     sh("systemctl", "daemon-reload")
 
 
+RUN_NAME_RE = r"lab-(run|attach|probe)-[0-9]{8}-[0-9]{6}"
+URL_LABEL = "dev.boopernet.lab.url"
+MAX_LOG = 5 * 1024 * 1024
+
+
+def cmd_export(_: argparse.Namespace) -> None:
+    """Everything the user's dashboard shows, as one JSON document. Read by
+    `bin/lab sync` on the Mac; nothing in the lab can call this."""
+    cfg = config()
+    log = tail_log(4000)
+    usage = next((e for e in reversed(log) if e.get("event") == "usage"), None)
+    walls = [{k: e.get(k) for k in ("ts", "host", "path", "why", "reason", "method")}
+             for e in log if e.get("action") == "deny"][-50:]
+    running = set(running_runs())
+    runs = [{"name": n, "state": "running", "bytes": None} for n in sorted(running)]
+    for f in sorted((STATE / "runs").glob("lab-*.jsonl"))[-50:]:
+        if f.stem not in running:
+            runs.append({"name": f.stem, "state": "finished", "bytes": f.stat().st_size})
+    ps = as_lab("podman", "ps", "-a", "--format", "json", check=False)
+    services = []
+    try:
+        rows = json.loads(ps.stdout or "[]")
+    except ValueError:
+        rows = []
+    for r in rows:
+        name = (r.get("Names") or [""])[0]
+        labels = r.get("Labels") or {}
+        if labels.get(RUN_LABEL) is not None or name.startswith(("lab-run-", "lab-probe-", "lab-attach-")):
+            continue
+        services.append({"name": name, "image": r.get("Image", ""), "state": r.get("State", ""),
+                         "status": r.get("Status", ""), "url": labels.get(URL_LABEL, ""),
+                         "ports": [f"{p.get('host_ip', '')}:{p.get('host_port')}->{p.get('container_port')}"
+                                   for p in (r.get("Ports") or []) if isinstance(p, dict)]})
+    print(json.dumps({
+        "version": 1,
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "stopped": STOPPED.exists(),
+        "timer": sh("systemctl", "is-active", "lab-tick.timer", check=False).stdout.strip(),
+        "gateway": "running" if gateway_running() else "down",
+        "locked": locked(),
+        "at_ceiling_recently": recently_at_ceiling(cfg["interval_minutes"]),
+        "ceiling": cfg["ceiling"], "max_runs": cfg["max_runs"],
+        "usage": usage and {"ts": usage.get("ts"), "readable": usage.get("readable"),
+                            "windows": usage.get("windows")},
+        "runs": runs, "walls": walls, "services": services,
+    }))
+
+
+def cmd_runlog(args: argparse.Namespace) -> None:
+    """One run's stream-json: from its container while it runs, then from the
+    copy saved when it finished. The last MAX_LOG bytes at most."""
+    import re
+    if not re.fullmatch(RUN_NAME_RE, args.name):
+        raise LabError("not a run name")
+    saved = STATE / "runs" / f"{args.name}.jsonl"
+    if args.name in running_runs():
+        text = as_lab("podman", "logs", args.name, check=False).stdout
+    elif saved.exists():
+        text = saved.read_text(errors="replace")
+    else:
+        raise LabError("no such run")
+    sys.stdout.write(text[-MAX_LOG:])
+
+
 def cmd_status(_: argparse.Namespace) -> None:
     runs = sorted((STATE / "runs").glob("*.jsonl"))
     print(json.dumps({
@@ -502,8 +566,9 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="labd")
     sub = p.add_subparsers(dest="cmd", required=True)
     for c in ("build", "install", "gateway", "probe", "start", "stop", "tick", "run", "attach",
-              "status", "unlock"):
+              "status", "unlock", "export"):
         sub.add_parser(c)
+    sub.add_parser("runlog").add_argument("name")
     args = p.parse_args(argv)
     try:
         globals()[f"cmd_{args.cmd}"](args)

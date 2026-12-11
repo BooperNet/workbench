@@ -32,7 +32,9 @@ approve your work, and nothing waits for one.
   lab's container engine (publish it with `-p 127.0.0.1:{ingress}:<port>`). It
   will be shown at `https://lab-<name>.boopernet.dev`, behind the user's login,
   with the Host header set accordingly. Running several services means routing
-  by Host header there.
+  by Host header there. Label each service's container with
+  `dev.boopernet.lab.url=https://lab-<name>.boopernet.dev`, so the user's
+  dashboard can link to it.
 
 ## The walls
 

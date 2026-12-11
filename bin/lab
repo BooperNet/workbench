@@ -24,6 +24,9 @@ heartbeat) is the Mac side's, set up by lab/provision.sh.
   lab status      the VM and the lab;  lab logs [RUN]
   lab unlock      clear the gateway's kill-switch lock
   lab probe       check the gateway and a run's setup from a real lab container
+  lab sync        copy the lab's status, run logs and GitHub activity to
+                  $WB_HOME/lab for the control plane's Lab tab, and carry out
+                  its start/stop requests (`--install`: every minute, LaunchAgent)
 
 The Mac-side config and copies of the charter and note are in $LAB_HOME
 (default ~/.local/share/boopernet-lab). Agents can't reach any of it.
@@ -261,6 +264,163 @@ def cmd_logs(args: argparse.Namespace) -> None:
                 "/var/lib/lab/runs", capture=False)
 
 
+# --- the control plane's Lab tab -----------------------------------------------------
+
+WB_HOME = Path(os.environ.get("WB_HOME", Path.home() / ".local/share/boopernet-workbench"))
+SYNC_AGENT = "dev.boopernet.lab-sync"
+RUN_RE = r"lab-(run|attach|probe)-[0-9]{8}-[0-9]{6}"
+REQUEST_RE = r"[0-9a-f]{16}"
+KEEP_RUNS = 50
+
+
+def write_atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def run_summary(text: str) -> dict:
+    """From a run's stream-json: its result line, and when it started."""
+    out: dict = {}
+    for line in text.splitlines():
+        if '"type":"result"' not in line.replace(" ", "") and '"type":"system"' not in line.replace(" ", ""):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("type") == "result":
+            out = {**out, "result": str(ev.get("result", ""))[-600:],
+                   "ok": ev.get("subtype") == "success" and not ev.get("is_error"),
+                   "duration_ms": ev.get("duration_ms"), "turns": ev.get("num_turns")}
+    return out
+
+
+def handle_requests(lab_dir: Path) -> None:
+    """Start/stop asked for in the control plane. Only these two exist."""
+    inbox = lab_dir / "requests"
+    if not inbox.is_dir():
+        return
+    for f in sorted(inbox.glob("*.json")):
+        rid = f.stem
+        try:
+            req = json.loads(f.read_text())
+            action = req.get("action")
+            if not __import__("re").fullmatch(REQUEST_RE, rid) or action not in ("start", "stop"):
+                raise LabError("not a request this tool carries out")
+            r = labd(action, check=False, timeout=600)
+            ok, msg = r.returncode == 0, (r.stdout + r.stderr).strip()[-400:]
+        except (OSError, ValueError, LabError, subprocess.TimeoutExpired) as e:
+            ok, msg = False, str(e)[:400]
+        write_atomic(lab_dir / "results" / f"{rid}.json", json.dumps(
+            {"id": rid, "ok": ok, "message": msg,
+             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}).encode())
+        f.unlink(missing_ok=True)
+
+
+def github_activity() -> dict:
+    """BooperLab's recent issues and PRs, and its repos, with the user's gh."""
+    def gh(*a: str) -> object:
+        r = run(["gh", "api", *a], check=False, timeout=60)
+        if r.returncode != 0:
+            raise LabError((r.stderr or "gh failed").strip()[:200])
+        return json.loads(r.stdout or "null")
+    org = json.loads((LAB_HOME / "config.json").read_text())["org"]
+    repos = [{"name": r.get("name"), "updated": r.get("pushed_at"), "url": r.get("html_url"),
+              "private": r.get("private")}
+             for r in (gh(f"orgs/{org}/repos", "-X", "GET", "-f", "per_page=100", "-f", "sort=pushed") or [])]
+    # GitHub refuses to search an org with no repos.
+    found = gh("-X", "GET", "search/issues", "-f", f"q=org:{org}", "-f", "sort=updated",
+               "-f", "order=desc", "-f", "per_page=40") if repos else {}
+    items = []
+    for i in (found or {}).get("items", []):  # type: ignore[union-attr]
+        repo = str(i.get("repository_url", "")).rsplit("/", 1)[-1]
+        pr = i.get("pull_request") or None
+        items.append({"kind": "pr" if pr else "issue", "repo": repo, "number": i.get("number"),
+                      "title": str(i.get("title", ""))[:300], "state": i.get("state"),
+                      "merged": bool(pr and pr.get("merged_at")), "user": (i.get("user") or {}).get("login"),
+                      "updated": i.get("updated_at"), "url": i.get("html_url")})
+    return {"org": org, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "items": items, "repos": repos}
+
+
+def cmd_sync(args: argparse.Namespace) -> None:
+    if args.install:
+        install_sync_agent()
+        return
+    lab_dir = WB_HOME / "lab"
+    lab_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    inst = instance()
+    vm = inst.get("status") if inst else "not created"
+    if vm != "Running":
+        write_atomic(lab_dir / "status.json", json.dumps(
+            {"version": 1, "vm": vm, "synced": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}).encode())
+        return
+    handle_requests(lab_dir)
+    r = labd("export", check=False, timeout=120)
+    if r.returncode != 0:
+        raise LabError(f"export failed: {(r.stderr or '').strip()[-300:]}")
+    status = json.loads(r.stdout)
+    runs_dir = lab_dir / "runs"
+    runs_dir.mkdir(exist_ok=True, mode=0o700)
+    summaries = json.loads((lab_dir / "summaries.json").read_text()) if (lab_dir / "summaries.json").exists() else {}
+    for run_ in status.get("runs", []):
+        name = run_["name"]
+        if not __import__("re").fullmatch(RUN_RE, name):
+            continue
+        local = runs_dir / f"{name}.jsonl"
+        have = local.stat().st_size if local.exists() else -1
+        if run_["state"] == "running" or have != run_.get("bytes"):
+            log = labd("runlog", name, check=False, timeout=120)
+            if log.returncode == 0:
+                write_atomic(local, log.stdout.encode())
+                summaries[name] = run_summary(log.stdout)
+        run_["summary"] = summaries.get(name, {})
+    keep = {f"{x['name']}.jsonl" for x in status.get("runs", [])}
+    for f in sorted(runs_dir.glob("lab-*.jsonl"))[:-KEEP_RUNS]:
+        if f.name not in keep:
+            f.unlink()
+    summaries = {k: v for k, v in summaries.items() if f"{k}.jsonl" in keep}
+    write_atomic(lab_dir / "summaries.json", json.dumps(summaries).encode())
+    try:
+        write_atomic(lab_dir / "github.json", json.dumps(github_activity()).encode())
+    except (LabError, OSError, ValueError, subprocess.TimeoutExpired) as e:
+        status["github_error"] = str(e)[:200]
+    status["vm"] = "Running"
+    status["synced"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    write_atomic(lab_dir / "status.json", json.dumps(status).encode())
+
+
+def install_sync_agent() -> None:
+    """A LaunchAgent that runs `lab sync` every minute while you're logged in."""
+    plist = Path.home() / "Library/LaunchAgents" / f"{SYNC_AGENT}.plist"
+    logf = Path.home() / "Library/Logs/boopernet-lab-sync.log"
+    path = ":".join([str(Path(LIMACTL).parent) if os.sep in LIMACTL else "/opt/homebrew/bin",
+                     "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
+                     str(Path.home() / ".local/bin")])
+    plist.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{SYNC_AGENT}</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/env</string><string>python3</string>
+    <string>{Path(__file__).resolve()}</string><string>sync</string></array>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><true/>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{path}</string></dict>
+  <key>StandardOutPath</key><string>{logf}</string>
+  <key>StandardErrorPath</key><string>{logf}</string>
+</dict></plist>
+""")
+    uid = os.getuid()
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(plist)], capture_output=True)
+    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist)], check=True)
+    print(f"installed {plist}; it runs every minute (log: {logf})")
+
+
 def cmd_up(_: argparse.Namespace) -> None:
     if not instance():
         raise LabError(f"no VM named {INSTANCE}; run `lab create`")
@@ -472,6 +632,8 @@ def main(argv: list[str] | None = None) -> None:
     lg.add_argument("run", nargs="?")
     sub.add_parser("unlock", help="clear the gateway's kill-switch lock")
     sub.add_parser("probe", help="check the gateway and runs from a real lab container")
+    sy = sub.add_parser("sync", help="copy status, logs and activity for the control plane")
+    sy.add_argument("--install", action="store_true", help="run it every minute (LaunchAgent)")
     args = p.parse_args(argv)
     try:
         ok = globals()[f"cmd_{args.cmd}"](args)

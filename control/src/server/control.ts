@@ -20,6 +20,7 @@ import { PlanGitHub } from "./plan-github.ts";
 import { PlanOps, type Actor, type PlanView, type StandaloneView, type UnplannedView, type UsageView } from "./plan-ops.ts";
 import { Planner, PROPOSAL_RE, type AcceptEditsInput, type AcceptInput, type ProposalView } from "./planner.ts";
 import { Plans, type RunInfo, type StartInput } from "./plans.ts";
+import { Lab } from "./lab.ts";
 import { Services } from "./services.ts";
 import type { Reading } from "./schedule.ts";
 import { MODEL_RE, PREVIEW_PORT_MAX, PREVIEW_PORT_MIN } from "../shared/types.ts";
@@ -87,6 +88,7 @@ export class Control {
   readonly releaseReview: ReleaseReview;
   readonly depsMerger: DependabotMerger;
   readonly services: Services;
+  readonly lab: Lab;
   readonly plannerName: string;
   private ticking = false;
   private scheduling = false;
@@ -106,6 +108,11 @@ export class Control {
     mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
     this.services = new Services({
       exec, podman: cfg.podman, wbHome: cfg.wbHome, dataDir: cfg.dataDir, github,
+      audit: (action, target, detail) => this.audit(action, target, detail),
+    });
+
+    this.lab = new Lab({
+      wbHome: cfg.wbHome, dataDir: cfg.dataDir,
       audit: (action, target, detail) => this.audit(action, target, detail),
     });
 

@@ -5,6 +5,8 @@ export type Route =
   | { name: "inbox" }
   | { name: "workbenches" }
   | { name: "services" }
+  | { name: "lab" }
+  | { name: "lab-run"; id: string }
   | { name: "new-workbench" }
   | { name: "workbench"; wb: string; tab: "overview" | "actions" | "runs" | "settings" }
   | { name: "run"; id: string }
@@ -35,6 +37,8 @@ export function parse(hash: string): Route {
       return { name: "workbenches" };
     case "services":
       return { name: "services" };
+    case "lab":
+      return b === "runs" && c && /^lab-(run|attach|probe)-\d{8}-\d{6}$/.test(c) ? { name: "lab-run", id: c } : { name: "lab" };
     case "runs":
       return b ? { name: "run", id: b } : { name: "workbenches" };
     case "plans": {
@@ -64,6 +68,8 @@ export function href(r: Route): string {
     case "workbenches": return "#/workbenches";
     case "new-workbench": return "#/workbenches/new";
     case "services": return "#/services";
+    case "lab": return "#/lab";
+    case "lab-run": return `#/lab/runs/${encodeURIComponent(r.id)}`;
     case "workbench": return `#/workbenches/${encodeURIComponent(r.wb)}${r.tab === "overview" ? "" : `/${r.tab}`}`;
     case "run": return `#/runs/${encodeURIComponent(r.id)}`;
     case "plans": return "#/plans";

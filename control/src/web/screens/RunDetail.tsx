@@ -6,7 +6,7 @@ import { clock, duration, relTime, runName, shortRepo, tokens } from "../format"
 import { href } from "../router";
 import { actions, isLive, useStore } from "../store";
 
-function EventRow({ e }: { e: RunEvent }) {
+export function EventRow({ e }: { e: RunEvent }) {
   switch (e.type) {
     case "workbench":
       return <li className="ev ev-wb"><span className="ev-t">{clock(e.t)}</span><span className="mono">[wb] {e.msg}</span></li>;

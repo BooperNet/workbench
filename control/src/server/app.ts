@@ -157,6 +157,7 @@ const Bodies = {
   closePr: z.object({ comment: z.string().max(4000).optional() }).strict(),
   servicePower: z.object({ action: z.enum(["stop", "start", "restart"]) }),
   propose: z.object({ commit: z.string().regex(/^[0-9a-f]{40}$/).optional() }),
+  labPower: z.object({ action: z.enum(["start", "stop"]) }),
   review: z.object({ kind: z.enum(["approve", "merge", "send-back"]), comment: z.string().max(4000).optional(),
     /** The commit the user looked at. Needed to approve or merge. */
     head: z.string().regex(/^[0-9a-f]{40}$/).optional() }),
@@ -279,6 +280,11 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
   });
   app.post("/api/services/:id/propose", async (req) =>
     control.services.propose(params(req).id!, p(Bodies.propose, req.body).commit));
+
+  // --- the autonomous lab ---------------------------------------------------------
+  app.get("/api/lab", async () => control.lab.view());
+  app.get("/api/lab/runs/:name", async (req) => control.lab.runEvents(params(req).name!));
+  app.post("/api/lab/power", async (req) => control.lab.request(p(Bodies.labPower, req.body).action));
 
   // --- agent requests -------------------------------------------------------------
   app.post("/api/workbenches/:wb/requests/:id/decision", async (req) =>
