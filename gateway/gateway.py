@@ -34,6 +34,12 @@ cache can serve stale content to a long-running process for several seconds.
 - ``http://workbench.internal/mcp`` is answered by the gateway itself: agents
   ask for access there (see agent_api.py).
 - Every decision is appended to ``/logs/egress.jsonl``.
+- The autonomous lab's gateway is the same addon, started with WB_LAB_ORG.
+  Then lab_guard.py replaces github_guard.py (a denylist that keeps the lab
+  private and inside its org), and there's no request API, because nobody
+  approves anything in the lab. With WB_USAGE_CEILING, model requests are
+  refused while the subscription is used past the lab's share
+  (usage_ceiling.py). Both are set when the container starts, never by policy.
 
 The workbench never sees real credentials. Secret sources are files mounted
 into this container (Podman secrets) or GitHub App installation tokens minted
@@ -61,7 +67,9 @@ from mitmproxy import ctx, http, tls
 
 import decoys
 import github_guard
+import lab_guard
 import leak_check
+from usage_ceiling import UsageCeiling, parse_limits
 from agent_api import AGENT_HOST, AgentApi
 
 log = logging.getLogger(__name__)
@@ -575,6 +583,13 @@ class Gateway:
         self.exit = os._exit  # replaced in tests
         self._node_repo: dict[str, str | None] = {}
         self.resolve_node = graphql_node_repo  # replaced in tests
+        # The lab (see the module docstring). A bad value stops the gateway
+        # from starting, so it can't fall back to running without them.
+        self.lab_org = os.environ.get("WB_LAB_ORG", "").strip().lower() or None
+        if self.lab_org is not None and not re.fullmatch(r"[a-z0-9-]+", self.lab_org):
+            raise ValueError(f"bad WB_LAB_ORG {self.lab_org!r}")
+        ceiling = os.environ.get("WB_USAGE_CEILING", "").strip()
+        self.ceiling = UsageCeiling(parse_limits(ceiling)) if ceiling else None
 
     # options -------------------------------------------------------------
 
@@ -792,6 +807,9 @@ class Gateway:
                 self.decoy_seen(flow, base, host)
                 return
 
+        if host == AGENT_HOST and self.lab_org:
+            deny(flow, 404, "there are no access requests in the lab: nobody approves anything")
+            return
         if host == AGENT_HOST:
             # Answered here in every mode, never forwarded.
             body = None if req.stream else req.get_content(strict=False)
@@ -836,7 +854,11 @@ class Gateway:
                                 "Repeated attempts lock this workbench")
                 self.strike("leak")
                 return
-            why = github_guard.check(req.method, host, req.path, req.headers, body)
+            if self.lab_org:
+                why = lab_guard.check(req.method, host, req.path, req.headers, body,
+                                      self.lab_org)
+            else:
+                why = github_guard.check(req.method, host, req.path, req.headers, body)
             if why:
                 self.record({**base, "action": "deny", "why": "github-write", "reason": why[:300]})
                 deny(flow, 403, why)
@@ -845,6 +867,15 @@ class Gateway:
         if body is not None and req.headers.get("content-encoding"):
             body = req.get_content(strict=False)
         model_api = any(s.model_api for s in bound)
+        if model_api and self.ceiling and req.method == "POST" \
+                and path_only.startswith("/v1/messages"):
+            why = self.ceiling.refusal()
+            if why:
+                self.record({**base, "action": "deny", "why": "usage-ceiling"})
+                deny(flow, 429, why)
+                return
+            if path_only == "/v1/messages":
+                flow.metadata["lab_usage"] = True  # its reply carries the reading
         if model_api:
             for h in ("authorization", "x-api-key"):
                 if h in req.headers and not any(
@@ -947,6 +978,9 @@ class Gateway:
 
     def responseheaders(self, flow: http.HTTPFlow) -> None:
         """Stream the model API's events instead of waiting for the whole reply."""
+        if flow.metadata.get("lab_usage") and self.ceiling and flow.response is not None \
+                and 200 <= flow.response.status_code < 300:
+            self.ceiling.observe(flow.response.headers)
         pair = flow.metadata.get("wb_secret")
         if not pair or not flow.metadata.get("wb_stream") or flow.response is None:
             return
