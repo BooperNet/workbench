@@ -241,6 +241,113 @@ class Labd(unittest.TestCase):
                 self.assertTrue(refusal.strip(), what)
 
 
+def ts(y, mo, d, h, mi=0):
+    from datetime import datetime, timezone
+    return datetime(y, mo, d, h, mi, tzinfo=timezone.utc).timestamp()
+
+
+# The week of 2026-12-10 (Thu) 00:00 CET to 2026-12-16 (Wed) 23:00 CET is 22:00Z-22:00Z.
+RESET = ts(2026, 12, 16, 22)
+PCFG = {**CFG, "timezone": "Europe/Oslo", "active": "Sun 23:00-Fri 23:00", "weekly_share": 0.75,
+        "ceiling": "five_hour=0.5,seven_day=0.95",
+        "night": {"hours": "23:00-07:00", "limits": "five_hour=1"}}
+
+
+def usage(t, used, reset=RESET):
+    from datetime import datetime, timezone
+    return {"event": "usage", "ts": datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "windows": {"five_hour": 0.1, "seven_day": used}, "resets": {"seven_day": reset}}
+
+
+class Pace(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.p = mock.patch.object(labd, "PACE", Path(self.d.name) / "pace.json")
+        self.p.start()
+
+    def tearDown(self):
+        self.p.stop()
+        self.d.cleanup()
+
+    def test_span(self):
+        span = labd.parse_span("Sun 23:00-Fri 23:00")
+        tz = labd.tz_of(PCFG)
+        self.assertTrue(labd.in_span(span, ts(2026, 12, 11, 12), tz))       # Fri 13:00
+        self.assertFalse(labd.in_span(span, ts(2026, 12, 12, 12), tz))      # Sat
+        self.assertFalse(labd.in_span(span, ts(2026, 12, 13, 21, 59), tz))  # Sun 22:59
+        self.assertTrue(labd.in_span(span, ts(2026, 12, 13, 22), tz))       # Sun 23:00
+        for bad in ("Sun 23:00", "Xyz 10:00-Fri 10:00", "Mon 25:00-Fri 10:00", "Mon 10:00-Mon 10:00"):
+            with self.assertRaises(labd.LabError, msg=bad):
+                labd.parse_span(bad)
+
+    def test_counts_only_close_readings_in_active_hours(self):
+        base = ts(2026, 12, 11, 10)
+        ev = [usage(base, 0.20), usage(base + 60, 0.21), usage(base + 120, 0.23),
+              usage(base + 3 * 3600, 0.30),            # a gap: maybe the user's use
+              usage(base + 3 * 3600 + 60, 0.31),
+              usage(ts(2026, 12, 12, 12), 0.40),        # Saturday: not the lab's hours
+              usage(ts(2026, 12, 12, 12, 1), 0.45)]
+        p = labd.pace(PCFG, base + 4 * 3600, ev)
+        self.assertAlmostEqual(p["used"], 0.04)
+        self.assertEqual(p["week_resets"], RESET)
+
+    def test_pace_line(self):
+        # The week starts Wed 23:00; by Fri 23:00 that's 48 of its 120 active hours.
+        p = labd.pace(PCFG, ts(2026, 12, 11, 22), [usage(ts(2026, 12, 10, 1), 0.1)])
+        total = labd.active_seconds(labd.parse_span(PCFG["active"]), labd.tz_of(PCFG), RESET - labd.WEEK, RESET)
+        self.assertAlmostEqual(p["allowed"], 0.75 * 48 * 3600 / total, places=3)
+        self.assertAlmostEqual(total, 120 * 3600)
+        self.assertEqual(labd.waiting_for(p), "off-hours")  # Fri 23:00: the weekend starts
+        p["active"] = True
+        self.assertIsNone(labd.waiting_for(p))
+        p["used"] = p["allowed"]
+        self.assertEqual(labd.waiting_for(p), "pace")
+
+    def test_off_hours_and_unknown_week(self):
+        p = labd.pace(PCFG, ts(2026, 12, 12, 12), [])
+        self.assertEqual(labd.waiting_for(p), "off-hours")
+        self.assertIsNone(p["allowed"])  # no reading yet: runs may start, to get one
+
+    def test_new_week_resets_the_tally(self):
+        base = ts(2026, 12, 15, 10)
+        labd.pace(PCFG, base + 120, [usage(base, 0.5), usage(base + 60, 0.6)])
+        p = labd.pace(PCFG, RESET + 3600, [])
+        self.assertEqual(p["used"], 0.0)
+        self.assertEqual(p["week_resets"], RESET + labd.WEEK)
+        nxt = RESET + 2 * 3600
+        p = labd.pace(PCFG, nxt + 61, [usage(nxt, 0.02, RESET + labd.WEEK), usage(nxt + 60, 0.03, RESET + labd.WEEK)])
+        self.assertAlmostEqual(p["used"], 0.01)
+
+    def test_readings_without_a_reset_time_are_kept(self):
+        base = ts(2026, 12, 11, 10)
+        old = [{k: v for k, v in usage(base + i * 60, 0.20 + i / 100).items() if k != "resets"} for i in range(3)]
+        labd.pace(PCFG, base + 200, old)
+        p = labd.pace(PCFG, base + 300, [usage(base + 240, 0.23)])
+        self.assertAlmostEqual(p["used"], 0.03)
+        self.assertEqual(p["week_resets"], RESET)
+
+    def test_night_ceiling(self):
+        self.assertEqual(labd.current_ceiling(PCFG, ts(2026, 12, 11, 12)), "five_hour=0.5,seven_day=0.95")
+        self.assertEqual(labd.current_ceiling(PCFG, ts(2026, 12, 11, 23)), "five_hour=1,seven_day=0.95")
+        self.assertEqual(labd.night_env(PCFG), "23:00-07:00,Europe/Oslo,five_hour=1")
+
+    def test_tick_waits_on_pace(self):
+        with mock.patch.object(labd, "STOPPED", Path(self.d.name) / "stopped"), \
+                mock.patch.object(labd, "config", return_value=PCFG), \
+                mock.patch.object(labd, "start_gateway"), mock.patch.object(labd, "harvest"), \
+                mock.patch.object(labd, "locked", return_value=False), \
+                mock.patch.object(labd, "recently_at_ceiling", return_value=False), \
+                mock.patch.object(labd, "running_runs", return_value=[]), \
+                mock.patch.object(labd, "start_run") as start:
+            for why, n in (("pace", 0), ("off-hours", 0), (None, 1)):
+                start.reset_mock()
+                with mock.patch.object(labd, "pace", return_value={"used": 0.3, "allowed": 0.2}), \
+                        mock.patch.object(labd, "waiting_for", return_value=why), \
+                        mock.patch.object(labd, "log"):
+                    labd.cmd_tick(None)
+                self.assertEqual(start.call_count, n, why)
+
+
 class Sync(unittest.TestCase):
     def test_run_summary(self):
         text = "\n".join([

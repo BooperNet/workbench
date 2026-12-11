@@ -27,6 +27,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 ETC = Path("/etc/lab")
 STATE = Path("/var/lib/lab")
@@ -170,6 +171,7 @@ def start_gateway(cfg: dict) -> None:
        "--pids-limit", "512", "--memory", "256m",
        "-p", f"127.0.0.1:{GW_PORT}:8080",
        "-e", f"WB_LAB_ORG={cfg['org']}", "-e", f"WB_USAGE_CEILING={cfg['ceiling']}",
+       *(["-e", f"WB_USAGE_NIGHT={night_env(cfg)}"] if cfg.get("night") else []),
        "--tmpfs", "/tmp:size=16m", "--tmpfs", "/run/gateway:size=1m,mode=0700,U",
        "-v", f"{STATE / 'gateway'}:/etc/gateway:ro,Z,U",
        "-v", f"{STATE / 'ca'}:/ca:Z,U", "-v", f"{STATE / 'logs'}:/logs:Z,U",
@@ -337,6 +339,162 @@ def start_run(cfg: dict) -> str:
     return name
 
 
+# --- schedule and pace ------------------------------------------------------------------
+#
+# Optional settings (all in local time, `timezone`, default UTC):
+#   "active": "Sun 23:00-Fri 23:00"   new runs start only inside this weekly span
+#   "weekly_share": 0.75              the lab's share of the weekly window, paced
+#                                     evenly over the active hours of the week
+#   "night": {"hours": "23:00-07:00", "limits": "five_hour=1"}
+#                                     other gateway limits at night
+#
+# The lab's own use is the rise in the weekly reading between model replies
+# that come close together, during its active hours. Readings further apart
+# than USAGE_GAP aren't counted: the user may have used Claude in between.
+
+PACE = STATE / "pace.json"
+USAGE_GAP = 600
+WEEK = 7 * 86400
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+def tz_of(cfg: dict) -> ZoneInfo:
+    return ZoneInfo(cfg.get("timezone", "UTC"))
+
+
+def night_env(cfg: dict) -> str:
+    n = cfg["night"]
+    return f"{n['hours']},{cfg.get('timezone', 'UTC')},{n['limits']}"
+
+
+def parse_span(text: str) -> tuple[int, int]:
+    """"Sun 23:00-Fri 23:00" -> (start, end) in minutes from Monday 00:00."""
+    def point(p: str) -> int:
+        day, _, hm = p.strip().partition(" ")
+        h, _, m = hm.partition(":")
+        d = WEEKDAYS.index(day.strip().lower()[:3])
+        h, m = int(h), int(m)
+        if not (0 <= h < 24 and 0 <= m < 60):
+            raise ValueError(p)
+        return d * 1440 + h * 60 + m
+    try:
+        a, b = text.split("-")
+        start, end = point(a), point(b)
+    except ValueError as e:
+        raise LabError(f"bad active span {text!r}; want like 'Sun 23:00-Fri 23:00'") from e
+    if start == end:
+        raise LabError("the active span is empty")
+    return start, end
+
+
+def in_span(span: tuple[int, int] | None, ts: float, tz: ZoneInfo) -> bool:
+    if span is None:
+        return True
+    t = datetime.fromtimestamp(ts, tz)
+    m = t.weekday() * 1440 + t.hour * 60 + t.minute
+    start, end = span
+    return start <= m < end if start < end else (m >= start or m < end)
+
+
+def active_seconds(span: tuple[int, int] | None, tz: ZoneInfo, a: float, b: float) -> float:
+    if b <= a:
+        return 0.0
+    if span is None:
+        return b - a
+    step, n, t = 60.0, 0, a
+    while t < b:
+        n += in_span(span, t, tz)
+        t += step
+    return n * step
+
+
+def night_active(cfg: dict, ts: float) -> bool:
+    n = cfg.get("night")
+    if not n:
+        return False
+    h1, h2 = n["hours"].split("-")
+    start = int(h1[:2]) * 60 + int(h1[3:])
+    end = int(h2[:2]) * 60 + int(h2[3:])
+    t = datetime.fromtimestamp(ts, tz_of(cfg))
+    m = t.hour * 60 + t.minute
+    return start <= m < end if start < end else (m >= start or m < end)
+
+
+def current_ceiling(cfg: dict, ts: float) -> str:
+    """The gateway's limits at `ts`, as a ceiling string."""
+    limits = dict(p.split("=") for p in cfg["ceiling"].replace(" ", "").split(","))
+    if night_active(cfg, ts):
+        limits.update(p.split("=") for p in cfg["night"]["limits"].replace(" ", "").split(","))
+    return ",".join(f"{k}={v}" for k, v in limits.items())
+
+
+def update_pace(cfg: dict, events: list[dict], now: float) -> dict:
+    """Add the lab's use from new usage events to the week's tally."""
+    try:
+        st = json.loads(PACE.read_text())
+    except (OSError, ValueError):
+        st = {}
+    span = parse_span(cfg["active"]) if cfg.get("active") else None
+    tz = tz_of(cfg)
+    for e in events:
+        if e.get("event") != "usage" or str(e.get("ts", "")) <= st.get("seen", ""):
+            continue
+        ts = parse_ts(e.get("ts"))
+        used = (e.get("windows") or {}).get("seven_day")
+        reset = (e.get("resets") or {}).get("seven_day")
+        if ts is None or not isinstance(used, (int, float)):
+            continue
+        if isinstance(reset, (int, float)):
+            if not st.get("week_reset"):
+                st["week_reset"] = reset  # the first reading that says when: keep the tally
+            elif abs(reset - st["week_reset"]) > 3600:
+                st.update(week_reset=reset, lab_used=0.0, last=None)
+        last = st.get("last")
+        if last and 0 <= ts - last["ts"] <= USAGE_GAP and used > last["used"] \
+                and in_span(span, ts, tz):
+            st["lab_used"] = round(st.get("lab_used", 0.0) + used - last["used"], 4)
+        st["last"] = {"ts": ts, "used": used}
+        st["seen"] = e["ts"]
+    reset = st.get("week_reset")
+    if reset and now >= reset:  # a new week, before any reading from it
+        while now >= st["week_reset"]:
+            st["week_reset"] += WEEK
+        st.update(lab_used=0.0, last=None)
+    PACE.write_text(json.dumps(st))
+    return st
+
+
+def pace(cfg: dict, now: float, events: list[dict] | None = None) -> dict | None:
+    """Where the lab stands against its weekly share, or None if it has none."""
+    share = cfg.get("weekly_share")
+    span = parse_span(cfg["active"]) if cfg.get("active") else None
+    if not share and span is None:
+        return None
+    tz = tz_of(cfg)
+    st = update_pace(cfg, tail_log(4000) if events is None else events, now)
+    out: dict = {"active": in_span(span, now, tz), "share": share,
+                 "used": st.get("lab_used", 0.0), "allowed": None,
+                 "week_resets": st.get("week_reset")}
+    reset = st.get("week_reset")
+    if share and reset:
+        start = reset - WEEK
+        total = active_seconds(span, tz, start, reset)
+        done = active_seconds(span, tz, start, min(now, reset))
+        out["allowed"] = round(share * done / total, 4) if total else share
+    return out
+
+
+def waiting_for(p: dict | None) -> str | None:
+    """Why new runs wait on the schedule: 'off-hours', 'pace' or None."""
+    if not p:
+        return None
+    if not p["active"]:
+        return "off-hours"
+    if p["allowed"] is not None and p["used"] >= p["allowed"]:
+        return "pace"
+    return None
+
+
 # --- commands -------------------------------------------------------------------------
 
 def cmd_tick(_: argparse.Namespace) -> None:
@@ -350,6 +508,13 @@ def cmd_tick(_: argparse.Namespace) -> None:
         return
     if recently_at_ceiling(ceiling_backoff(cfg)):
         log("at the usage ceiling; no new run")
+        return
+    p = pace(cfg, time.time())
+    why = waiting_for(p)
+    if why == "off-hours":
+        return
+    if why == "pace":
+        log(f"ahead of the weekly pace ({p['used']:.0%} used, {p['allowed']:.0%} allowed so far); no new run")
         return
     if len(running_runs()) >= int(cfg["max_runs"]):
         return
@@ -502,6 +667,7 @@ def cmd_export(_: argparse.Namespace) -> None:
     `bin/lab sync` on the Mac; nothing in the lab can call this."""
     cfg = config()
     log = tail_log(4000)
+    pc = pace(cfg, time.time(), log)
     usage = next((e for e in reversed(log) if e.get("event") == "usage"), None)
     walls = [{k: e.get(k) for k in ("ts", "host", "path", "why", "reason", "method")}
              for e in log if e.get("action") == "deny"][-50:]
@@ -533,7 +699,8 @@ def cmd_export(_: argparse.Namespace) -> None:
         "gateway": "running" if gateway_running() else "down",
         "locked": locked(),
         "at_ceiling_recently": recently_at_ceiling(ceiling_backoff(cfg)),
-        "ceiling": cfg["ceiling"], "max_runs": cfg["max_runs"],
+        "ceiling": current_ceiling(cfg, time.time()), "night": night_active(cfg, time.time()),
+        "max_runs": cfg["max_runs"], "pace": pc, "waiting": waiting_for(pc),
         "usage": usage and {"ts": usage.get("ts"), "readable": usage.get("readable"),
                             "windows": usage.get("windows")},
         "runs": runs, "walls": walls, "services": services,

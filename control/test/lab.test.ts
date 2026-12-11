@@ -52,6 +52,19 @@ describe("lab view", () => {
     expect(setup(status({ locked: true, stopped: true })).lab.view().state).toBe("locked");
     expect(setup(status({ stopped: true })).lab.view().state).toBe("stopped");
     expect(setup(status({ at_ceiling_recently: true })).lab.view().state).toBe("ceiling");
+    expect(setup(status({ at_ceiling_recently: true, waiting: "pace" })).lab.view().state).toBe("ceiling");
+    expect(setup(status({ waiting: "off-hours" })).lab.view().state).toBe("off-hours");
+    expect(setup(status({ waiting: "pace" })).lab.view().state).toBe("pace");
+  });
+
+  it("reads the pace and the night limit", () => {
+    const v = setup(status({ night: true, ceiling: "five_hour=1,seven_day=0.95",
+      pace: { active: true, share: 0.75, used: 0.1, allowed: 0.3, week_resets: 1797458400 } })).lab.view();
+    expect(v.night).toBe(true);
+    expect(v.ceiling).toEqual({ five_hour: 1, seven_day: 0.95 });
+    expect(v.pace).toEqual({ active: true, share: 0.75, used: 0.1, allowed: 0.3, weekResets: "2026-12-16T22:00:00.000Z" });
+    expect(setup(status({ pace: null })).lab.view().pace).toBeUndefined();
+    expect(setup(status({ pace: { used: "x" } })).lab.view().pace).toBeUndefined();
   });
 
   it("warns when the sync stopped", () => {

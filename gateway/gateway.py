@@ -69,7 +69,7 @@ import decoys
 import github_guard
 import lab_guard
 import leak_check
-from usage_ceiling import UsageCeiling, parse_limits
+from usage_ceiling import Night, UsageCeiling, parse_limits
 from agent_api import AGENT_HOST, AgentApi
 
 log = logging.getLogger(__name__)
@@ -602,7 +602,9 @@ class Gateway:
         if self.lab_org is not None and not re.fullmatch(r"[A-Za-z0-9-]+", self.lab_org):
             raise ValueError(f"bad WB_LAB_ORG {self.lab_org!r}")
         ceiling = os.environ.get("WB_USAGE_CEILING", "").strip()
-        self.ceiling = UsageCeiling(parse_limits(ceiling)) if ceiling else None
+        night = os.environ.get("WB_USAGE_NIGHT", "").strip()
+        self.ceiling = UsageCeiling(parse_limits(ceiling), night=Night(night) if night else None) \
+            if ceiling else None
         self._usage_logged = 0.0
 
     # options -------------------------------------------------------------
@@ -1005,7 +1007,9 @@ class Gateway:
                 st = self.ceiling.status()
                 self.record({"event": "usage",
                              "readable": st["unreadable_since"] is None,
-                             "windows": {k: w["used"] for k, w in st["windows"].items()}})
+                             "windows": {k: w["used"] for k, w in st["windows"].items()},
+                             "resets": {k: w["resets_at"] for k, w in st["windows"].items()},
+                             "limits": st["limits"], "night": st["night"]})
         pair = flow.metadata.get("wb_secret")
         if not pair or not flow.metadata.get("wb_stream") or flow.response is None:
             return

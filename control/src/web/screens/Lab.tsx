@@ -15,11 +15,16 @@ import { EventRow } from "./RunDetail";
 const STATE: Record<LabView["state"], [Tone, string]> = {
   running: ["ok", "Running"],
   ceiling: ["warn", "Paused at its usage share"],
+  pace: ["info", "Waiting: ahead of its weekly pace"],
+  "off-hours": ["neutral", "Off hours: no new runs"],
   stopped: ["neutral", "Stopped"],
   locked: ["danger", "Locked by the kill switch"],
   "vm-down": ["danger", "VM not running"],
   unknown: ["neutral", "Unknown"],
 };
+
+const dayTime = (iso: string) =>
+  new Date(iso).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 
 const pct = (v?: number) => (v === undefined ? "–" : `${Math.round(v * 100)}%`);
 
@@ -193,11 +198,21 @@ export function Lab() {
 function Usage({ v }: { v: LabView }) {
   const c = v.ceiling!;
   const rows: [string, number | undefined, number][] = [
-    ["5-hour window", v.usage?.five_hour, c.five_hour],
+    [v.night ? "5-hour window (night limit)" : "5-hour window", v.usage?.five_hour, c.five_hour],
     ["Weekly window", v.usage?.seven_day, c.seven_day],
   ];
+  const p = v.pace;
   return (
     <div className="lab-usage">
+      {p?.share !== undefined && (
+        <div className="small">
+          <div className="row between"><span>The lab's week</span>
+            <span className="muted">{pct(p.used)} used · {p.allowed === undefined ? "pace unknown until a reading" : `${pct(p.allowed)} allowed by now`} · {pct(p.share)} by the reset</span></div>
+          <Meter label={`The lab has used ${pct(p.used)} of the weekly window; its pace allows ${pct(p.allowed)} by now, and ${pct(p.share)} by the reset`}
+            segments={[{ pct: Math.min(p.used, p.share) / p.share * 100, tone: p.allowed !== undefined && p.used >= p.allowed ? "warn" : "info", label: `${pct(p.used)} used` },
+              { pct: Math.max(0, (p.allowed ?? 0) - p.used) / p.share * 100, tone: "neutral", label: "allowed by now", striped: true }]} />
+        </div>
+      )}
       {rows.map(([name, used, limit]) => (
         <div key={name} className="small">
           <div className="row between"><span>{name}</span>
@@ -207,6 +222,7 @@ function Usage({ v }: { v: LabView }) {
               { pct: Math.max(0, limit - (used ?? 0)) * 100, tone: "neutral", label: "left for the lab", striped: true }]} />
         </div>
       ))}
+      {p && <p className="fine">{p.active ? "Inside its active hours." : "Outside its active hours: running runs finish, new ones wait."}{p.weekResets ? ` The week resets ${dayTime(p.weekResets)}.` : ""}</p>}
       {v.usage?.ts && <p className="fine">Usage as of {relTime(v.usage.ts)}, from the gateway's last model reply.{v.usage.readable ? "" : " It couldn't be read, so the lab's model requests are refused."}</p>}
     </div>
   );

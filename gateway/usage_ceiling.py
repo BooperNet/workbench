@@ -16,24 +16,29 @@ Over the ceiling, requests are refused until the window resets.
 
 The gateway turns it on when it starts (WB_USAGE_CEILING, for example
 ``five_hour=0.4,seven_day=0.5``). Nothing in the policy can change it.
+WB_USAGE_NIGHT optionally sets other limits for some hours of local time,
+for example ``23:00-07:00,Europe/Oslo,five_hour=1``: the lab may use more
+while the user sleeps.
 """
 
 from __future__ import annotations
 
 import math
+import re
 import threading
 import time
+from datetime import datetime
 from typing import Callable, Mapping
+from zoneinfo import ZoneInfo
 
 WINDOWS = {"five_hour": "5h", "seven_day": "7d"}
 HEADER = "anthropic-ratelimit-unified-{}-{}"
 UNREADABLE_RETRY = 600.0
 
 
-def parse_limits(text: str) -> dict[str, float]:
-    """``five_hour=0.4,seven_day=0.5`` -> {"five_hour": 0.4, ...}. Both needed."""
+def _limit_entries(parts: list[str]) -> dict[str, float]:
     limits: dict[str, float] = {}
-    for part in text.split(","):
+    for part in parts:
         name, sep, value = part.strip().partition("=")
         if not sep or name not in WINDOWS or name in limits:
             raise ValueError(f"bad usage ceiling entry {part!r}")
@@ -41,9 +46,43 @@ def parse_limits(text: str) -> dict[str, float]:
         if not math.isfinite(v) or not 0 < v <= 1:
             raise ValueError(f"usage ceiling for {name} must be in (0, 1]")
         limits[name] = v
+    return limits
+
+
+def parse_limits(text: str) -> dict[str, float]:
+    """``five_hour=0.4,seven_day=0.5`` -> {"five_hour": 0.4, ...}. Both needed."""
+    limits = _limit_entries(text.split(","))
     if set(limits) != set(WINDOWS):
         raise ValueError(f"the usage ceiling needs {', '.join(WINDOWS)}")
     return limits
+
+
+class Night:
+    """Hours of local time with other limits: ``23:00-07:00,Europe/Oslo,five_hour=1``.
+
+    The hours may wrap past midnight. Windows not named keep the day's limit.
+    """
+
+    def __init__(self, text: str):
+        parts = [p.strip() for p in text.split(",")]
+        if len(parts) < 3:
+            raise ValueError(f"bad night setting {text!r}: want HH:MM-HH:MM,Zone,window=limit")
+        m = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)", parts[0])
+        if not m:
+            raise ValueError(f"bad night hours {parts[0]!r}")
+        h1, m1, h2, m2 = map(int, m.groups())
+        self.start, self.end = h1 * 60 + m1, h2 * 60 + m2
+        if self.start == self.end:
+            raise ValueError("night hours must not be empty")
+        self.tz = ZoneInfo(parts[1])
+        self.limits = _limit_entries(parts[2:])
+
+    def active(self, ts: float) -> bool:
+        t = datetime.fromtimestamp(ts, self.tz)
+        m = t.hour * 60 + t.minute
+        if self.start < self.end:
+            return self.start <= m < self.end
+        return m >= self.start or m < self.end
 
 
 def read_headers(headers: Mapping[str, str]) -> dict[str, tuple[float, float]] | None:
@@ -63,8 +102,10 @@ def read_headers(headers: Mapping[str, str]) -> dict[str, tuple[float, float]] |
 
 
 class UsageCeiling:
-    def __init__(self, limits: dict[str, float], clock: Callable[[], float] = time.time):
+    def __init__(self, limits: dict[str, float], clock: Callable[[], float] = time.time,
+                 night: Night | None = None):
         self.limits = limits
+        self.night = night
         self.clock = clock
         self.reading: dict[str, tuple[float, float]] | None = None
         self.read_at: float | None = None
@@ -82,9 +123,15 @@ class UsageCeiling:
                 return
             self.reading, self.read_at, self.unreadable_since = reading, self.clock(), None
 
+    def limits_at(self, now: float) -> dict[str, float]:
+        if self.night and self.night.active(now):
+            return {**self.limits, **self.night.limits}
+        return self.limits
+
     def refusal(self) -> str | None:
         """Why a model request must wait now, or None to send it."""
         now = self.clock()
+        limits = self.limits_at(now)
         with self._lock:
             if self.unreadable_since is not None:
                 if now - self._last_try >= UNREADABLE_RETRY:
@@ -95,17 +142,20 @@ class UsageCeiling:
             if self.reading is None:
                 return None
             for name, (used, reset) in self.reading.items():
-                if used >= self.limits[name] and reset > now:
+                if used >= limits[name] and reset > now:
                     wait = max(1, int(reset - now))
                     return (f"the lab's share of the subscription is used up: the "
                             f"{name.replace('_', '-')} window is at {used:.0%} of its limit, "
-                            f"and the lab stops at {self.limits[name]:.0%}. It resets in "
+                            f"and the lab stops at {limits[name]:.0%}. It resets in "
                             f"about {wait // 60} minutes")
             return None
 
     def status(self) -> dict:
         with self._lock:
-            return {"limits": self.limits, "read_at": self.read_at,
+            now = self.clock()
+            return {"limits": self.limits_at(now),
+                    "night": bool(self.night and self.night.active(now)),
+                    "read_at": self.read_at,
                     "unreadable_since": self.unreadable_since,
                     "windows": {k: {"used": u, "resets_at": r}
                                 for k, (u, r) in (self.reading or {}).items()}}
