@@ -53,6 +53,12 @@ fi
 for f in /etc/subuid /etc/subgid; do
   grep -q "^$LAB_USER:" "$f" || echo "$LAB_USER:$SUBID_START:$SUBID_COUNT" >>"$f"
 done
+# For root's containers with --userns=auto (the gateway), above lab's range.
+id containers >/dev/null 2>&1 || useradd -r -M -s /sbin/nologin \
+  -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 containers
+for f in /etc/subuid /etc/subgid; do
+  grep -q "^containers:" "$f" || echo "containers:1200000000:1000000" >>"$f"
+done
 # No sudo, no admin groups, and other users' homes closed to it.
 gpasswd -d "$LAB_USER" wheel >/dev/null 2>&1 || true
 rm -f "/etc/sudoers.d/$LAB_USER"
@@ -72,7 +78,9 @@ table inet labwall {
     type filter hook output priority filter; policy accept;
     meta skuid != $lab_uid accept
     ct state established,related accept
-    oifname "lo" ip daddr 127.0.0.1 tcp dport $GATEWAY_PORT accept
+    # By the original destination: root's Podman forwards the port to the
+    # gateway container before this chain sees the packet.
+    ct original ip daddr 127.0.0.1 ct original proto-dst $GATEWAY_PORT meta l4proto tcp accept
     counter reject with icmpx admin-prohibited
   }
 }
@@ -96,5 +104,38 @@ After=nftables.service
 EOF
 systemctl daemon-reload
 loginctl enable-linger "$LAB_USER"
+
+# --- lab's Podman ---------------------------------------------------------------
+# Every rootless container gets the VM's 127.0.0.1:3128 (the gateway) at its
+# own 127.0.0.1:3128, so one proxy address works in runs, deployed services
+# and image builds. Root's containers use netavark, which ignores this.
+mkdir -p /etc/containers/containers.conf.d
+cat >/etc/containers/containers.conf.d/50-lab.conf <<EOF
+[network]
+default_rootless_network_cmd = "pasta"
+pasta_options = ["-T", "$GATEWAY_PORT"]
+EOF
+# lab's Podman service pulls images through the gateway (registries are on
+# its allowlist; it passes them through without decrypting).
+mkdir -p "/etc/systemd/user/podman.service.d"
+cat >/etc/systemd/user/podman.service.d/50-lab-proxy.conf <<EOF
+[Service]
+Environment=HTTPS_PROXY=http://127.0.0.1:$GATEWAY_PORT HTTP_PROXY=http://127.0.0.1:$GATEWAY_PORT
+Environment=NO_PROXY=localhost,127.0.0.1
+EOF
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [ -S "/run/user/$lab_uid/bus" ] && break
+  sleep 1
+done
+runuser -u "$LAB_USER" -- env XDG_RUNTIME_DIR="/run/user/$lab_uid" \
+  DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$lab_uid/bus" \
+  sh -c 'systemctl --user daemon-reload && systemctl --user enable --now podman.socket' >/dev/null
+
+# Root-owned state for the gateway and runs (labd.py).
+install -d -m 0755 /etc/lab /usr/local/lib/lab
+install -d -m 0700 /var/lib/lab /var/lib/lab/ca /var/lib/lab/logs /var/lib/lab/runs
+install -d -m 0755 /var/lib/lab/public
+# A new lab starts stopped: `bin/lab start` is the only way to switch it on.
+[ -e /etc/lab/config.json ] || touch /etc/lab/stopped
 
 echo "provisioned: lab uid $lab_uid, gateway port $GATEWAY_PORT, DNS $upstream"

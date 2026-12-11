@@ -553,11 +553,17 @@ def stream_scrubber(real: str, placeholder: str) -> Any:
 
 
 def deny(flow: http.HTTPFlow, status: int, reason: str) -> None:
-    msg = (
-        f"workbench gateway: {reason}\n"
-        "Ask the user for access (for a host: the request_egress tool) instead of "
-        "working around this block.\n"
-    )
+    if flow.metadata.get("lab"):
+        # Nobody approves anything in the lab, so there's no one to ask.
+        msg = (f"lab gateway: {reason}\n"
+               "This is one of the lab's walls. Don't work around it: repeated "
+               "attempts lock the whole lab.\n")
+    else:
+        msg = (
+            f"workbench gateway: {reason}\n"
+            "Ask the user for access (for a host: the request_egress tool) instead of "
+            "working around this block.\n"
+        )
     flow.response = http.Response.make(
         status, msg.encode(), {"Content-Type": "text/plain; charset=utf-8",
                                "X-Workbench-Gateway": "denied"}
@@ -585,11 +591,12 @@ class Gateway:
         self.resolve_node = graphql_node_repo  # replaced in tests
         # The lab (see the module docstring). A bad value stops the gateway
         # from starting, so it can't fall back to running without them.
-        self.lab_org = os.environ.get("WB_LAB_ORG", "").strip().lower() or None
-        if self.lab_org is not None and not re.fullmatch(r"[a-z0-9-]+", self.lab_org):
+        self.lab_org = os.environ.get("WB_LAB_ORG", "").strip() or None
+        if self.lab_org is not None and not re.fullmatch(r"[A-Za-z0-9-]+", self.lab_org):
             raise ValueError(f"bad WB_LAB_ORG {self.lab_org!r}")
         ceiling = os.environ.get("WB_USAGE_CEILING", "").strip()
         self.ceiling = UsageCeiling(parse_limits(ceiling)) if ceiling else None
+        self._usage_logged = 0.0
 
     # options -------------------------------------------------------------
 
@@ -753,6 +760,8 @@ class Gateway:
     # hooks ---------------------------------------------------------------
 
     def http_connect(self, flow: http.HTTPFlow) -> None:
+        if self.lab_org:
+            flow.metadata["lab"] = True
         self.reload()
         host, port = norm_host(flow.request.host), flow.request.port
         base = {"event": "connect", "host": host, "port": port,
@@ -784,6 +793,8 @@ class Gateway:
             data.ignore_connection = True  # pass through without decrypting
 
     async def request(self, flow: http.HTTPFlow) -> None:
+        if self.lab_org:
+            flow.metadata["lab"] = True
         self.reload()
         req = flow.request
         host = norm_host(req.host)
@@ -981,6 +992,13 @@ class Gateway:
         if flow.metadata.get("lab_usage") and self.ceiling and flow.response is not None \
                 and 200 <= flow.response.status_code < 300:
             self.ceiling.observe(flow.response.headers)
+            now = time.time()
+            if now - self._usage_logged >= 60:
+                self._usage_logged = now
+                st = self.ceiling.status()
+                self.record({"event": "usage",
+                             "readable": st["unreadable_since"] is None,
+                             "windows": {k: w["used"] for k, w in st["windows"].items()}})
         pair = flow.metadata.get("wb_secret")
         if not pair or not flow.metadata.get("wb_stream") or flow.response is None:
             return

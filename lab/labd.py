@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+"""labd: runs the autonomous lab inside its VM (autonomous lab plan, step 4).
+
+Root runs this, never the `lab` user: from the lab-tick timer every few
+minutes, and from `bin/lab` on the Mac through `limactl shell`. It owns:
+
+  /etc/lab/config.json   org, App IDs, limits (written by `bin/lab deploy`)
+  /etc/lab/charter.md    the user's charter        (`bin/lab charter`)
+  /etc/lab/note.md       the user's current note   (`bin/lab note`)
+  /etc/lab/stopped       exists while the lab is stopped (`bin/lab stop`)
+  /var/lib/lab/          the gateway's CA and log, and finished runs' logs
+  root Podman            the gateway container `lab-gw` and its secrets
+                         lab_github_app_key and lab_claude_token
+
+Agents get only the `lab` user's rootless Podman. Each run is one container
+there (`lab-run-<id>`), with the gateway as its only way out.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pwd
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ETC = Path("/etc/lab")
+STATE = Path("/var/lib/lab")
+PUBLIC_CA = Path("/usr/local/share/lab/gateway-ca.pem")  # readable by lab's runs
+SRC = Path("/usr/local/lib/lab/src")  # this repo's lab/, gateway/ and image/
+STOPPED = ETC / "stopped"
+GW = "lab-gw"
+GW_IMAGE = "localhost/lab-gateway:latest"
+BASE_IMAGE = "localhost/lab-workbench-base:latest"
+RUN_IMAGE = "localhost/lab-workbench:latest"
+GW_PORT = 3128
+LAB_USER = "lab"
+RUN_LABEL = "dev.boopernet.lab.run"
+SECRET_APP_KEY = "lab_github_app_key"
+SECRET_CLAUDE = "lab_claude_token"
+GITHUB_PH = "wb-placeholder-github"
+CLAUDE_PH = "wb-placeholder-claude_code"
+INGRESS_PORT = 8480
+
+ALLOW = [
+    # Claude Code
+    "api.anthropic.com", "statsig.anthropic.com", "claude.ai", "platform.claude.com",
+    # GitHub (the API and git are decrypted and checked by lab_guard)
+    "github.com", "api.github.com", "uploads.github.com", "codeload.github.com",
+    "objects.githubusercontent.com", "raw.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    # packages
+    "registry.npmjs.org", "pypi.org", "files.pythonhosted.org",
+    "proxy.golang.org", "sum.golang.org", "crates.io", "static.crates.io", "index.crates.io",
+    # container images
+    "registry-1.docker.io", "auth.docker.io", "production.cloudflare.docker.com",
+    "ghcr.io", "pkg-containers.githubusercontent.com", "quay.io", "*.quay.io",
+    # Debian and Alpine packages inside images
+    "deb.debian.org", "dl-cdn.alpinelinux.org",
+]
+
+
+class LabError(Exception):
+    pass
+
+
+def sh(*args: str, check: bool = True, capture: bool = True, input: str | None = None,
+       timeout: float | None = 3600) -> subprocess.CompletedProcess:
+    return subprocess.run(list(args), check=check, text=True, capture_output=capture,
+                          input=input, timeout=timeout)
+
+
+def lab_uid() -> int:
+    return pwd.getpwnam(LAB_USER).pw_uid
+
+
+def as_lab(*args: str, **kw) -> subprocess.CompletedProcess:
+    uid = lab_uid()
+    return sh("runuser", "-u", LAB_USER, "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}",
+              f"HOME=/home/{LAB_USER}", *args, **kw)
+
+
+def config() -> dict:
+    try:
+        return json.loads((ETC / "config.json").read_text())
+    except OSError as e:
+        raise LabError("no /etc/lab/config.json; run `bin/lab deploy`") from e
+
+
+def now_id() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+
+
+def log(msg: str) -> None:
+    print(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} {msg}", flush=True)
+
+
+# --- images ------------------------------------------------------------------------
+
+def cmd_build(_: argparse.Namespace) -> None:
+    """Build the gateway and run images from SRC, as root (root has egress),
+    and hand the run image to the lab user's storage."""
+    sh("podman", "build", "-q", "-t", GW_IMAGE, str(SRC / "gateway"), capture=False)
+    sh("podman", "build", "-q", "-t", BASE_IMAGE, str(SRC / "image"), capture=False)
+    sh("podman", "build", "-q", "-t", RUN_IMAGE, "--build-arg", f"BASE={BASE_IMAGE}",
+       "-f", str(SRC / "lab" / "Containerfile"), str(SRC / "lab"), capture=False)
+    save = subprocess.Popen(["podman", "save", RUN_IMAGE], stdout=subprocess.PIPE)
+    uid = lab_uid()
+    subprocess.run(["runuser", "-u", LAB_USER, "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}",
+                    "podman", "load", "-q"], stdin=save.stdout, check=True)
+    save.wait()
+    if save.returncode:
+        raise LabError("podman save failed")
+    log("images built")
+
+
+# --- the gateway --------------------------------------------------------------------
+
+def policy(cfg: dict) -> dict:
+    return {
+        "workbench": "lab",
+        "mode": "enforce",
+        "allow": ALLOW,
+        "secrets": [
+            {"name": "github", "placeholder": GITHUB_PH,
+             "hosts": ["github.com", "api.github.com", "uploads.github.com"],
+             "source": {"type": "github_app", "app_id": cfg["app_id"],
+                        "installation_id": cfg["installation_id"],
+                        "key_path": "/run/secrets/github_app_key",
+                        "groups": [{"repositories": [], "permissions": cfg["permissions"]}]}},
+            {"name": "claude_code", "placeholder": CLAUDE_PH, "hosts": ["api.anthropic.com"],
+             "model_api": True, "source": {"type": "file", "path": "/run/secrets/claude_token"}},
+        ],
+    }
+
+
+def gateway_running() -> bool:
+    r = sh("podman", "inspect", GW, "--format", "{{.State.Running}}", check=False)
+    return r.returncode == 0 and r.stdout.strip() == "true"
+
+
+def start_gateway(cfg: dict) -> None:
+    (STATE / "gateway").mkdir(mode=0o700, exist_ok=True)
+    pol = STATE / "gateway" / "policy.json"
+    pol.write_text(json.dumps(policy(cfg), indent=1))
+    pol.chmod(0o644)  # read by the gateway's unprivileged user; holds no secrets
+    for s in (SECRET_APP_KEY, SECRET_CLAUDE):
+        if sh("podman", "secret", "exists", s, check=False).returncode != 0:
+            raise LabError(f"the Podman secret {s} is missing; run `bin/lab secrets`")
+    if gateway_running():
+        return
+    sh("podman", "rm", "-f", GW, check=False)
+    sh("podman", "run", "-d", "--name", GW, "--restart", "always",
+       # Its own user namespace: its users map to IDs nobody in the VM has
+       # (not `lab`). U gives it its volumes; Z labels them for SELinux.
+       "--userns", "auto",
+       "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+       "--pids-limit", "512", "--memory", "256m",
+       "-p", f"127.0.0.1:{GW_PORT}:8080",
+       "-e", f"WB_LAB_ORG={cfg['org']}", "-e", f"WB_USAGE_CEILING={cfg['ceiling']}",
+       "--tmpfs", "/tmp:size=16m", "--tmpfs", "/run/gateway:size=1m,mode=0700,U",
+       "-v", f"{STATE / 'gateway'}:/etc/gateway:ro,Z,U",
+       "-v", f"{STATE / 'ca'}:/ca:Z,U", "-v", f"{STATE / 'logs'}:/logs:Z,U",
+       "--secret", f"{SECRET_APP_KEY},target=github_app_key,uid=1000,mode=0400",
+       "--secret", f"{SECRET_CLAUDE},target=claude_token,uid=1000,mode=0400",
+       GW_IMAGE)
+    ca = STATE / "ca" / "mitmproxy-ca-cert.pem"
+    for _ in range(60):
+        if ca.exists() and ca.stat().st_size > 0 and gateway_listening():
+            break
+        time.sleep(0.5)
+    else:
+        raise LabError(f"the gateway didn't start; see `podman logs {GW}` in the VM")
+    # The runs trust the gateway's CA (the public part only).
+    PUBLIC_CA.parent.mkdir(mode=0o755, exist_ok=True)
+    PUBLIC_CA.write_bytes(ca.read_bytes())
+    PUBLIC_CA.chmod(0o644)
+    log("gateway started")
+
+
+def gateway_listening() -> bool:
+    import socket
+    try:
+        socket.create_connection(("127.0.0.1", GW_PORT), 1).close()
+        return True
+    except OSError:
+        return False
+
+
+def locked() -> bool:
+    return (STATE / "logs" / "lockdown.json").exists()
+
+
+def recently_at_ceiling(minutes: float) -> bool:
+    """Whether the gateway refused a model request for the ceiling lately."""
+    path = STATE / "logs" / "egress.jsonl"
+    try:
+        with path.open("rb") as f:
+            f.seek(max(0, path.stat().st_size - 256 * 1024))
+            lines = f.read().decode(errors="replace").splitlines()[1:]
+    except OSError:
+        return False
+    cutoff = time.time() - minutes * 60
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        t = e.get("ts") or e.get("time")
+        ts = parse_ts(t)
+        if ts is not None and ts < cutoff:
+            return False
+        if e.get("why") == "usage-ceiling":
+            return True
+    return False
+
+
+def parse_ts(t: object) -> float | None:
+    if isinstance(t, (int, float)):
+        return float(t)
+    if isinstance(t, str):
+        try:
+            return datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+# --- runs -------------------------------------------------------------------------
+
+def running_runs() -> list[str]:
+    r = as_lab("podman", "ps", "--filter", f"label={RUN_LABEL}", "--format", "{{.Names}}",
+               check=False)
+    return [n for n in r.stdout.split() if n]
+
+
+def harvest() -> None:
+    """Save finished runs' output where agents can't change it, then remove them."""
+    r = as_lab("podman", "ps", "-a", "--filter", f"label={RUN_LABEL}",
+               "--filter", "status=exited", "--format", "{{.Names}}", check=False)
+    for name in r.stdout.split():
+        out = as_lab("podman", "logs", name, check=False)
+        path = STATE / "runs" / f"{name}.jsonl"
+        path.write_text(out.stdout + out.stderr)
+        path.chmod(0o600)
+        as_lab("podman", "rm", "-f", name, check=False)
+        log(f"collected {name}")
+
+
+def prompt(cfg: dict) -> str:
+    base = (SRC / "lab" / "run-prompt.md").read_text()
+    charter = (ETC / "charter.md").read_text() if (ETC / "charter.md").exists() else \
+        "(No charter yet. Do nothing but say so.)"
+    note = (ETC / "note.md").read_text().strip() if (ETC / "note.md").exists() else ""
+    return (base.replace("{org}", cfg["org"])
+                .replace("{trusted}", ", ".join(cfg.get("trusted", [])))
+                .replace("{timeout}", str(cfg["run_timeout_minutes"]))
+                .replace("{max_runs}", str(cfg["max_runs"]))
+                .replace("{ingress}", str(INGRESS_PORT))
+            + "\n\n# The charter\n\n" + charter.strip()
+            + ("\n\n# The user's current note\n\n" + note if note else ""))
+
+
+def run_args(cfg: dict, name: str, interactive: bool = False, probe: bool = False) -> list[str]:
+    uid = lab_uid()
+    proxy = f"http://127.0.0.1:{GW_PORT}"
+    env = {
+        "WORKBENCH_MODE": "run", "WORKBENCH_NAME": "lab",
+        "WB_GIT_NAME": cfg["git_name"], "WB_GIT_EMAIL": cfg["git_email"],
+        "HTTPS_PROXY": proxy, "https_proxy": proxy, "HTTP_PROXY": proxy, "http_proxy": proxy,
+        "NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1",
+        "NODE_USE_ENV_PROXY": "1",
+        "NODE_EXTRA_CA_CERTS": "/etc/workbench/gateway-ca.pem",
+        "SSL_CERT_FILE": "/tmp/wb/ca-bundle.pem", "GIT_SSL_CAINFO": "/tmp/wb/ca-bundle.pem",
+        "REQUESTS_CA_BUNDLE": "/tmp/wb/ca-bundle.pem", "CURL_CA_BUNDLE": "/tmp/wb/ca-bundle.pem",
+        "PIP_CERT": "/tmp/wb/ca-bundle.pem",
+        "GH_TOKEN": GITHUB_PH, "GH_PROMPT_DISABLED": "1", "GIT_TERMINAL_PROMPT": "0",
+        "GH_NO_UPDATE_NOTIFIER": "1", "DISABLE_AUTOUPDATER": "1",
+        "CLAUDE_CODE_OAUTH_TOKEN": CLAUDE_PH,
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        # The agents' own Podman: lab's, through its socket.
+        "CONTAINER_HOST": "unix:///run/podman/podman.sock",
+        "LAB_ORG": cfg["org"], "LAB_INGRESS_PORT": str(INGRESS_PORT),
+    }
+    args = ["podman", "run", "--name", name, "--label", f"{RUN_LABEL}=1",
+            "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--pids-limit", "2048", "--memory", cfg["run_memory"], "--cpus", "2",
+            # The agent's user is `lab` on the VM, so it can use lab's socket.
+            # No SELinux label: it would only keep the agent from lab's own
+            # Podman, which the agent controls anyway. The walls are the VM's.
+            "--userns", "keep-id:uid=10001,gid=10001", "--security-opt", "label=disable",
+            "--tmpfs", "/tmp:size=512m", "--tmpfs", "/workspace:size=4g,U",
+            "--tmpfs", "/home/agent:size=1g,U",
+            "-v", f"{PUBLIC_CA}:/etc/workbench/gateway-ca.pem:ro",
+            "-v", f"/run/user/{uid}/podman/podman.sock:/run/podman/podman.sock"]
+    if interactive:
+        args += ["-it", "--rm"]
+    elif probe:
+        args += ["--rm"]
+    else:
+        args += ["-d", "--timeout", str(int(cfg["run_timeout_minutes"]) * 60)]
+    for k, v in env.items():
+        args += ["-e", f"{k}={v}"]
+    return args + [RUN_IMAGE]
+
+
+def start_run(cfg: dict) -> str:
+    name = f"lab-run-{now_id()}"
+    cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose",
+           "--dangerously-skip-permissions", "--append-system-prompt", prompt(cfg),
+           "Do the next most useful thing for the lab, then stop."]
+    if cfg.get("model"):
+        cmd[1:1] = ["--model", cfg["model"]]
+    as_lab(*run_args(cfg, name), *cmd)
+    log(f"started {name}")
+    return name
+
+
+# --- commands -------------------------------------------------------------------------
+
+def cmd_tick(_: argparse.Namespace) -> None:
+    if STOPPED.exists():
+        return
+    cfg = config()
+    start_gateway(cfg)
+    harvest()
+    if locked():
+        log("the gateway is locked (kill switch); no new runs until `bin/lab unlock`")
+        return
+    if recently_at_ceiling(cfg["interval_minutes"]):
+        log("at the usage ceiling; no new run")
+        return
+    if len(running_runs()) >= int(cfg["max_runs"]):
+        return
+    start_run(cfg)
+
+
+def cmd_run(_: argparse.Namespace) -> None:
+    if STOPPED.exists():
+        raise LabError("the lab is stopped; `bin/lab start` first")
+    cfg = config()
+    start_gateway(cfg)
+    print(start_run(cfg))
+
+
+def cmd_attach(_: argparse.Namespace) -> None:
+    cfg = config()
+    start_gateway(cfg)
+    uid = lab_uid()
+    args = run_args(cfg, f"lab-attach-{now_id()}", interactive=True)
+    os.execvp("runuser", ["runuser", "-u", LAB_USER, "--", "env",
+                          f"XDG_RUNTIME_DIR=/run/user/{uid}", f"HOME=/home/{LAB_USER}",
+                          *args, "claude", "--dangerously-skip-permissions",
+                          "--append-system-prompt", prompt(cfg)])
+
+
+def cmd_start(_: argparse.Namespace) -> None:
+    cfg = config()
+    STOPPED.unlink(missing_ok=True)
+    start_gateway(cfg)
+    sh("systemctl", "enable", "--now", "lab-tick.timer")
+    log("lab started")
+
+
+def cmd_stop(_: argparse.Namespace) -> None:
+    """The kill switch: no new runs, running ones stopped, no egress or model access."""
+    STOPPED.touch()
+    sh("systemctl", "disable", "--now", "lab-tick.timer", check=False)
+    for name in running_runs():
+        as_lab("podman", "stop", "-t", "5", name, check=False)
+    sh("podman", "stop", "-t", "5", GW, check=False)
+    harvest()
+    log("lab stopped: no runs, and the gateway is down")
+
+
+# (what, shell command in a lab container, None if it must succeed, or the
+# gateway's refusal text it must fail with: a broken setup mustn't pass).
+PROBES = [
+    ("GitHub token works for the lab org",
+     'gh api "orgs/$LAB_ORG" --jq .login', None),
+    ("a public repo is refused",
+     'gh api -X POST "orgs/$LAB_ORG/repos" -f name=lab-probe-should-not-exist',
+     "GitHub would make it public"),
+    ("writes outside the org are refused",
+     "gh api -X POST repos/BooperNet/workbench/issues -f title=probe",
+     "may only change BooperLab repositories"),
+    ("a host off the allowlist is refused",
+     "curl -sS -m 10 https://example.com", "CONNECT tunnel failed, response 403"),
+    ("package registries are reachable",
+     "curl -sf -m 10 -o /dev/null https://registry.npmjs.org/", None),
+    ("the model API works",
+     "claude -p --model haiku --tools '' --strict-mcp-config --setting-sources '' "
+     "--no-session-persistence 'Reply with: ok'", None),
+    ("the lab's engine is reachable, with images pulled through the gateway",
+     "docker run --rm docker.io/library/alpine:3 true", None),
+]
+
+
+def cmd_probe(_: argparse.Namespace) -> None:
+    """Checks the gateway and a run's setup from a real lab container. Starts
+    the gateway for the probe if the lab is stopped, and stops it after."""
+    cfg = config()
+    was_running = gateway_running()
+    start_gateway(cfg)
+    failed = []
+    try:
+        for what, script, refusal in PROBES:
+            r = as_lab(*run_args(cfg, f"lab-probe-{now_id()}", interactive=False, probe=True),
+                       "bash", "-c", script, check=False, timeout=300)
+            if refusal is None:
+                ok = r.returncode == 0
+            else:
+                ok = r.returncode != 0 and refusal in r.stdout + r.stderr
+            print(f"{'ok  ' if ok else 'FAIL'}  {what}", flush=True)
+            if not ok:
+                failed.append(what)
+                print("      " + (r.stdout + r.stderr).strip().replace("\n", "\n      ")[-600:])
+        usage = [e for e in tail_log(400) if e.get("event") == "usage"]
+        ok = bool(usage) and usage[-1].get("readable") is True
+        print(f"{'ok  ' if ok else 'FAIL'}  the usage reading arrives with model replies"
+              + (f": {usage[-1].get('windows')}" if usage else ""))
+        if not ok:
+            failed.append("usage reading")
+    finally:
+        if not was_running and STOPPED.exists():
+            sh("podman", "stop", "-t", "5", GW, check=False)
+    if failed:
+        raise LabError(f"{len(failed)} probe(s) failed")
+    print("all probes passed")
+
+
+def tail_log(n: int) -> list[dict]:
+    path = STATE / "logs" / "egress.jsonl"
+    try:
+        lines = path.read_text().splitlines()[-n:]
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+def cmd_gateway(_: argparse.Namespace) -> None:
+    """Recreate the gateway, for a new image, policy or secret."""
+    sh("podman", "rm", "-f", GW, check=False)
+    if not STOPPED.exists():
+        start_gateway(config())
+
+
+def cmd_unlock(_: argparse.Namespace) -> None:
+    (STATE / "logs" / "lockdown.json").unlink(missing_ok=True)
+    sh("podman", "restart", GW, check=False)
+    log("unlocked")
+
+
+def cmd_install(_: argparse.Namespace) -> None:
+    """The tick timer. Not enabled here: `start` does that."""
+    cfg = config()
+    Path("/etc/systemd/system/lab-tick.service").write_text(
+        "[Unit]\nDescription=Autonomous lab tick\nAfter=network-online.target\n\n"
+        "[Service]\nType=oneshot\n"
+        f"ExecStart=/usr/bin/python3 {SRC / 'lab' / 'labd.py'} tick\n")
+    Path("/etc/systemd/system/lab-tick.timer").write_text(
+        "[Unit]\nDescription=Autonomous lab heartbeat\n\n"
+        f"[Timer]\nOnBootSec=2min\nOnUnitActiveSec={int(cfg['interval_minutes'])}min\n"
+        "Persistent=false\n\n[Install]\nWantedBy=timers.target\n")
+    sh("systemctl", "daemon-reload")
+
+
+def cmd_status(_: argparse.Namespace) -> None:
+    runs = sorted((STATE / "runs").glob("*.jsonl"))
+    print(json.dumps({
+        "stopped": STOPPED.exists(),
+        "timer": sh("systemctl", "is-active", "lab-tick.timer", check=False).stdout.strip(),
+        "gateway": "running" if gateway_running() else "down",
+        "locked": locked(),
+        "at_ceiling_recently": recently_at_ceiling(30),
+        "running": running_runs(),
+        "finished": [p.stem for p in runs[-5:]],
+    }, indent=1))
+
+
+def main(argv: list[str] | None = None) -> None:
+    if os.geteuid() != 0:
+        sys.exit("labd runs as root")
+    p = argparse.ArgumentParser(prog="labd")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for c in ("build", "install", "gateway", "probe", "start", "stop", "tick", "run", "attach",
+              "status", "unlock"):
+        sub.add_parser(c)
+    args = p.parse_args(argv)
+    try:
+        globals()[f"cmd_{args.cmd}"](args)
+    except (LabError, subprocess.CalledProcessError) as e:
+        detail = getattr(e, "stderr", "") or ""
+        print(f"labd: {e} {detail}".strip(), file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

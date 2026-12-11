@@ -6,6 +6,7 @@ import importlib.util
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -58,7 +59,8 @@ class Provision(unittest.TestCase):
         wall = self.text.split("table inet labwall {", 1)[1].split("\n}", 1)[0]
         lines = [l.strip() for l in wall.splitlines() if l.strip() not in ("", "}")]
         self.assertEqual(lines[-2:], [
-            'oifname "lo" ip daddr 127.0.0.1 tcp dport $GATEWAY_PORT accept',
+            "ct original ip daddr 127.0.0.1 ct original proto-dst $GATEWAY_PORT "
+            "meta l4proto tcp accept",
             "counter reject with icmpx admin-prohibited",
         ])
         self.assertIn("table inet", self.text)  # IPv4 and IPv6 alike
@@ -163,3 +165,59 @@ class Checks(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+labd_loader = importlib.machinery.SourceFileLoader("labd", str(ROOT / "lab" / "labd.py"))
+labd_spec = importlib.util.spec_from_loader("labd", labd_loader)
+labd = importlib.util.module_from_spec(labd_spec)
+labd_loader.exec_module(labd)
+
+CFG = {"org": "BooperLab", "app_id": "1", "installation_id": "2",
+       "permissions": {"contents": "write"}, "git_name": "bot[bot]", "git_email": "b@x",
+       "trusted": ["someone", "bot[bot]"], "ceiling": "five_hour=0.5,seven_day=0.75",
+       "interval_minutes": 15, "max_runs": 2, "run_timeout_minutes": 60, "run_memory": "2g"}
+
+
+class Labd(unittest.TestCase):
+    def test_policy_has_no_secret_values(self):
+        pol = labd.policy(CFG)
+        sources = [s["source"] for s in pol["secrets"]]
+        self.assertEqual(sources[0]["key_path"], "/run/secrets/github_app_key")
+        self.assertEqual(sources[1]["path"], "/run/secrets/claude_token")
+        self.assertTrue(pol["secrets"][1]["model_api"])
+        self.assertEqual(pol["mode"], "enforce")
+
+    def test_run_args(self):
+        with mock.patch.object(labd, "lab_uid", return_value=1000):
+            args = labd.run_args(CFG, "lab-run-x")
+        joined = " ".join(args)
+        for flag in ("--read-only", "--cap-drop ALL", "no-new-privileges", "--timeout 3600",
+                     "keep-id:uid=10001,gid=10001", "HTTPS_PROXY=http://127.0.0.1:3128",
+                     "CLAUDE_CODE_OAUTH_TOKEN=wb-placeholder-claude_code",
+                     "GH_TOKEN=wb-placeholder-github", "/run/user/1000/podman/podman.sock"):
+            self.assertIn(flag, joined)
+        self.assertEqual(args[-1], labd.RUN_IMAGE)
+        # Placeholders only: no secret is mounted into a run.
+        self.assertNotIn("--secret", args)
+
+    def test_prompt(self):
+        with tempfile.TemporaryDirectory() as d:
+            etc, src = Path(d) / "etc", Path(d) / "src"
+            (src / "lab").mkdir(parents=True)
+            etc.mkdir()
+            (src / "lab" / "run-prompt.md").write_text(
+                (ROOT / "lab" / "run-prompt.md").read_text())
+            (etc / "charter.md").write_text("Build a thing.\n")
+            (etc / "note.md").write_text("Focus on tests.\n")
+            with mock.patch.object(labd, "ETC", etc), mock.patch.object(labd, "SRC", src):
+                text = labd.prompt(CFG)
+        self.assertIn("**BooperLab**", text)
+        self.assertIn("someone, bot[bot]", text)
+        self.assertIn("Build a thing.", text)
+        self.assertIn("Focus on tests.", text)
+        self.assertNotRegex(text, r"\{(org|trusted|timeout|max_runs|ingress)\}")
+
+    def test_probes_require_the_gateways_own_refusal(self):
+        for what, _, refusal in labd.PROBES:
+            if refusal is not None:
+                self.assertTrue(refusal.strip(), what)

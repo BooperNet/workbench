@@ -1,0 +1,15 @@
+# The lab's run image: the workbench image, plus a container client for the
+# lab user's Podman (its socket is mounted at /run/podman/podman.sock).
+# Built by labd.py as root in the lab VM.
+ARG BASE=localhost/lab-workbench-base:latest
+FROM ${BASE}
+
+USER root
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends docker-cli docker-compose \
+ && rm -rf /var/lib/apt/lists/*
+
+# Podman serves Docker's API on its socket.
+ENV DOCKER_HOST=unix:///run/podman/podman.sock
+
+USER 10001:10001

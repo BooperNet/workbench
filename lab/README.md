@@ -1,36 +1,71 @@
-# Autonomous lab VM
+# Autonomous lab
 
-The VM for the autonomous lab, where agents decide everything themselves
-(plan: `docs/autonomous-lab-plan.md` in BooperNet/docs). This is build step 2:
-the VM and its walls. The gateway, heartbeat and routing come later.
+The autonomous lab, where agents decide everything themselves (plan:
+`autonomous-lab-plan.md` in BooperNet/docs). It runs in a
+[Lima](https://lima-vm.io) VM (Fedora, `vz`) with its own kernel, next to the
+Podman machine. Agents only ever get the unprivileged `lab` user and its
+rootless Podman. Root, the firewall, DNS, the gateway and the heartbeat belong
+to the Mac side.
 
-It's a [Lima](https://lima-vm.io) VM (Fedora, `vz`) with its own kernel, next
-to the Podman machine. Agents only ever get the unprivileged `lab` user and
-its rootless Podman. Root, the firewall and DNS belong to the Mac side.
+## Setting it up
 
 ```sh
 brew install lima
-bin/lab create     # create, provision and run the wall checks
-bin/lab check      # the wall checks again, any time; exits 1 if a wall is open
-bin/lab provision  # run lab/provision.sh again after changing it
-bin/lab up | down | status
-bin/lab destroy    # asks for the VM's name first
+bin/lab create          # VM, provisioning, wall checks
+# ~/.local/share/boopernet-lab/config.json (see below)
+bin/lab secrets         # App key + Claude token: Proton Pass -> VM, never printed
+bin/lab deploy          # code and config in, images built
+bin/lab probe           # gateway and run setup, from a real lab container
+bin/lab charter charter.md
+bin/lab start
 ```
 
-## Walls set up here
+`config.json` stays on the Mac (and in the VM, as root's). It holds IDs, so it
+isn't committed:
+
+```json
+{"org": "BooperLab", "app_id": "...", "installation_id": "...",
+ "permissions": {"...": "the installation's permissions"},
+ "git_name": "booperlabs[bot]", "git_email": "<bot id>+booperlabs[bot]@users.noreply.github.com",
+ "trusted": ["<your login>", "booperlabs[bot]"],
+ "ceiling": "five_hour=0.5,seven_day=0.75",
+ "interval_minutes": 15, "max_runs": 2, "run_timeout_minutes": 60, "run_memory": "2g"}
+```
+
+## Running it
+
+| Command | What it does |
+| --- | --- |
+| `bin/lab start` | Starts the gateway and the heartbeat (`lab-tick.timer`) |
+| `bin/lab stop` | **Kill switch:** stops the runs, the heartbeat and the gateway, so nothing gets out and no model calls are made. Deployed services keep running, without network. |
+| `bin/lab status` | The VM, gateway, lock, ceiling and runs |
+| `bin/lab note -m TEXT` | A note every run reads with the charter. `--clear` removes it; no flag opens `$EDITOR`. |
+| `bin/lab run` | One run now |
+| `bin/lab attach` | An interactive Claude session in the lab, with the same walls |
+| `bin/lab logs [RUN]` | Finished runs, or one run's transcript |
+| `bin/lab unlock` | Clears the gateway's kill-switch lock (repeated refusals or leaks) |
+| `bin/lab check` / `probe` | The VM's walls / the gateway and runs, any time |
+
+Every tick (`labd.py tick`, as root) saves finished runs' output to
+`/var/lib/lab/runs`, where agents can't change it. It then starts a run if
+the lab isn't stopped or locked, hasn't hit the usage ceiling lately, and
+fewer than `max_runs` are running.
+
+## Walls
 
 | Wall | How |
 | --- | --- |
-| No Mac files | Created with `--mount-none`. Lima ignores `mounts: []` and shares the Mac home folder otherwise, so never create it with `limactl` directly. |
-| No ports on the Mac | Every port forward is ignored, except the ingress: guest `127.0.0.1:8480` → Mac `127.0.0.1:8480`. The preview router will reach it through `host.containers.internal:8480`. |
-| Egress | nftables table `labwall`: the `lab` user may open new connections only to the gateway on `127.0.0.1:3128`. This covers IPv4, IPv6, the Mac (`host.lima.internal`) and DNS. Replies to inbound connections (the ingress) are allowed. |
-| Wall loads first | `lab`'s systemd manager requires `nftables.service`, so its containers don't start if the wall fails to load. |
-| DNS | `systemd-resolved` and its sockets are masked, because any user can reach its socket and look up names through it. `/etc/resolv.conf` points at Lima's resolver. |
+| No Mac files | Created with `--mount-none`. Lima ignores `mounts: []` and shares the Mac home folder otherwise, so never create the VM with `limactl` directly. |
+| No ports on the Mac | Every port forward is ignored, except the ingress: guest `127.0.0.1:8480` → Mac `127.0.0.1:8480`. The preview router reaches it at `host.containers.internal:8480`. |
+| Egress | nftables table `labwall`: `lab` may open new connections only to the gateway on `127.0.0.1:3128`. The rule matches the *original* destination, because Podman forwards the port first. It covers IPv4, IPv6, the Mac and DNS. Every `lab` container gets the gateway at its own `127.0.0.1:3128` (pasta `-T`). |
+| Wall loads first | `lab`'s systemd manager requires `nftables.service`. |
+| DNS | `systemd-resolved` and its sockets are masked: any user could reach its socket and look names up through it. |
+| Gateway | `lab-gw` in root's Podman, in its own user namespace (`--userns=auto`). `WB_LAB_ORG`: GitHub denylist (`gateway/lab_guard.py`). `WB_USAGE_CEILING`: model requests refused at the lab's share (`gateway/usage_ceiling.py`). Runs get placeholders, never credentials. |
 | No privileges | `lab` isn't in `wheel` and can't read other homes. |
+
+Run containers have SELinux labels off (`label=disable`) so the agent can use
+`lab`'s Podman socket. A label would only separate the agent from the engine
+it controls anyway; the walls above are the VM's.
 
 `provision.sh` loads only the `labwall` table. Never restart
 `nftables.service`: that flushes every table, including Podman's own.
-
-`lab check` tests each wall from inside, as `lab` and from a rootless
-container, with root as a control. It passed on 2026-12-11, also after a
-reboot.

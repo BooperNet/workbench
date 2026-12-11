@@ -10,8 +10,23 @@ heartbeat) is the Mac side's, set up by lab/provision.sh.
   lab provision   run lab/provision.sh again (safe to repeat)
   lab check       wall checks against the running VM; fails if any wall is open
   lab up | down   start or stop the VM
-  lab status      the VM's state
   lab destroy     delete the VM and everything in it
+
+  lab deploy      copy lab/, gateway/ and image/ and the config into the VM,
+                  build the images, restart the gateway if it runs
+  lab secrets     load the App key and Claude token from Proton Pass into
+                  the VM as Podman secrets (never printed or saved here)
+  lab charter F   set the charter from a file;  lab note [-m TEXT | --clear]
+  lab start       start the heartbeat (and the gateway)
+  lab stop        the kill switch: stop runs, the heartbeat and the gateway
+  lab run         start one run now
+  lab attach      an interactive session in the lab, with the same walls
+  lab status      the VM and the lab;  lab logs [RUN]
+  lab unlock      clear the gateway's kill-switch lock
+  lab probe       check the gateway and a run's setup from a real lab container
+
+The Mac-side config and copies of the charter and note are in $LAB_HOME
+(default ~/.local/share/boopernet-lab). Agents can't reach any of it.
 
 Lima shares the Mac home folder unless the VM is created with --mount-none,
 even with `mounts: []` in lab/lima.yaml, so always create it through here.
@@ -20,12 +35,15 @@ even with `mounts: []` in lab/lima.yaml, so always create it through here.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import random
 import socket
 import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -38,6 +56,15 @@ LAB_USER = "lab"
 INGRESS_PORT = 8480
 CHECK_IMAGE = "docker.io/library/alpine:3"
 LIMACTL = os.environ.get("LIMACTL", "limactl")
+LAB_HOME = Path(os.environ.get("LAB_HOME", Path.home() / ".local/share/boopernet-lab"))
+LABD = "/usr/local/lib/lab/src/lab/labd.py"
+PASS_CLI = os.environ.get("PASS_CLI", str(Path.home() / ".local/bin/pass-cli"))
+PASS_VAULT = "BooperNet"
+# Podman secret in the VM -> (Proton Pass item, field)
+SECRETS = {
+    "lab_github_app_key": ("BooperLab Github App", "Private Key"),
+    "lab_claude_token": ("Claude token", "CLAUDE_CODE_OAUTH_TOKEN"),
+}
 
 
 class LabError(Exception):
@@ -105,6 +132,135 @@ def cmd_provision(_: argparse.Namespace) -> None:
             input=script, capture=False)
 
 
+def labd(*args: str, **kw) -> subprocess.CompletedProcess:
+    return limactl("shell", "--workdir", "/", INSTANCE, "--", "sudo", "python3", LABD, *args, **kw)
+
+
+def write_root_file(path: str, data: bytes, mode: str = "600") -> None:
+    """A file only root in the VM can change, sent on stdin."""
+    subprocess.run([LIMACTL, "shell", "--workdir", "/", INSTANCE, "--", "sudo", "sh", "-c",
+                    f'umask 077 && cat > "{path}.new" && chmod {mode} "{path}.new" '
+                    f'&& mv "{path}.new" "{path}"'], input=data, check=True)
+
+
+def source_tar() -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for d in ("lab", "gateway", "image"):
+            tar.add(ROOT / d, arcname=d, filter=lambda t: None if (
+                "__pycache__" in t.name or t.name.endswith(".pyc")) else t)
+    return buf.getvalue()
+
+
+def cmd_deploy(_: argparse.Namespace) -> None:
+    require_running()
+    cfg = LAB_HOME / "config.json"
+    if not cfg.exists():
+        raise LabError(f"no {cfg}; write it first (see lab/README.md)")
+    src = "/usr/local/lib/lab/src"
+    subprocess.run([LIMACTL, "shell", "--workdir", "/", INSTANCE, "--", "sudo", "sh", "-c",
+                    f"rm -rf {src}.new && mkdir -p {src}.new && tar -x -C {src}.new "
+                    f"&& chown -R root:root {src}.new && rm -rf {src} && mv {src}.new {src}"],
+                   input=source_tar(), check=True)
+    write_root_file("/etc/lab/config.json", cfg.read_bytes())
+    for name in ("charter.md", "note.md"):
+        if (LAB_HOME / name).exists():
+            write_root_file(f"/etc/lab/{name}", (LAB_HOME / name).read_bytes(), "644")
+    labd("install", capture=False)
+    labd("build", capture=False, timeout=3600)
+    labd("gateway", capture=False)
+
+
+def cmd_secrets(_: argparse.Namespace) -> None:
+    """Pipes each value from pass-cli straight into `podman secret create` in
+    the VM. It never passes through this process's variables or a file."""
+    require_running()
+    for secret, (item, field) in SECRETS.items():
+        src = subprocess.Popen([PASS_CLI, "item", "view", "--vault-name", PASS_VAULT,
+                                "--item-title", item, "--field", field],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        dst = subprocess.run([LIMACTL, "shell", "--workdir", "/", INSTANCE, "--", "sudo",
+                              "podman", "secret", "create", "--replace", secret, "-"],
+                             stdin=src.stdout, capture_output=True, text=True)
+        assert src.stdout is not None
+        src.stdout.close()
+        if src.wait() != 0 or dst.returncode != 0:
+            raise LabError(f"couldn't load {secret} from \"{item}\" ({field}); "
+                           "is pass-cli logged in?")
+        print(f"{secret}: loaded from {item!r}")
+
+
+def cmd_charter(args: argparse.Namespace) -> None:
+    text = Path(args.file).read_text()
+    if not text.strip():
+        raise LabError("the charter is empty")
+    LAB_HOME.mkdir(parents=True, exist_ok=True)
+    (LAB_HOME / "charter.md").write_text(text)
+    require_running()
+    write_root_file("/etc/lab/charter.md", text.encode(), "644")
+    print("charter set; the next run reads it")
+
+
+def cmd_note(args: argparse.Namespace) -> None:
+    path = LAB_HOME / "note.md"
+    LAB_HOME.mkdir(parents=True, exist_ok=True)
+    if args.clear:
+        path.write_text("")
+    elif args.message is not None:
+        path.write_text(args.message.strip() + "\n")
+    else:
+        editor = os.environ.get("EDITOR", "vi")
+        path.touch()
+        subprocess.run([editor, str(path)], check=True)
+    require_running()
+    write_root_file("/etc/lab/note.md", path.read_bytes(), "644")
+    text = path.read_text().strip()
+    print(f"note: {text}" if text else "note cleared")
+
+
+def cmd_start(_: argparse.Namespace) -> None:
+    require_running()
+    labd("start", capture=False)
+
+
+def cmd_stop(_: argparse.Namespace) -> None:
+    require_running()
+    labd("stop", capture=False)
+
+
+def cmd_run(_: argparse.Namespace) -> None:
+    require_running()
+    labd("run", capture=False)
+
+
+def cmd_probe(_: argparse.Namespace) -> None:
+    require_running()
+    labd("probe", capture=False, timeout=1800)
+
+
+def cmd_unlock(_: argparse.Namespace) -> None:
+    require_running()
+    labd("unlock", capture=False)
+
+
+def cmd_attach(_: argparse.Namespace) -> None:
+    require_running()
+    os.execvp(LIMACTL, [LIMACTL, "shell", "--workdir", "/", INSTANCE, "--",
+                        "sudo", "python3", LABD, "attach"])
+
+
+def cmd_logs(args: argparse.Namespace) -> None:
+    require_running()
+    if args.run:
+        if not args.run.replace("-", "").isalnum():
+            raise LabError("not a run name")
+        limactl("shell", "--workdir", "/", INSTANCE, "--", "sudo", "cat",
+                f"/var/lib/lab/runs/{args.run}.jsonl", capture=False)
+    else:
+        limactl("shell", "--workdir", "/", INSTANCE, "--", "sudo", "ls", "-1t",
+                "/var/lib/lab/runs", capture=False)
+
+
 def cmd_up(_: argparse.Namespace) -> None:
     if not instance():
         raise LabError(f"no VM named {INSTANCE}; run `lab create`")
@@ -123,6 +279,9 @@ def cmd_status(_: argparse.Namespace) -> None:
     print(f"{INSTANCE}: {inst.get('status')}, {inst.get('cpus')} CPUs, "
           f"{inst.get('memory', 0) // 2**30} GiB memory, "
           f"{inst.get('disk', 0) // 2**30} GiB disk")
+    if inst.get("status") == "Running":
+        r = labd("status", check=False)
+        print(r.stdout.strip() if r.returncode == 0 else "lab: not deployed yet (`lab deploy`)")
 
 
 def cmd_destroy(args: argparse.Namespace) -> None:
@@ -295,9 +454,24 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("check", help="wall checks; exits 1 if any fails")
     sub.add_parser("up", help="start the VM")
     sub.add_parser("down", help="stop the VM")
-    sub.add_parser("status", help="the VM's state")
+    sub.add_parser("status", help="the VM's and the lab's state")
     d = sub.add_parser("destroy", help="delete the VM and everything in it")
     d.add_argument("--yes", action="store_true", help="don't ask")
+    sub.add_parser("deploy", help="copy the code and config in, build, restart the gateway")
+    sub.add_parser("secrets", help="load the App key and Claude token from Proton Pass")
+    c = sub.add_parser("charter", help="set the charter from a file")
+    c.add_argument("file")
+    n = sub.add_parser("note", help="edit, set or clear the note every run reads")
+    n.add_argument("-m", "--message")
+    n.add_argument("--clear", action="store_true")
+    sub.add_parser("start", help="start the heartbeat")
+    sub.add_parser("stop", help="kill switch: stop runs, heartbeat and gateway")
+    sub.add_parser("run", help="start one run now")
+    sub.add_parser("attach", help="interactive session in the lab")
+    lg = sub.add_parser("logs", help="finished runs, or one run's log")
+    lg.add_argument("run", nargs="?")
+    sub.add_parser("unlock", help="clear the gateway's kill-switch lock")
+    sub.add_parser("probe", help="check the gateway and runs from a real lab container")
     args = p.parse_args(argv)
     try:
         ok = globals()[f"cmd_{args.cmd}"](args)

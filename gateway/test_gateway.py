@@ -1103,6 +1103,8 @@ class Lab(Base):
                              f"token {PH}", b'{"name": "a"}')
         self.assertEqual(f.response.status_code, 403)
         self.assertIn("public", f.response.get_text())
+        self.assertIn("lab gateway:", f.response.get_text())
+        self.assertNotIn("request_egress", f.response.get_text())
         self.assertEqual(self.log_entries()[-1]["why"], "github-write")
         f = await self.https("api.github.com", "/orgs/BooperLab/repos", "POST",
                              f"token {PH}", b'{"name": "a", "private": true}')
@@ -1142,6 +1144,9 @@ class Lab(Base):
         self.assertIsNone(f.response)  # no reading yet: allowed, to get one
         self.answer(f, **{"5h-utilization": 0.45, "5h-reset": resets,
                           "7d-utilization": 0.1, "7d-reset": resets})
+        usage = [e for e in self.log_entries() if e.get("event") == "usage"]
+        self.assertEqual(usage[-1]["windows"], {"five_hour": 0.45, "seven_day": 0.1})
+        self.assertTrue(usage[-1]["readable"])
         f = await self.model()
         self.assertEqual(f.response.status_code, 429)
         self.assertIn("five-hour", f.response.get_text())
@@ -1177,6 +1182,11 @@ class Lab(Base):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+
+    async def test_org_name_kept_as_written(self):
+        f = await self.https("api.github.com", "/repos/BooperNet/x/issues", "POST",
+                             f"token {PH}", b'{"title": "x"}')
+        self.assertIn("may only change BooperLab repositories", f.response.get_text())
 
     def test_gated_gateway_unchanged(self):
         self.assertIsNone(gw.Gateway().lab_org)
