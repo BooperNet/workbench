@@ -7,15 +7,26 @@ import { relTime, validHost } from "../format";
 import { go, href } from "../router";
 import { actions, credentialUsers, hostUsers, useStore } from "../store";
 
+export type SecurityTab = "network" | "credentials" | "egress" | "audit";
+
+/** One section for the gateway's rules (Access) and its logs (Activity). */
+export function SecurityHead({ tab, intro }: { tab: SecurityTab; intro?: string }) {
+  return (
+    <header className="screen-head">
+      <h1>Security</h1>
+      {intro && <p className="muted">{intro}</p>}
+      <Segmented label="Security" value={tab}
+        onChange={(t) => go(t === "network" || t === "credentials" ? { name: "access", tab: t } : { name: "activity", tab: t })}
+        options={[{ value: "network", label: "Network" }, { value: "credentials", label: "Credentials" },
+          { value: "egress", label: "Egress" }, { value: "audit", label: "Audit" }]} />
+    </header>
+  );
+}
+
 export function Access({ tab }: { tab: "network" | "credentials" }) {
   return (
     <div className="screen">
-      <header className="screen-head">
-        <h1>Access</h1>
-        <p className="muted">The rules workbenches draw from. Each workbench picks what it uses in its settings.</p>
-        <Segmented label="Rules" value={tab} onChange={(t) => go({ name: "access", tab: t })}
-          options={[{ value: "network", label: "Network" }, { value: "credentials", label: "Credentials" }]} />
-      </header>
+      <SecurityHead tab={tab} intro="The rules workbenches draw from. Each workbench picks what it uses in its settings." />
       {tab === "network" ? <NetworkRules /> : <CredentialRules />}
     </div>
   );

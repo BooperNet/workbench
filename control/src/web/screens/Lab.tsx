@@ -72,7 +72,8 @@ export function Lab() {
     }
   };
 
-  const [tone, label] = view ? STATE[view.state] : (["neutral", "Loading…"] as [Tone, string]);
+  const [tone, baseLabel] = view ? STATE[view.state] : (["neutral", "Loading…"] as [Tone, string]);
+  const label = view?.state === "ceiling" && view.ceilingUntil ? `Paused at its usage share until ${dayTime(view.ceilingUntil)}` : baseLabel;
   const pending = view?.requests.find((r) => r.pending);
   const last = view?.requests.find((r) => r.result && Date.now() - Date.parse(r.result.at) < 3600_000);
   const running = view?.runs.filter((r) => r.state === "running") ?? [];
@@ -188,11 +189,7 @@ export function Lab() {
         <p className="fine">Requests the lab's gateway refused. Twenty refused GitHub requests in an hour, or three that seem to carry a credential, lock the lab.</p>
       </Section>
 
-      <Section title="Finished runs" count={finished.length}>
-        {finished.length === 0 ? <Empty>{view ? "None yet." : "Loading…"}</Empty> : (
-          <div className="grid">{finished.slice(0, 20).map((r) => <RunCard key={r.name} r={r} />)}</div>
-        )}
-      </Section>
+      <FinishedRuns runs={finished} loaded={!!view} />
     </div>
   );
 }
@@ -261,6 +258,52 @@ function Usage({ v }: { v: LabView }) {
   );
 }
 
+/** The first line of a run's result, without Markdown heading or list marks. */
+function headline(text?: string): string {
+  const line = (text ?? "").split("\n").map((l) => l.trim()).find((l) => l && !/^[-*_=#]{3,}$/.test(l)) ?? "";
+  return line.replace(/^#+\s*|^[-*]\s+/, "").replace(/\*\*/g, "");
+}
+
+/** Finished runs, newest first: a few that did work, and those stopped by the usage ceiling folded into one line. */
+function FinishedRuns({ runs, loaded }: { runs: LabRun[]; loaded: boolean }) {
+  const [shown, setShown] = useState(5);
+  const [withQuota, setWithQuota] = useState(false);
+  const quota = runs.filter((r) => r.summary?.quota);
+  const list = withQuota ? runs : runs.filter((r) => !r.summary?.quota);
+  return (
+    <Section title="Finished runs" count={runs.length - quota.length}>
+      {list.length === 0 ? <Empty>{loaded ? "None yet." : "Loading…"}</Empty> : (
+        <ul className="plain lab-activity">{list.slice(0, shown).map((r) => <RunRow key={r.name} r={r} />)}</ul>
+      )}
+      <div className="row gap-s wrap small">
+        {list.length > shown && <button className="btn" onClick={() => setShown(shown + 10)}>Show {Math.min(10, list.length - shown)} more</button>}
+        {quota.length > 0 && (
+          <button className="link small" onClick={() => setWithQuota(!withQuota)}>
+            {withQuota ? "Hide" : "Show"} {quota.length} {quota.length === 1 ? "run" : "runs"} stopped by the usage limit
+          </button>
+        )}
+      </div>
+    </Section>
+  );
+}
+
+function RunRow({ r }: { r: LabRun }) {
+  const s = r.summary;
+  const [tone, label]: [Tone, string] = s?.quota ? ["warn", "quota"] : s?.ok === false ? ["danger", "failed"] : ["ok", "done"];
+  return (
+    <li>
+      <a href={href({ name: "lab-run", id: r.name })} className="run-row">
+        <div className="row gap-s">
+          <Pill tone={tone}>{label}</Pill>
+          <span className="tiny muted grow ellipsis">{r.started && relTime(r.started)}{s?.durationMs ? ` · ${duration(s.durationMs)}` : ""}{s?.turns ? ` · ${s.turns} turns` : ""}</span>
+          <Icon name="chevron" size={14} />
+        </div>
+        {s?.result && <p className="run-headline" title="Written by the lab's agents">{headline(s.result)}</p>}
+      </a>
+    </li>
+  );
+}
+
 function RunCard({ r }: { r: LabRun }) {
   const s = r.summary;
   return (
@@ -271,7 +314,7 @@ function RunCard({ r }: { r: LabRun }) {
           : <Pill tone={s?.ok === false ? "danger" : "ok"}>{s?.ok === false ? "Failed" : "Finished"}</Pill>}
       </div>
       <div className="tiny muted">{r.started && `started ${relTime(r.started)}`}{s?.durationMs ? ` · ${duration(s.durationMs)}` : ""}{s?.turns ? ` · ${s.turns} turns` : ""}</div>
-      {s?.result && <Untrusted label="The run's summary">{s.result.slice(-400)}</Untrusted>}
+      {s?.result && <p className="run-headline" title="Written by the lab's agents">{headline(s.result)}</p>}
     </Card>
   );
 }
@@ -280,6 +323,7 @@ export function LabRunDetail({ name }: { name: string }) {
   const live = isLive();
   const [events, setEvents] = useState<RunEvent[]>(live ? [] : mockLab().mockEvents);
   const [state, setState] = useState<string>(live ? "loading" : "finished");
+  const [summary, setSummary] = useState<LabRun["summary"]>(live ? undefined : mockLab().runs.find((r) => r.summary?.result)?.summary);
   const [error, setError] = useState<string>();
   const [follow, setFollow] = useState(true);
   const endRef = useRef<HTMLLIElement>(null);
@@ -293,6 +337,7 @@ export function LabRunDetail({ name }: { name: string }) {
         if (stop) return;
         setEvents(r.events);
         setState(r.state);
+        setSummary(r.summary);
         setError(undefined);
       } catch (e) {
         if (!stop) setError((e as Error).message);
@@ -315,6 +360,7 @@ export function LabRunDetail({ name }: { name: string }) {
         <p className="muted">{state === "running" ? "Running · the log is copied from the lab about once a minute" : state === "finished" ? "Finished" : ""}</p>
       </header>
       {error && <div className="warn-line"><Icon name="alert" size={14} /> {error}</div>}
+      {summary?.result && <Untrusted md label="The run's result">{summary.result}</Untrusted>}
       <Section title="Log" action={state === "running" && (
         <label className="row gap-s small"><input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} /> Follow</label>
       )}>

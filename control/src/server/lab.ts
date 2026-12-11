@@ -33,7 +33,7 @@ export interface LabDeps {
 interface Status {
   version?: number; vm?: string; synced?: string; stopped?: boolean; gateway?: string;
   locked?: boolean; at_ceiling_recently?: boolean; ceiling?: string; max_runs?: number;
-  night?: boolean; waiting?: string | null;
+  night?: boolean; waiting?: string | null; ceiling_until?: string | null;
   pace?: { active?: boolean; share?: number | null; used?: number; allowed?: number | null; week_resets?: number | null } | null;
   usage?: { ts?: string; readable?: boolean; windows?: Record<string, number> } | null;
   runs?: { name?: string; state?: string; summary?: Record<string, unknown> }[];
@@ -119,8 +119,8 @@ export class Lab {
       const sm = r.summary ?? {};
       return [{
         name, state: r.state === "running" ? "running" as const : "finished" as const, started: runStarted(name),
-        summary: { result: str(sm.result, 600), ok: typeof sm.ok === "boolean" ? sm.ok : undefined,
-          durationMs: num(sm.duration_ms), turns: num(sm.turns) },
+        summary: { result: str(sm.result, 4000), ok: typeof sm.ok === "boolean" ? sm.ok : undefined,
+          durationMs: num(sm.duration_ms), turns: num(sm.turns), quota: sm.quota === true },
       }];
     }).sort((a, b) => b.name.localeCompare(a.name));
     const walls: LabWallHit[] = (s.walls ?? []).flatMap((w) => {
@@ -153,7 +153,7 @@ export class Lab {
     const w = s.usage?.windows ?? {};
     return {
       synced, stale, vm, state, gateway: str(s.gateway, 20), maxRuns: num(s.max_runs),
-      ceiling: parseCeiling(s.ceiling), night: s.night === true,
+      ceiling: parseCeiling(s.ceiling), night: s.night === true, ceilingUntil: str(s.ceiling_until, 40),
       pace: s.pace && typeof s.pace.used === "number" ? {
         active: s.pace.active !== false, share: num(s.pace.share), used: s.pace.used, allowed: num(s.pace.allowed),
         weekResets: num(s.pace.week_resets) !== undefined ? new Date(s.pace.week_resets! * 1000).toISOString() : undefined,
@@ -165,13 +165,14 @@ export class Lab {
   }
 
   /** A run's log as events: copied from the lab by the sync, at most a minute old. */
-  runEvents(name: string): { events: RunEvent[]; state: LabRun["state"] | "unknown" } {
+  runEvents(name: string): { events: RunEvent[]; state: LabRun["state"] | "unknown"; summary?: LabRun["summary"] } {
     if (!RUN_NAME_RE.test(name)) throw new CommandError("no such run", 404);
     const path = join(this.dir, "runs", `${name}.jsonl`);
     if (!existsSync(path)) throw new CommandError("no such run (yet)", 404);
     const text = readFileSync(path, "utf8").slice(-MAX_LOG_BYTES);
     const run = this.view().runs.find((r) => r.name === name);
-    return { events: parseStream(text.split("\n"), runStarted(name) ?? new Date(0).toISOString()), state: run?.state ?? "unknown" };
+    return { events: parseStream(text.split("\n"), runStarted(name) ?? new Date(0).toISOString()), state: run?.state ?? "unknown",
+      summary: run?.summary };
   }
 
   /** Ask the Mac to start or stop the lab. `bin/lab sync` carries it out within a minute. */

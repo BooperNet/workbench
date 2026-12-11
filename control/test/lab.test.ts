@@ -116,7 +116,14 @@ describe("lab view", () => {
 
   it("trims long agent text", () => {
     const v = setup(status({ runs: [{ name: RUN, state: "finished", summary: { result: "x".repeat(5000) } }] })).lab.view();
-    expect(v.runs[0]!.summary!.result!.length).toBe(600);
+    expect(v.runs[0]!.summary!.result!.length).toBe(4000);
+  });
+
+  it("marks runs stopped by the usage ceiling, and when it resets", () => {
+    const v = setup(status({ ceiling_until: "2026-12-11T18:15:00+00:00",
+      runs: [{ name: RUN, state: "finished", summary: { result: "refused", ok: false, quota: true } }] })).lab.view();
+    expect(v.runs[0]!.summary!.quota).toBe(true);
+    expect(v.ceilingUntil).toBe("2026-12-11T18:15:00+00:00");
   });
 });
 
