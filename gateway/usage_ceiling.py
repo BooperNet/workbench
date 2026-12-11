@@ -19,10 +19,16 @@ The gateway turns it on when it starts (WB_USAGE_CEILING, for example
 WB_USAGE_NIGHT optionally sets other limits for some hours of local time,
 for example ``23:00-07:00,Europe/Oslo,five_hour=1``: the lab may use more
 while the user sleeps.
+
+WB_USAGE_FILE names a file that changes both while the gateway runs (see
+parse_usage_file). Only root in the lab VM can write it: labd writes it from
+the lab's config, which the user changes from the Mac or the control panel. A
+missing or broken file keeps the limits in force.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import threading
@@ -101,6 +107,21 @@ def read_headers(headers: Mapping[str, str]) -> dict[str, tuple[float, float]] |
     return out
 
 
+def parse_usage_file(raw: bytes) -> tuple[dict[str, float], "Night | None"]:
+    """``{"ceiling": "five_hour=0.5,seven_day=0.95", "night": "23:00-07:00,Europe/Oslo,five_hour=1"}``.
+
+    ``night`` may be null or left out: no night limits."""
+    doc = json.loads(raw)
+    if not isinstance(doc, dict) or set(doc) - {"ceiling", "night"}:
+        raise ValueError("want an object with ceiling and night")
+    if not isinstance(doc.get("ceiling"), str):
+        raise ValueError("ceiling must be a string")
+    night = doc.get("night")
+    if night is not None and not isinstance(night, str):
+        raise ValueError("night must be a string or null")
+    return parse_limits(doc["ceiling"]), Night(night) if night else None
+
+
 class UsageCeiling:
     def __init__(self, limits: dict[str, float], clock: Callable[[], float] = time.time,
                  night: Night | None = None):
@@ -122,6 +143,10 @@ class UsageCeiling:
                     self.unreadable_since = self.clock()
                 return
             self.reading, self.read_at, self.unreadable_since = reading, self.clock(), None
+
+    def set_limits(self, limits: dict[str, float], night: Night | None) -> None:
+        with self._lock:
+            self.limits, self.night = limits, night
 
     def limits_at(self, now: float) -> dict[str, float]:
         if self.night and self.night.active(now):

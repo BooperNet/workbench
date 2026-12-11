@@ -120,6 +120,24 @@ class NightLimits(unittest.TestCase):
         self.c.observe(headers(h5=1.0, r5=r5, h7=0.3, r7=self.NIGHT_TS + 86400))
         self.assertIn("100%", self.c.refusal())
 
+    def test_usage_file(self):
+        limits, night = uc.parse_usage_file(
+            b'{"ceiling": "five_hour=0.4,seven_day=0.9", "night": "22:00-06:00,UTC,five_hour=0.8"}')
+        self.assertEqual(limits, {"five_hour": 0.4, "seven_day": 0.9})
+        self.assertEqual(night.limits, {"five_hour": 0.8})
+        self.assertIsNone(uc.parse_usage_file(b'{"ceiling": "five_hour=0.4,seven_day=0.9", "night": null}')[1])
+        for bad in (b"[]", b"{}", b'{"ceiling": "five_hour=0.4"}', b'{"ceiling": "five_hour=0,seven_day=1"}',
+                    b'{"ceiling": "five_hour=0.4,seven_day=0.9", "night": 1}',
+                    b'{"ceiling": "five_hour=0.4,seven_day=0.9", "other": 1}', b"not json"):
+            with self.assertRaises(Exception, msg=bad):
+                uc.parse_usage_file(bad)
+
+    def test_set_limits(self):
+        self.c.set_limits({"five_hour": 0.3, "seven_day": 0.95}, None)
+        self.now = self.NIGHT_TS
+        self.assertEqual(self.c.status()["limits"], {"five_hour": 0.3, "seven_day": 0.95})
+        self.assertFalse(self.c.status()["night"])
+
 
 if __name__ == "__main__":
     unittest.main()

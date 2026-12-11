@@ -561,6 +561,7 @@ export function mockLab(): LabView & { mockEvents: RunEvent[] } {
   return {
     synced: ago(0.5), stale: false, vm: "Running", state: "running", gateway: "running", maxRuns: 2,
     ceiling: { five_hour: 0.5, seven_day: 0.95 }, night: false,
+    limits: { weeklyShare: 0.75, fiveHour: 0.5, sevenDay: 0.95, nightFiveHour: 1, nightHours: "23:00-07:00" },
     pace: { active: true, share: 0.75, used: 0.18, allowed: 0.24, weekResets: new Date(now + 4 * 86_400_000).toISOString() },
     usage: { ts: ago(1), readable: true, five_hour: 0.31, seven_day: 0.22 },
     org: "BooperLab",

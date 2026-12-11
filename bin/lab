@@ -24,9 +24,12 @@ heartbeat) is the Mac side's, set up by lab/provision.sh.
   lab status      the VM and the lab;  lab logs [RUN]
   lab unlock      clear the gateway's kill-switch lock
   lab probe       check the gateway and a run's setup from a real lab container
+  lab limits [K=V ...]  show or change the usage limits, in percent:
+                  weekly_share, five_hour, seven_day, night_five_hour
+                  (the gateway applies them without a restart)
   lab sync        copy the lab's status, run logs and GitHub activity to
                   $WB_HOME/lab for the control plane's Lab tab, and carry out
-                  its start/stop requests (`--install`: every minute, LaunchAgent)
+                  its start/stop/limits requests (`--install`: every minute, LaunchAgent)
 
 The Mac-side config and copies of the charter and note are in $LAB_HOME
 (default ~/.local/share/boopernet-lab). Agents can't reach any of it.
@@ -302,8 +305,68 @@ def run_summary(text: str) -> dict:
     return out
 
 
+LIMIT_KEYS = ("weekly_share", "five_hour", "seven_day", "night_five_hour")
+
+
+def _pairs(text: str) -> dict[str, str]:
+    return dict(p.split("=", 1) for p in text.replace(" ", "").split(","))
+
+
+def with_limits(cfg: dict, limits: object) -> dict:
+    """The config with new usage limits: fractions from 0.05 to 1, kept to
+    whole percent. Only these four; the hours stay in config.json."""
+    if not isinstance(limits, dict) or not limits or set(limits) - set(LIMIT_KEYS):
+        raise LabError(f"limits are some of {', '.join(LIMIT_KEYS)}")
+    got: dict[str, float] = {}
+    for k, v in limits.items():
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0.05 <= v <= 1:
+            raise LabError(f"{k} must be from 5% to 100%")
+        got[k] = round(float(v), 2)
+    out = json.loads(json.dumps(cfg))
+    day = _pairs(out["ceiling"])
+    for k in ("five_hour", "seven_day"):
+        if k in got:
+            day[k] = f"{got[k]:g}"
+    out["ceiling"] = ",".join(f"{k}={v}" for k, v in day.items())
+    if "night_five_hour" in got:
+        if not out.get("night"):
+            raise LabError("there are no night hours; set night in config.json first")
+        night = _pairs(out["night"]["limits"])
+        night["five_hour"] = f"{got['night_five_hour']:g}"
+        out["night"]["limits"] = ",".join(f"{k}={v}" for k, v in night.items())
+    if "weekly_share" in got:
+        out["weekly_share"] = got["weekly_share"]
+    return out
+
+
+def set_limits(limits: object) -> str:
+    """Save new limits in the Mac's config (what `lab deploy` copies in), copy
+    it into the VM, and hand them to the gateway, which needs no restart."""
+    path = LAB_HOME / "config.json"
+    cfg = with_limits(json.loads(path.read_text()), limits)
+    data = (json.dumps(cfg, indent=2) + "\n").encode()
+    write_atomic(path, data)
+    write_root_file("/etc/lab/config.json", data)
+    r = labd("limits", check=False, timeout=120)
+    if r.returncode != 0:
+        raise LabError(f"saved, but the gateway didn't take them: {(r.stderr or '').strip()[-300:]}")
+    return r.stdout.strip()[-400:]
+
+
+def cmd_limits(args: argparse.Namespace) -> None:
+    require_running()
+    if args.set:
+        try:
+            limits = {k: float(v.rstrip("%")) / 100 for k, v in (a.split("=", 1) for a in args.set)}
+        except ValueError as e:
+            raise LabError("want KEY=PERCENT, for example five_hour=50") from e
+        print(set_limits(limits))
+        return
+    print(json.dumps(json.loads(labd("export").stdout).get("limits"), indent=2))
+
+
 def handle_requests(lab_dir: Path) -> None:
-    """Start/stop asked for in the control plane. Only these two exist."""
+    """Asked for in the control plane: start, stop, and new usage limits."""
     inbox = lab_dir / "requests"
     if not inbox.is_dir():
         return
@@ -312,11 +375,14 @@ def handle_requests(lab_dir: Path) -> None:
         try:
             req = json.loads(f.read_text())
             action = req.get("action")
-            if not __import__("re").fullmatch(REQUEST_RE, rid) or action not in ("start", "stop"):
+            if not __import__("re").fullmatch(REQUEST_RE, rid) or action not in ("start", "stop", "limits"):
                 raise LabError("not a request this tool carries out")
-            r = labd(action, check=False, timeout=600)
-            ok, msg = r.returncode == 0, (r.stdout + r.stderr).strip()[-400:]
-        except (OSError, ValueError, LabError, subprocess.TimeoutExpired) as e:
+            if action == "limits":
+                ok, msg = True, set_limits(req.get("limits"))
+            else:
+                r = labd(action, check=False, timeout=600)
+                ok, msg = r.returncode == 0, (r.stdout + r.stderr).strip()[-400:]
+        except (OSError, ValueError, KeyError, LabError, subprocess.SubprocessError) as e:
             ok, msg = False, str(e)[:400]
         write_atomic(lab_dir / "results" / f"{rid}.json", json.dumps(
             {"id": rid, "ok": ok, "message": msg,
@@ -650,6 +716,8 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("attach", help="interactive session in the lab")
     lg = sub.add_parser("logs", help="finished runs, or one run's log")
     lg.add_argument("run", nargs="?")
+    li = sub.add_parser("limits", help="show or change the usage limits (percent)")
+    li.add_argument("set", nargs="*", metavar="KEY=PERCENT")
     sub.add_parser("unlock", help="clear the gateway's kill-switch lock")
     sub.add_parser("probe", help="check the gateway and runs from a real lab container")
     sy = sub.add_parser("sync", help="copy status, logs and activity for the control plane")

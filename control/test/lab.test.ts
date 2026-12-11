@@ -79,6 +79,14 @@ describe("lab view", () => {
     expect(setup(status({ pace: { used: "x" } })).lab.view().pace).toBeUndefined();
   });
 
+  it("reads the limits you can change", () => {
+    const v = setup(status({ limits: { weekly_share: 0.75, five_hour: 0.5, seven_day: 0.95, night_five_hour: 1, night_hours: "23:00-07:00" } })).lab.view();
+    expect(v.limits).toEqual({ weeklyShare: 0.75, fiveHour: 0.5, sevenDay: 0.95, nightFiveHour: 1, nightHours: "23:00-07:00" });
+    const plain = setup(status({ limits: { weekly_share: null, five_hour: 0.5, seven_day: 0.95, night_five_hour: null, night_hours: null } })).lab.view();
+    expect(plain.limits).toEqual({ weeklyShare: undefined, fiveHour: 0.5, sevenDay: 0.95, nightFiveHour: undefined, nightHours: undefined });
+    expect(setup(status({ limits: { five_hour: "x" } })).lab.view().limits).toBeUndefined();
+  });
+
   it("warns when the sync stopped", () => {
     const v = setup(status({ synced: "2026-12-11T11:50:00Z" })).lab.view();
     expect(v.stale).toBe(true);
@@ -156,6 +164,26 @@ describe("lab start and stop", () => {
     expect(audit).toEqual(["asked to stop the lab"]);
     expect(lab.requests()[0]).toMatchObject({ id, action: "stop", pending: true });
     expect(() => lab.request("stop")).toThrow(/already asked/);
+  });
+
+  it("asks for new limits, in the sync's names, and records it", () => {
+    const { home, lab, audit } = setup(status());
+    const { id } = lab.setLimits({ fiveHour: 0.4, nightFiveHour: 0.857, weeklyShare: undefined });
+    expect(JSON.parse(readFileSync(join(home, "lab", "requests", `${id}.json`), "utf8")))
+      .toEqual({ action: "limits", limits: { five_hour: 0.4, night_five_hour: 0.86 } });
+    expect(audit).toEqual(["asked to change the lab's usage limits"]);
+    expect(lab.requests()[0]).toMatchObject({ id, action: "limits", pending: true });
+    expect(() => lab.setLimits({ sevenDay: 0.9 })).toThrow(/already asked/);
+    // Power requests aren't held up by it.
+    expect(() => lab.request("stop")).not.toThrow();
+  });
+
+  it("refuses limits out of range", () => {
+    const { lab } = setup(status());
+    for (const bad of [{}, { fiveHour: 0 }, { fiveHour: 1.2 }, { fiveHour: Number.NaN }, { other: 0.5 } as object]) {
+      expect(() => lab.setLimits(bad)).toThrow();
+    }
+    expect(lab.requests()).toEqual([]);
   });
 
   it("shows the Mac's answer", () => {

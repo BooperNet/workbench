@@ -158,6 +158,9 @@ const Bodies = {
   servicePower: z.object({ action: z.enum(["stop", "start", "restart"]) }),
   propose: z.object({ commit: z.string().regex(/^[0-9a-f]{40}$/).optional() }),
   labPower: z.object({ action: z.enum(["start", "stop"]) }),
+  labLimits: z.object(Object.fromEntries(["weeklyShare", "fiveHour", "sevenDay", "nightFiveHour"]
+    .map((k) => [k, z.number().min(0.05).max(1).optional()])) as Record<"weeklyShare" | "fiveHour" | "sevenDay" | "nightFiveHour",
+    z.ZodOptional<z.ZodNumber>>).strict(),
   review: z.object({ kind: z.enum(["approve", "merge", "send-back"]), comment: z.string().max(4000).optional(),
     /** The commit the user looked at. Needed to approve or merge. */
     head: z.string().regex(/^[0-9a-f]{40}$/).optional() }),
@@ -285,6 +288,7 @@ export async function buildApp(cfg: Config, control: Control, authenticate: Brow
   app.get("/api/lab", async () => control.lab.view());
   app.get("/api/lab/runs/:name", async (req) => control.lab.runEvents(params(req).name!));
   app.post("/api/lab/power", async (req) => control.lab.request(p(Bodies.labPower, req.body).action));
+  app.post("/api/lab/limits", async (req) => control.lab.setLimits(p(Bodies.labLimits, req.body)));
 
   // --- agent requests -------------------------------------------------------------
   app.post("/api/workbenches/:wb/requests/:id/decision", async (req) =>

@@ -3,7 +3,7 @@
 // below replace the mock ones. Phases that aren't built yet (deployments,
 // interactive workbenches) stay empty in live mode.
 // `?mock` in the URL keeps the mockup.
-import type { LabRun, LabView, ServiceAction, ServicesView, AgentRequest, AuditEntry, Credential, EgressEntry, IssueContent, ManagedRepo, NetworkRule, NotifyInfo, Plan, PlanIssue, ProjectInfo, PullRequest, StandaloneIssue, UsageReading, Run, RunEvent, Workbench, WorkbenchSpec } from "../shared/types";
+import type { LabLimits, LabRun, LabView, ServiceAction, ServicesView, AgentRequest, AuditEntry, Credential, EgressEntry, IssueContent, ManagedRepo, NetworkRule, NotifyInfo, Plan, PlanIssue, ProjectInfo, PullRequest, StandaloneIssue, UsageReading, Run, RunEvent, Workbench, WorkbenchSpec } from "../shared/types";
 import type { IssueView, PlanView, StandaloneView, UnplannedView, UsageView } from "../server/plan-ops";
 import type { AcceptEditsInput, AcceptInput, ProposalView } from "../server/planner";
 import { remember } from "./proposal";
@@ -501,6 +501,7 @@ export const lab = {
   view: () => api<LabView>("GET", "/api/lab"),
   run: (name: string) => api<{ events: RunEvent[]; state: "running" | "finished" | "unknown"; summary?: LabRun["summary"] }>("GET", `/api/lab/runs/${enc(name)}`),
   power: (action: "start" | "stop") => api<{ id: string }>("POST", "/api/lab/power", { action }),
+  limits: (limits: Partial<Omit<LabLimits, "nightHours">>) => api<{ id: string }>("POST", "/api/lab/limits", limits),
 };
 
 // --- services ------------------------------------------------------------------

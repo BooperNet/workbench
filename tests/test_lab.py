@@ -180,6 +180,22 @@ CFG = {"org": "BooperLab", "app_id": "1", "installation_id": "2",
 
 
 class Labd(unittest.TestCase):
+    def test_usage_file_and_limits_view(self):
+        cfg = {**CFG, "weekly_share": 0.75, "timezone": "Europe/Oslo",
+               "night": {"hours": "23:00-07:00", "limits": "five_hour=1"}}
+        self.assertEqual(labd.limits_view(cfg), {"weekly_share": 0.75, "five_hour": 0.5, "seven_day": 0.75,
+                                                 "night_five_hour": 1.0, "night_hours": "23:00-07:00"})
+        self.assertIsNone(labd.limits_view(CFG)["night_five_hour"])
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(labd, "STATE", Path(d)):
+            (Path(d) / "gateway").mkdir()
+            self.assertTrue(labd.write_usage_file(cfg))
+            self.assertFalse(labd.write_usage_file(cfg))
+            doc = json.loads((Path(d) / "gateway" / "usage.json").read_text())
+            self.assertEqual(doc, {"ceiling": "five_hour=0.5,seven_day=0.75",
+                                   "night": "23:00-07:00,Europe/Oslo,five_hour=1"})
+            self.assertTrue(labd.write_usage_file(CFG))
+            self.assertIsNone(json.loads((Path(d) / "gateway" / "usage.json").read_text())["night"])
+
     def test_policy_has_no_secret_values(self):
         pol = labd.policy(CFG)
         sources = [s["source"] for s in pol["secrets"]]
@@ -494,6 +510,46 @@ class Sync(unittest.TestCase):
                 out = lab.github_activity()
         self.assertEqual([(a["kind"], a["number"]) for a in out["asks"]], [("user-test", 4), ("weekend-summary", 9)])
         self.assertIn("q=org:BooperLab is:open label:weekend-summary,user-blocker,user-test", calls[-1])
+
+    def test_with_limits(self):
+        cfg = {"org": "BooperLab", "ceiling": "five_hour=0.5,seven_day=0.95", "weekly_share": 0.75,
+               "night": {"hours": "23:00-07:00", "limits": "five_hour=1"}}
+        out = lab.with_limits(cfg, {"five_hour": 0.4, "night_five_hour": 0.9, "weekly_share": 0.6})
+        self.assertEqual(out["ceiling"], "five_hour=0.4,seven_day=0.95")
+        self.assertEqual(out["night"], {"hours": "23:00-07:00", "limits": "five_hour=0.9"})
+        self.assertEqual(out["weekly_share"], 0.6)
+        self.assertEqual(cfg["ceiling"], "five_hour=0.5,seven_day=0.95")  # not changed in place
+        self.assertEqual(lab.with_limits(cfg, {"seven_day": 0.333})["ceiling"], "five_hour=0.5,seven_day=0.33")
+        for bad in ({}, [], {"five_hour": 0}, {"five_hour": 1.5}, {"five_hour": "0.5"}, {"five_hour": True},
+                    {"org": 1}, {"max_runs": 0.5}, {"five_hour": float("nan")}):
+            with self.assertRaises(lab.LabError, msg=bad):
+                lab.with_limits(cfg, bad)
+        with self.assertRaises(lab.LabError):
+            lab.with_limits({"ceiling": "five_hour=0.5,seven_day=0.95"}, {"night_five_hour": 1})
+
+    def test_a_limits_request_saves_the_config_and_tells_the_gateway(self):
+        with tempfile.TemporaryDirectory() as d:
+            home, lab_dir = Path(d) / "home", Path(d) / "wb"
+            home.mkdir()
+            (home / "config.json").write_text(json.dumps({"org": "BooperLab", "ceiling": "five_hour=0.5,seven_day=0.95"}))
+            (lab_dir / "requests").mkdir(parents=True)
+            rid = "0123456789abcdef"
+            (lab_dir / "requests" / f"{rid}.json").write_text('{"action": "limits", "limits": {"five_hour": 0.3}}')
+            with mock.patch.object(lab, "LAB_HOME", home), \
+                 mock.patch.object(lab, "write_root_file") as root, \
+                 mock.patch.object(lab, "labd", return_value=done("usage limits changed")) as call:
+                lab.handle_requests(lab_dir)
+            self.assertEqual(json.loads((home / "config.json").read_text())["ceiling"], "five_hour=0.3,seven_day=0.95")
+            self.assertEqual(root.call_args.args[0], "/etc/lab/config.json")
+            self.assertEqual(call.call_args.args[0], "limits")
+            result = json.loads((lab_dir / "results" / f"{rid}.json").read_text())
+            self.assertTrue(result["ok"])
+            # A bad one changes nothing.
+            (lab_dir / "requests" / f"{rid}.json").write_text('{"action": "limits", "limits": {"five_hour": 3}}')
+            with mock.patch.object(lab, "LAB_HOME", home), mock.patch.object(lab, "write_root_file") as root:
+                lab.handle_requests(lab_dir)
+            root.assert_not_called()
+            self.assertFalse(json.loads((lab_dir / "results" / f"{rid}.json").read_text())["ok"])
 
     def test_only_start_and_stop_are_carried_out(self):
         with tempfile.TemporaryDirectory() as d:
