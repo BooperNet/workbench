@@ -1410,6 +1410,42 @@ class PreviewContainers(unittest.TestCase):
             self.assertEqual(self.runs("wb-t-preview"), [])
 
 
+class LabPreview(PreviewContainers):
+    """wb lab-preview: the autonomous lab's one sidecar."""
+
+    def lab(self, state):
+        with mock.patch.object(wb, "load_config", return_value=CFG), redirect_stdout(io.StringIO()):
+            wb.cmd_lab_preview(SimpleNamespace(state=state))
+
+    def test_on(self):
+        self.lab("on")
+        self.assertEqual(len(self.runs("wb-preview-router")), 1)
+        [side] = self.runs(wb.LAB_PREVIEW)
+        nets = [side[i + 1] for i, a in enumerate(side) if a == "--network"]
+        self.assertEqual(nets, ["boopernet-tunnel"])  # no workbench network
+        self.assertIn("reverse:http://host.containers.internal:8480@8080", side)
+        self.assertIn("preview_lab_domain=boopernet.dev", side)
+        self.assertIn("preview_role=sidecar", side)
+        self.assertIn("--read-only", side)
+        self.assertFalse(any(a.startswith("preview_host=") for a in side))
+        self.assertFalse(any("wb_claude" in a or "github" in a for a in side))
+
+    def test_on_again_keeps_it(self):
+        self.containers.update({wb.LAB_PREVIEW: "running", "wb-preview-router": "running"})
+        self.lab("on")
+        self.assertEqual(self.runs(wb.LAB_PREVIEW), [])
+
+    def test_off(self):
+        self.containers[wb.LAB_PREVIEW] = "running"
+        self.lab("off")
+        self.assertNotIn(wb.LAB_PREVIEW, self.containers)
+
+    def test_no_workbench_named_lab(self):
+        with mock.patch.object(wb, "load_config", return_value=CFG):
+            with self.assertRaisesRegex(wb.WbError, "reserved"):
+                wb.cmd_create(SimpleNamespace(name="lab"))
+
+
 class TrustedAuthors(unittest.TestCase):
     def test_list(self):
         def of(**gh):

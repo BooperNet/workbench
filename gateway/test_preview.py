@@ -50,6 +50,25 @@ class Routing(unittest.TestCase):
             self.assertIsNone(preview.route(host, "boopernet.dev"), host)
 
 
+class LabRouting(unittest.TestCase):
+    def test_lab_hosts_go_to_the_lab_sidecar(self):
+        for host in ("lab-shop.boopernet.dev", "LAB-Shop.boopernet.dev:443", "lab-a1-b.boopernet.dev"):
+            self.assertEqual(preview.route(host, "boopernet.dev"), preview.LAB_SIDECAR, host)
+            self.assertTrue(preview.is_lab_host(host.split(":")[0], "boopernet.dev"), host)
+
+    def test_not_lab_hosts(self):
+        for host in ("lab.boopernet.dev", "lab-.boopernet.dev", "lab-a.b.boopernet.dev",
+                     "lab-web.boopernet.dev.evil.com", "lab-1abc.boopernet.dev",
+                     "lab-abcdefghijklmnopqrstu.boopernet.dev", "xlab-web.boopernet.dev",
+                     "lab-web%2e.boopernet.dev", "lab-_x.boopernet.dev"):
+            self.assertNotEqual(preview.route(host, "boopernet.dev"), preview.LAB_SIDECAR, host)
+            self.assertFalse(preview.is_lab_host(host, "boopernet.dev"), host)
+
+    def test_workbench_names_cant_take_the_lab_sidecar(self):
+        # pv-lab would be wb-lab-preview too, so `wb` must refuse a workbench named lab.
+        self.assertEqual(preview.route("pv-lab.boopernet.dev", "boopernet.dev"), preview.LAB_SIDECAR)
+
+
 class Tokens(unittest.TestCase):
     def setUp(self):
         self.fetches = 0
