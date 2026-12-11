@@ -156,11 +156,29 @@ def gateway_running() -> bool:
     return r.returncode == 0 and r.stdout.strip() == "true"
 
 
+USAGE_FILE = "/etc/gateway/usage.json"  # in the gateway; STATE/gateway/usage.json here
+
+
+def write_usage_file(cfg: dict) -> bool:
+    """The gateway's usage limits from the config. It re-reads them within a
+    second, so a change needs no restart. True if they changed."""
+    doc = json.dumps({"ceiling": cfg["ceiling"], "night": night_env(cfg) if cfg.get("night") else None}).encode()
+    path = STATE / "gateway" / "usage.json"
+    if path.exists() and path.read_bytes() == doc:
+        return False
+    tmp = path.with_name(".usage.json.new")
+    tmp.write_bytes(doc)
+    tmp.chmod(0o644)  # read by the gateway's unprivileged user; holds no secrets
+    tmp.replace(path)
+    return True
+
+
 def start_gateway(cfg: dict) -> None:
     (STATE / "gateway").mkdir(mode=0o700, exist_ok=True)
     pol = STATE / "gateway" / "policy.json"
     pol.write_text(json.dumps(policy(cfg), indent=1))
     pol.chmod(0o644)  # read by the gateway's unprivileged user; holds no secrets
+    write_usage_file(cfg)
     for s in (SECRET_APP_KEY, SECRET_CLAUDE):
         if sh("podman", "secret", "exists", s, check=False).returncode != 0:
             raise LabError(f"the Podman secret {s} is missing; run `bin/lab secrets`")
@@ -176,6 +194,7 @@ def start_gateway(cfg: dict) -> None:
        "-p", f"127.0.0.1:{GW_PORT}:8080",
        "-e", f"WB_LAB_ORG={cfg['org']}", "-e", f"WB_USAGE_CEILING={cfg['ceiling']}",
        *(["-e", f"WB_USAGE_NIGHT={night_env(cfg)}"] if cfg.get("night") else []),
+       "-e", f"WB_USAGE_FILE={USAGE_FILE}",
        "--tmpfs", "/tmp:size=16m", "--tmpfs", "/run/gateway:size=1m,mode=0700,U",
        "-v", f"{STATE / 'gateway'}:/etc/gateway:ro,Z,U",
        "-v", f"{STATE / 'ca'}:/ca:Z,U", "-v", f"{STATE / 'logs'}:/logs:Z,U",
@@ -767,6 +786,24 @@ def tail_log(n: int) -> list[dict]:
     return out
 
 
+def limits_view(cfg: dict) -> dict:
+    """The settings the user can change from the control panel (`bin/lab limits`)."""
+    day = dict(p.split("=") for p in cfg["ceiling"].replace(" ", "").split(","))
+    n = cfg.get("night")
+    night = dict(p.split("=") for p in n["limits"].replace(" ", "").split(",")) if n else {}
+    return {"weekly_share": cfg.get("weekly_share"), "five_hour": float(day["five_hour"]),
+            "seven_day": float(day["seven_day"]),
+            "night_five_hour": float(night["five_hour"]) if "five_hour" in night else None,
+            "night_hours": n["hours"] if n else None}
+
+
+def cmd_limits(_: argparse.Namespace) -> None:
+    """Hand the config's limits to the running gateway (after `bin/lab limits`)."""
+    cfg = config()
+    changed = write_usage_file(cfg)
+    log(f"usage limits {'changed' if changed else 'unchanged'}: {json.dumps(limits_view(cfg))}")
+
+
 def cmd_gateway(_: argparse.Namespace) -> None:
     """Recreate the gateway, for a new image, policy or secret."""
     sh("podman", "rm", "-f", GW, check=False)
@@ -839,7 +876,7 @@ def cmd_export(_: argparse.Namespace) -> None:
         "at_ceiling_recently": bool(cu) or recently_at_ceiling(ceiling_backoff(cfg)),
         "ceiling_until": cu and datetime.fromtimestamp(cu, timezone.utc).isoformat(timespec="seconds"),
         "ceiling": current_ceiling(cfg, time.time()), "night": night_active(cfg, time.time()),
-        "max_runs": cfg["max_runs"], "pace": pc, "waiting": waiting_for(pc),
+        "max_runs": cfg["max_runs"], "limits": limits_view(cfg), "pace": pc, "waiting": waiting_for(pc),
         "usage": usage and {"ts": usage.get("ts"), "readable": usage.get("readable"),
                             "windows": usage.get("windows")},
         "runs": runs, "walls": walls, "services": services,
@@ -881,7 +918,7 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="labd")
     sub = p.add_subparsers(dest="cmd", required=True)
     for c in ("build", "install", "gateway", "probe", "start", "stop", "tick", "run", "attach",
-              "status", "unlock", "export"):
+              "status", "unlock", "export", "limits"):
         sub.add_parser(c)
     sub.add_parser("runlog").add_argument("name")
     args = p.parse_args(argv)

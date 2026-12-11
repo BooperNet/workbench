@@ -3,7 +3,7 @@
 // `bin/lab sync` on the Mac (about once a minute); start and stop are requests
 // that sync carries out. Anything the agents wrote is shown as untrusted.
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { LabAsk, LabRun, LabView, RunEvent } from "../../shared/types";
+import type { LabAsk, LabLimits, LabRun, LabView, RunEvent } from "../../shared/types";
 import { Card, Empty, Icon, Meter, Pill, Section, Untrusted, type Tone } from "../components/ui";
 import { clock, relTime } from "../format";
 import { lab as api } from "../live";
@@ -40,6 +40,7 @@ export function Lab() {
   const [error, setError] = useState<string>();
   const [confirm, setConfirm] = useState<"start" | "stop">();
   const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState(false);
 
   const load = useCallback(async () => {
     if (!live) return;
@@ -64,6 +65,24 @@ export function Lab() {
     try {
       await api.power(action);
       actions.mockToast(`Asked the Mac to ${action} the lab; it happens within a minute`);
+      await load();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveLimits = async (limits: Partial<Omit<LabLimits, "nightHours">>) => {
+    if (!live) {
+      setEditing(false);
+      return actions.mockToast("Mockup: would ask the Mac for new limits");
+    }
+    setBusy(true);
+    try {
+      await api.limits(limits);
+      setEditing(false);
+      actions.mockToast("Asked the Mac for new limits; they apply within a minute");
       await load();
     } catch (e) {
       setError((e as Error).message);
@@ -118,15 +137,19 @@ export function Lab() {
             </div>
           )}
         </div>
-        {pending && <p className="small muted"><Icon name="clock" size={13} /> Asked to {pending.action} {relTime(pending.at)}; the Mac carries it out within a minute.</p>}
+        {pending && <p className="small muted"><Icon name="clock" size={13} /> {pending.action === "limits" ? "Asked for new limits" : `Asked to ${pending.action}`} {relTime(pending.at)}; the Mac carries it out within a minute.</p>}
         {!pending && last?.result && (
           <p className={`small ${last.result.ok ? "muted" : "warn-text"}`}>
-            {last.action === "stop" ? "Stop" : "Start"} {last.result.ok ? "done" : "failed"} {relTime(last.result.at)}
+            {{ stop: "Stop", start: "Start", limits: "New limits" }[last.action]} {last.result.ok ? "done" : "failed"} {relTime(last.result.at)}
             {!last.result.ok && <>: <span className="mono">{last.result.message}</span></>}
           </p>
         )}
         {view?.state === "locked" && <p className="small">The gateway locked the lab after repeated refused or leaking requests. Look at the walls below, then run <span className="mono">bin/lab unlock</span> on the Mac.</p>}
         {view?.ceiling && <Usage v={view} />}
+        {view?.limits && (editing
+          ? <LimitsForm limits={view.limits} busy={busy} onCancel={() => setEditing(false)} onSave={(l) => void saveLimits(l)} />
+          : <div className="actions"><button className="btn" disabled={busy || !!pending} onClick={() => setEditing(true)}>
+              Change limits</button></div>)}
         <p className="fine">The kill switch also works from the Mac: <span className="mono">bin/lab stop</span>.</p>
       </Card>
 
@@ -255,6 +278,51 @@ function Usage({ v }: { v: LabView }) {
       {p && <p className="fine">{p.active ? "Inside its active hours." : "Outside its active hours: running runs finish, new ones wait."}{p.weekResets ? ` The week resets ${dayTime(p.weekResets)}.` : ""}</p>}
       {v.usage?.ts && <p className="fine">Usage as of {relTime(v.usage.ts)}, from the gateway's last model reply.{v.usage.readable ? "" : " It couldn't be read, so the lab's model requests are refused."}</p>}
     </div>
+  );
+}
+
+type LimitKey = Exclude<keyof LabLimits, "nightHours">;
+
+/** The usage limits, in whole percent. Only the changed ones are sent. */
+function LimitsForm({ limits, busy, onCancel, onSave }: {
+  limits: LabLimits; busy: boolean; onCancel: () => void; onSave: (l: Partial<Record<LimitKey, number>>) => void;
+}) {
+  const fields: [LimitKey, string, string][] = [
+    ["weeklyShare", "The lab's weekly share", "Paced evenly over its active hours: it waits when it's ahead."],
+    ["fiveHour", limits.nightHours ? "5-hour limit, day" : "5-hour limit", "It stops when the 5-hour window, your use included, gets here."],
+    ...(limits.nightFiveHour !== undefined ? [["nightFiveHour", `5-hour limit, night (${limits.nightHours ?? "night"})`,
+      "The same, while you sleep."] as [LimitKey, string, string]] : []),
+    ["sevenDay", "Weekly limit", "It stops when the weekly window, your use included, gets here."],
+  ];
+  const shown = fields.filter(([k]) => limits[k] !== undefined);
+  const [text, setText] = useState<Record<string, string>>(
+    Object.fromEntries(shown.map(([k]) => [k, String(Math.round(limits[k]! * 100))])));
+  const parsed = Object.fromEntries(shown.map(([k]) => {
+    const t = text[k]?.trim() ?? "";
+    const n = /^\d{1,3}$/.test(t) ? Number(t) : NaN;
+    return [k, n >= 5 && n <= 100 ? n / 100 : undefined];
+  })) as Partial<Record<LimitKey, number>>;
+  const bad = shown.filter(([k]) => parsed[k] === undefined).map(([k]) => k);
+  const changed = Object.fromEntries(shown.flatMap(([k]) =>
+    parsed[k] !== undefined && Math.round(parsed[k]! * 100) !== Math.round(limits[k]! * 100) ? [[k, parsed[k]]] : []));
+  return (
+    <form className="lab-limits" onSubmit={(e) => { e.preventDefault(); if (!bad.length && Object.keys(changed).length) onSave(changed); }}>
+      <div className="lab-limits-grid">
+        {shown.map(([k, name, help]) => (
+          <label key={k} className="field">
+            <span>{name}</span>
+            <div className="row gap-s"><input type="number" inputMode="numeric" min={5} max={100} step={1} value={text[k]}
+              aria-invalid={bad.includes(k)} onChange={(e) => setText({ ...text, [k]: e.target.value })} /><span className="muted">%</span></div>
+            {bad.includes(k) ? <small className="error">From 5 to 100.</small> : <small className="muted">{help}</small>}
+          </label>
+        ))}
+      </div>
+      <p className="fine">They're saved in the lab's config on the Mac, and the gateway applies them within a minute without stopping a run.</p>
+      <div className="actions">
+        <button type="button" className="btn" onClick={onCancel}>Cancel</button>
+        <button type="submit" className="btn primary" disabled={busy || !!bad.length || !Object.keys(changed).length}>Save</button>
+      </div>
+    </form>
   );
 }
 

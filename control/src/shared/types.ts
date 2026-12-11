@@ -618,8 +618,17 @@ export interface LabActivity {
   state: string; merged: boolean; user?: string; updated: Iso; url: string;
 }
 
+export interface LabLimits {
+  /** The lab's share of the weekly window, paced over its active hours. */
+  weeklyShare?: number;
+  /** The gateway stops the lab at these (anyone's use counts). */
+  fiveHour: number; sevenDay: number;
+  /** The 5-hour limit during the night hours, if there are any. */
+  nightFiveHour?: number; nightHours?: string;
+}
+
 export interface LabRequest {
-  id: string; action: "start" | "stop"; at: Iso; pending: boolean;
+  id: string; action: "start" | "stop" | "limits"; at: Iso; pending: boolean;
   result?: { ok: boolean; message: string; at: Iso };
 }
 
@@ -633,6 +642,8 @@ export interface LabView {
   maxRuns?: number;
   /** The gateway's limits right now (the night's, at night). */
   ceiling?: { five_hour: number; seven_day: number };
+  /** The usage limits you set (fractions); `bin/lab limits` or the Lab tab. */
+  limits?: LabLimits;
   /** When the window holding the lab back resets, if it's at its limit. */
   ceilingUntil?: Iso;
   night?: boolean;

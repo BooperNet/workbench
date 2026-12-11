@@ -55,6 +55,11 @@ How much the lab may use:
 - `ceiling` is the gateway's hard limit, and `night` replaces some of its
   limits during those hours. The weekly limit is only a backstop: it counts
   the user's use too, so with a 0.75 share it has to sit above 0.75.
+- The four numbers (`weekly_share`, the day and night 5-hour limits, the
+  weekly limit) can also be changed from the Lab tab or with `bin/lab limits
+  five_hour=40 ...` (percent). Either one saves them in this config.json,
+  copies it into the VM, and labd hands them to the gateway in
+  `usage.json`, which it re-reads without a restart. Hours stay here.
 
 To see what the agents deploy, turn on the lab's preview in the main Podman
 machine once: `bin/wb lab-preview on`. Then `https://lab-<name>.boopernet.dev`
@@ -70,6 +75,7 @@ change is needed: the `*.boopernet.dev` route and Access app already cover it.
 | `bin/lab start` | Starts the gateway and the heartbeat (`lab-tick.timer`) |
 | `bin/lab stop` | **Kill switch:** stops the runs, the heartbeat and the gateway, so nothing gets out and no model calls are made. Deployed services keep running, without network. |
 | `bin/lab status` | The VM, gateway, lock, ceiling and runs |
+| `bin/lab limits [KEY=PERCENT ...]` | Shows or changes the usage limits; no gateway restart |
 | `bin/lab note -m TEXT` | A note every run reads with the charter. `--clear` removes it; no flag opens `$EDITOR`. |
 | `bin/lab run` | One run now |
 | `bin/lab attach` | An interactive Claude session in the lab, with the same walls |
@@ -113,7 +119,7 @@ The LaunchAgent runs this checkout's `bin/lab`.
 | Egress | nftables table `labwall`: `lab` may open new connections only to the gateway on `127.0.0.1:3128`. The rule matches the *original* destination, because Podman forwards the port first. It covers IPv4, IPv6, the Mac and DNS. Every `lab` container gets the gateway at its own `127.0.0.1:3128` (pasta `-T`). |
 | Wall loads first | `lab`'s systemd manager requires `nftables.service`. |
 | DNS | `systemd-resolved` and its sockets are masked: any user could reach its socket and look names up through it. |
-| Gateway | `lab-gw` in root's Podman, in its own user namespace (`--userns=auto`). `WB_LAB_ORG`: GitHub denylist (`gateway/lab_guard.py`). `WB_USAGE_CEILING`: model requests refused at the lab's share (`gateway/usage_ceiling.py`). Runs get placeholders, never credentials. |
+| Gateway | `lab-gw` in root's Podman, in its own user namespace (`--userns=auto`). `WB_LAB_ORG`: GitHub denylist (`gateway/lab_guard.py`). `WB_USAGE_CEILING`: model requests refused at the lab's share (`gateway/usage_ceiling.py`); `WB_USAGE_FILE` changes those limits while it runs. Runs get placeholders, never credentials. |
 | No privileges | `lab` isn't in `wheel` and can't read other homes. |
 
 Run containers have SELinux labels off (`label=disable`) so the agent can use

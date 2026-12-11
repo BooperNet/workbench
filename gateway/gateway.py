@@ -39,7 +39,8 @@ cache can serve stale content to a long-running process for several seconds.
   private and inside its org), and there's no request API, because nobody
   approves anything in the lab. With WB_USAGE_CEILING, model requests are
   refused while the subscription is used past the lab's share
-  (usage_ceiling.py). Both are set when the container starts, never by policy.
+  (usage_ceiling.py). Both are set when the container starts, never by policy;
+  WB_USAGE_FILE lets labd change the limits later.
 
 The workbench never sees real credentials. Secret sources are files mounted
 into this container (Podman secrets) or GitHub App installation tokens minted
@@ -69,7 +70,7 @@ import decoys
 import github_guard
 import lab_guard
 import leak_check
-from usage_ceiling import Night, UsageCeiling, parse_limits
+from usage_ceiling import Night, UsageCeiling, parse_limits, parse_usage_file
 from agent_api import AGENT_HOST, AgentApi
 
 log = logging.getLogger(__name__)
@@ -605,6 +606,8 @@ class Gateway:
         night = os.environ.get("WB_USAGE_NIGHT", "").strip()
         self.ceiling = UsageCeiling(parse_limits(ceiling), night=Night(night) if night else None) \
             if ceiling else None
+        self.usage_file = os.environ.get("WB_USAGE_FILE", "").strip() or None
+        self._usage_raw: bytes | None = None
         self._usage_logged = 0.0
 
     # options -------------------------------------------------------------
@@ -651,6 +654,7 @@ class Gateway:
             return
         self._policy_checked = now
         self.reload_decoys()
+        self.reload_usage()
         raw = self._policy_raw
         try:
             try:
@@ -676,6 +680,31 @@ class Gateway:
             except (ValueError, KeyError, TypeError, AttributeError) as e:
                 log.error(f"policy expired and its successor is invalid, denying all: {e}")
                 self.policy, self._policy_doc = Policy(), {}
+
+    def reload_usage(self) -> None:
+        """Apply new usage limits from WB_USAGE_FILE. Missing or broken: the
+        current ones stay. Only with a ceiling: the file can't turn one on."""
+        if not self.ceiling or not self.usage_file:
+            return
+        try:
+            with open(self.usage_file, "rb") as f:
+                raw = f.read()
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            log.warning(f"usage limits unreadable, keeping the current ones: {e}")
+            return
+        if raw == self._usage_raw:
+            return
+        self._usage_raw = raw
+        try:
+            limits, night = parse_usage_file(raw)
+        except (ValueError, TypeError, KeyError) as e:
+            log.error(f"invalid usage limits, keeping the current ones: {e}")
+            return
+        self.ceiling.set_limits(limits, night)
+        self.record({"event": "usage_limits", "limits": limits,
+                     "night": night and {"limits": night.limits}})
 
     def reload_decoys(self) -> None:
         """Apply a new decoys file. Missing or broken: the last good one stays."""

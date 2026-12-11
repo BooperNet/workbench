@@ -1116,6 +1116,21 @@ class Lab(Base):
              "model_api": True, "source": {"type": "file", "path": self.policy + ".secret"}}])
         self.addon.reload(force=True)
 
+    def test_usage_limits_change_from_the_file(self):
+        path = self.policy + ".usage"
+        self.addon.usage_file = path
+        self.addon.reload_usage()  # missing: the start values stay
+        self.assertEqual(self.addon.ceiling.limits, {"five_hour": 0.4, "seven_day": 0.5})
+        with open(path, "w") as f:
+            json.dump({"ceiling": "five_hour=0.7,seven_day=0.9", "night": "23:00-07:00,UTC,five_hour=1"}, f)
+        self.addon.reload_usage()
+        self.assertEqual(self.addon.ceiling.limits, {"five_hour": 0.7, "seven_day": 0.9})
+        self.assertEqual(self.addon.ceiling.night.limits, {"five_hour": 1.0})
+        with open(path, "w") as f:
+            f.write('{"ceiling": "five_hour=5,seven_day=0.9"}')
+        self.addon.reload_usage()  # broken: the last good ones stay
+        self.assertEqual(self.addon.ceiling.limits, {"five_hour": 0.7, "seven_day": 0.9})
+
     async def test_lab_guard_replaces_the_allowlist(self):
         # The gated guard refuses a push to main; the lab allows it.
         f = await self.https("github.com", "/BooperLab/app.git/git-receive-pack", "POST",

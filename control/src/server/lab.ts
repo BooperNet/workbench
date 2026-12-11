@@ -1,7 +1,7 @@
 // The autonomous lab's tab (docs: autonomous-lab-plan.md). The lab runs in a
 // VM this server can't reach. `bin/lab sync`, on the Mac, copies its status,
 // run logs and GitHub activity to WB_HOME/lab every minute, and carries out
-// the start/stop requests this module leaves in WB_HOME/lab/requests. Nothing
+// the start/stop/limits requests this module leaves in WB_HOME/lab/requests. Nothing
 // inside the lab can write here.
 //
 // The runs' logs and the GitHub activity were written by the lab's agents:
@@ -9,7 +9,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { LabActivity, LabAsk, LabRequest, LabRun, LabService, LabView, LabWallHit, RunEvent } from "../shared/types.ts";
+import type { LabActivity, LabAsk, LabLimits, LabRequest, LabRun, LabService, LabView, LabWallHit, RunEvent } from "../shared/types.ts";
 import { CommandError } from "./exec.ts";
 import { parseStream, readJson } from "./state.ts";
 
@@ -18,6 +18,7 @@ const REQUEST_ID_RE = /^[0-9a-f]{16}$/;
 const STALE_MS = 3 * 60_000;
 const ANSWER_WITHIN_MS = 5 * 60_000;
 const KEEP_REQUESTS = 30;
+const ACTIONS: LabRequest["action"][] = ["start", "stop", "limits"];
 const ASK_KINDS: LabAsk["kind"][] = ["weekend-summary", "user-blocker", "user-test"];
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 
@@ -34,6 +35,8 @@ interface Status {
   version?: number; vm?: string; synced?: string; stopped?: boolean; gateway?: string;
   locked?: boolean; at_ceiling_recently?: boolean; ceiling?: string; max_runs?: number;
   night?: boolean; waiting?: string | null; ceiling_until?: string | null;
+  limits?: { weekly_share?: number | null; five_hour?: number; seven_day?: number;
+    night_five_hour?: number | null; night_hours?: string | null } | null;
   pace?: { active?: boolean; share?: number | null; used?: number; allowed?: number | null; week_resets?: number | null } | null;
   usage?: { ts?: string; readable?: boolean; windows?: Record<string, number> } | null;
   runs?: { name?: string; state?: string; summary?: Record<string, unknown> }[];
@@ -154,6 +157,10 @@ export class Lab {
     return {
       synced, stale, vm, state, gateway: str(s.gateway, 20), maxRuns: num(s.max_runs),
       ceiling: parseCeiling(s.ceiling), night: s.night === true, ceilingUntil: str(s.ceiling_until, 40),
+      limits: s.limits && num(s.limits.five_hour) !== undefined && num(s.limits.seven_day) !== undefined ? {
+        weeklyShare: num(s.limits.weekly_share), fiveHour: s.limits.five_hour!, sevenDay: s.limits.seven_day!,
+        nightFiveHour: num(s.limits.night_five_hour), nightHours: str(s.limits.night_hours, 20),
+      } : undefined,
       pace: s.pace && typeof s.pace.used === "number" ? {
         active: s.pace.active !== false, share: num(s.pace.share), used: s.pace.used, allowed: num(s.pace.allowed),
         weekResets: num(s.pace.week_resets) !== undefined ? new Date(s.pace.week_resets! * 1000).toISOString() : undefined,
@@ -177,20 +184,41 @@ export class Lab {
 
   /** Ask the Mac to start or stop the lab. `bin/lab sync` carries it out within a minute. */
   request(action: "start" | "stop"): { id: string } {
+    return this.leave(action, { action }, action === "stop" ? "asked to stop the lab" : "asked to start the lab");
+  }
+
+  /** Ask the Mac for new usage limits. It saves them in the lab's config, and the
+   * gateway applies them without a restart. */
+  setLimits(limits: Partial<Omit<LabLimits, "nightHours">>): { id: string } {
+    const keys = { weeklyShare: "weekly_share", fiveHour: "five_hour", sevenDay: "seven_day", nightFiveHour: "night_five_hour" } as const;
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(limits)) {
+      const key = keys[k as keyof typeof keys];
+      if (v === undefined) continue;
+      if (!key || typeof v !== "number" || !(v >= 0.05 && v <= 1)) throw new CommandError("Limits are from 5% to 100%", 400);
+      out[key] = Math.round(v * 100) / 100;
+    }
+    if (!Object.keys(out).length) throw new CommandError("No limits to change", 400);
+    const detail = Object.entries(out).map(([k, v]) => `${k}=${Math.round(v * 100)}%`).join(", ");
+    return this.leave("limits", { action: "limits", limits: out }, "asked to change the lab's usage limits", detail);
+  }
+
+  private leave(action: LabRequest["action"], body: object, what: string, detail?: string): { id: string } {
     if (this.requests().some((r) => r.pending && r.action === action)) {
-      throw new CommandError(`The lab was already asked to ${action}; wait for the answer`, 409);
+      throw new CommandError(action === "limits" ? "New limits were already asked for; wait for the answer"
+        : `The lab was already asked to ${action}; wait for the answer`, 409);
     }
     const id = randomBytes(8).toString("hex");
     const dir = join(this.dir, "requests");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const tmp = join(dir, `.${id}.tmp`);
-    writeFileSync(tmp, JSON.stringify({ action }), { mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify(body), { mode: 0o600 });
     renameSync(tmp, join(dir, `${id}.json`));
     const logPath = join(this.d.dataDir, "lab-requests.json");
     const log = readJson<{ id: string; action: string; at: string }[]>(logPath, []);
     log.unshift({ id, action, at: new Date(this.now()).toISOString() });
     writeFileSync(logPath, JSON.stringify(log.slice(0, KEEP_REQUESTS)), { mode: 0o600 });
-    this.d.audit(action === "stop" ? "asked to stop the lab" : "asked to start the lab", "lab");
+    this.d.audit(what, "lab", detail);
     return { id };
   }
 
@@ -198,13 +226,13 @@ export class Lab {
     const log = readJson<{ id: string; action: string; at: string }[]>(join(this.d.dataDir, "lab-requests.json"), []);
     const inbox = join(this.dir, "requests");
     const queued = new Set(existsSync(inbox) ? readdirSync(inbox).map((f) => f.replace(/\.json$/, "")) : []);
-    return log.filter((r) => REQUEST_ID_RE.test(r.id) && (r.action === "start" || r.action === "stop")).slice(0, 5).map((r) => {
+    return log.filter((r) => REQUEST_ID_RE.test(r.id) && ACTIONS.includes(r.action as LabRequest["action"])).slice(0, 5).map((r) => {
       const res = readJson<{ id?: string; ok?: boolean; message?: string; at?: string } | undefined>(
         join(this.dir, "results", `${r.id}.json`), undefined);
       const result = res && res.id === r.id
         ? { ok: res.ok === true, message: String(res.message ?? "").slice(0, 400), at: String(res.at ?? "") } : undefined;
       const pending = !result && (queued.has(r.id) || this.now() - Date.parse(r.at) < ANSWER_WITHIN_MS);
-      return { id: r.id, action: r.action as "start" | "stop", at: r.at, pending, result };
+      return { id: r.id, action: r.action as LabRequest["action"], at: r.at, pending, result };
     });
   }
 }
