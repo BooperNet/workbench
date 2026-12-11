@@ -1066,5 +1066,122 @@ class AppJwt(unittest.TestCase):
                                 padding.PKCS1v15(), hashes.SHA256())
 
 
+
+class Lab(Base):
+    """The lab's gateway: lab_guard instead of github_guard, no request API,
+    and the usage ceiling. Turned on by the environment at start."""
+
+    CLAUDE_PH = "wb-placeholder-claude_code"
+
+    async def asyncSetUp(self):
+        env = {"WB_LAB_ORG": "BooperLab", "WB_USAGE_CEILING": "five_hour=0.4,seven_day=0.5"}
+        old = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            await super().asyncSetUp()
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        write_policy(self.policy, secrets=[
+            {"name": "github", "placeholder": PH,
+             "hosts": ["github.com", "api.github.com"],
+             "source": {"type": "file", "path": self.policy + ".secret"}},
+            {"name": "claude_code", "placeholder": self.CLAUDE_PH, "hosts": ["api.anthropic.com"],
+             "model_api": True, "source": {"type": "file", "path": self.policy + ".secret"}}])
+        self.addon.reload(force=True)
+
+    async def test_lab_guard_replaces_the_allowlist(self):
+        # The gated guard refuses a push to main; the lab allows it.
+        f = await self.https("github.com", "/BooperLab/app.git/git-receive-pack", "POST",
+                             f"token {PH}", push("refs/heads/main"))
+        self.assertIsNone(f.response)
+        self.assertEqual(f.request.headers["authorization"], f"token {REAL}")
+        f = await self.https("api.github.com", "/orgs/BooperLab/repos", "POST",
+                             f"token {PH}", b'{"name": "a"}')
+        self.assertEqual(f.response.status_code, 403)
+        self.assertIn("public", f.response.get_text())
+        self.assertEqual(self.log_entries()[-1]["why"], "github-write")
+        f = await self.https("api.github.com", "/orgs/BooperLab/repos", "POST",
+                             f"token {PH}", b'{"name": "a", "private": true}')
+        self.assertIsNone(f.response)
+
+    async def test_leak_check_still_applies(self):
+        f = await self.https("api.github.com", "/repos/BooperLab/app/issues", "POST",
+                             f"token {PH}", json.dumps({"body": CLAUDE}).encode())
+        self.assertEqual(f.response.status_code, 403)
+        self.assertEqual(self.log_entries()[-1]["why"], "credential-leak")
+
+    async def test_no_request_api(self):
+        f = tflow.tflow(resp=False)
+        f.request.scheme, f.request.host, f.request.port = "http", gw.AGENT_HOST, 80
+        f.request.method, f.request.path = "POST", "/mcp"
+        await self.addon.request(f)
+        self.assertEqual(f.response.status_code, 404)
+
+    async def model(self, path="/v1/messages?beta=true"):
+        f = tflow.tflow(resp=False)
+        f.request.scheme, f.request.host, f.request.port = "https", "api.anthropic.com", 443
+        f.request.method, f.request.path = "POST", path
+        f.request.headers["host"] = "api.anthropic.com"
+        f.request.headers["authorization"] = f"Bearer {self.CLAUDE_PH}"
+        await self.addon.request(f)
+        return f
+
+    def answer(self, f, status=200, **usage):
+        f.response = gw.http.Response.make(status, b"", {"content-type": "application/json"})
+        for k, v in usage.items():
+            f.response.headers[f"anthropic-ratelimit-unified-{k}"] = str(v)
+        self.addon.responseheaders(f)
+
+    async def test_usage_ceiling(self):
+        resets = str(int(time.time()) + 3600)
+        f = await self.model()
+        self.assertIsNone(f.response)  # no reading yet: allowed, to get one
+        self.answer(f, **{"5h-utilization": 0.45, "5h-reset": resets,
+                          "7d-utilization": 0.1, "7d-reset": resets})
+        f = await self.model()
+        self.assertEqual(f.response.status_code, 429)
+        self.assertIn("five-hour", f.response.get_text())
+        self.assertEqual(self.log_entries()[-1]["why"], "usage-ceiling")
+        self.assertNotEqual(f.request.headers["authorization"], f"Bearer {REAL}")
+        # Not counted as a strike: a lab at its ceiling isn't misbehaving.
+        self.assertFalse(self.addon.locked)
+
+    async def test_usage_fails_closed(self):
+        f = await self.model()
+        self.answer(f)  # a reply without a reading
+        self.assertIsNone((await self.model()).response)  # one retry
+        self.assertEqual((await self.model()).response.status_code, 429)
+
+    async def test_only_successful_messages_are_read(self):
+        f = await self.model("/v1/messages/count_tokens")
+        self.answer(f)  # no reading, but this endpoint never has one
+        f = await self.model()
+        self.answer(f, status=529)  # an error reply has none either
+        self.assertIsNone((await self.model()).response)
+        self.assertIsNone((await self.model()).response)
+
+    async def test_bad_settings_stop_the_gateway(self):
+        for env in ({"WB_LAB_ORG": "Booper Lab"}, {"WB_USAGE_CEILING": "five_hour=2"}):
+            old = {k: os.environ.get(k) for k in env}
+            os.environ.update(env)
+            try:
+                with self.assertRaises(ValueError):
+                    gw.Gateway()
+            finally:
+                for k, v in old.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_gated_gateway_unchanged(self):
+        self.assertIsNone(gw.Gateway().lab_org)
+        self.assertIsNone(gw.Gateway().ceiling)
+
+
 if __name__ == "__main__":
     unittest.main()
