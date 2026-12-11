@@ -170,7 +170,9 @@ class GitHubAppSource:
 
     Each group is ``{"repositories": [names], "permissions": {...}}``. A
     request is served with the token of the group that holds its repository;
-    requests that name no repository get the first group's token.
+    requests that name no repository get the first group's token. A group
+    with no repositories is installation-wide and covers any repository not
+    named by another group.
     """
 
     def __init__(
@@ -204,6 +206,11 @@ class GitHubAppSource:
         name = repo.lower().split("/", 1)[-1]
         for i, g in enumerate(self.groups):
             if name in g["repositories"]:
+                return i
+        # A group naming no repositories gets an installation-wide token
+        # (the lab's), so it covers repositories created after start-up.
+        for i, g in enumerate(self.groups):
+            if not g["repositories"]:
                 return i
         return None
 
