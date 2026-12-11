@@ -175,19 +175,19 @@ def cmd_secrets(_: argparse.Namespace) -> None:
     """Pipes each value from pass-cli straight into `podman secret create` in
     the VM. It never passes through this process's variables or a file."""
     require_running()
-    for secret, (item, field) in SECRETS.items():
+    for podman_name, (item, field) in SECRETS.items():
         src = subprocess.Popen([PASS_CLI, "item", "view", "--vault-name", PASS_VAULT,
                                 "--item-title", item, "--field", field],
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         dst = subprocess.run([LIMACTL, "shell", "--workdir", "/", INSTANCE, "--", "sudo",
-                              "podman", "secret", "create", "--replace", secret, "-"],
+                              "podman", "secret", "create", "--replace", podman_name, "-"],
                              stdin=src.stdout, capture_output=True, text=True)
         assert src.stdout is not None
         src.stdout.close()
         if src.wait() != 0 or dst.returncode != 0:
-            raise LabError(f"couldn't load {secret} from \"{item}\" ({field}); "
+            raise LabError(f"couldn't load {podman_name} from \"{item}\" ({field}); "
                            "is pass-cli logged in?")
-        print(f"{secret}: loaded from {item!r}")
+        print(f"{podman_name}: loaded from Proton Pass")
 
 
 def cmd_charter(args: argparse.Namespace) -> None:
