@@ -32,6 +32,13 @@ isn't committed:
  "interval_minutes": 15, "max_runs": 2, "run_timeout_minutes": 60, "run_memory": "2g"}
 ```
 
+To see what the agents deploy, turn on the lab's preview in the main Podman
+machine once: `bin/wb lab-preview on`. Then `https://lab-<name>.boopernet.dev`
+goes, behind Access, through `wb-preview-router` to the `wb-lab-preview`
+sidecar. The sidecar checks your login and passes the request to the lab's
+ingress (`host.containers.internal:8480`) with its Host header. No `infra`
+change is needed: the `*.boopernet.dev` route and Access app already cover it.
+
 ## Running it
 
 | Command | What it does |

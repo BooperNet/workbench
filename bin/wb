@@ -11,6 +11,8 @@ A workbench is:
   wb-<name>-preview  preview sidecar, only while a preview is on (`wb preview`):
                      shows the workbench's port at https://pv-<name>.<domain>
   wb-preview-router  one for all previews, on the Tunnel's network
+  wb-lab-preview     the autonomous lab's services at https://lab-<name>.<domain>
+                     (`wb lab-preview on`), passed to the lab VM's ingress
 
 Host state (policy, CA, logs, run records) lives in $WB_HOME, default
 ~/.local/share/boopernet-workbench. Only the gateway mounts it; a workbench
@@ -90,6 +92,10 @@ SECRET_PREVIEW_AUD = "wb_preview_access_aud"
 SECRET_ALLOWED_EMAILS = "phone_remote_allowed_emails"
 
 PREVIEW_ROUTER = "wb-preview-router"
+# The autonomous lab's services, at lab-<name>.<domain> (bin/lab, lab/).
+LAB_PREVIEW = "wb-lab-preview"
+LAB_INGRESS = "http://host.containers.internal:8480"
+RESERVED_NAMES = {"lab": f"its preview sidecar would be {LAB_PREVIEW}, the lab's"}
 PREVIEW_PORT_LABEL = "dev.boopernet.workbench.preview-port"
 
 DEFAULT_CONFIG = {
@@ -1342,6 +1348,42 @@ def sync_preview(cfg: dict, wb: dict) -> str:
     return "on"
 
 
+def cmd_lab_preview(args: argparse.Namespace) -> None:
+    """The autonomous lab's services at lab-<name>.<domain>.
+
+    One sidecar for all of them, like a workbench's: it checks the Access
+    login, removes Access's headers and cookies, and passes the request to the
+    lab's ingress (Lima forwards the Mac's 127.0.0.1:8480 into the lab VM) with
+    its Host header. It's on the tunnel network only.
+    """
+    cfg = load_config()
+    if args.state == "off":
+        if exists("container", LAB_PREVIEW):
+            podman("rm", "-f", LAB_PREVIEW)
+        print("lab preview: off")
+        return
+    need_secret(SECRET_PREVIEW_AUD)
+    need_secret(SECRET_ALLOWED_EMAILS)
+    ensure_router(cfg)
+    if exists("container", LAB_PREVIEW):
+        if not outdated(LAB_PREVIEW, "WB_GATEWAY_IMAGE"):
+            podman("start", LAB_PREVIEW)
+            print(f"lab preview: on, https://lab-<name>.{cfg['preview']['domain']}")
+            return
+        podman("rm", "-f", LAB_PREVIEW)
+    p = cfg["preview"]
+    podman("run", "-d", "--name", LAB_PREVIEW, "--label", f"{LABEL}=_lab",
+           "--restart", "unless-stopped", *hardening(), "--memory", "128m",
+           "--network", p["network"], "--tmpfs", "/tmp:size=16m",
+           "--secret", f"{SECRET_PREVIEW_AUD},target=access_aud,uid=1000,mode=0400",
+           "--secret", f"{SECRET_ALLOWED_EMAILS},target=allowed_emails,uid=1000,mode=0400",
+           "--entrypoint", "mitmdump", GATEWAY_IMAGE,
+           *preview_args(f"reverse:{LAB_INGRESS}@8080"),
+           "--set", "preview_role=sidecar", "--set", f"preview_lab_domain={p['domain']}",
+           "--set", f"preview_team={p['team']}")
+    print(f"lab preview: on, https://lab-<name>.{p['domain']}")
+
+
 def try_sync_preview(cfg: dict, wb: dict) -> None:
     """For changes that aren't about the preview: a problem there is only reported."""
     try:
@@ -1875,6 +1917,8 @@ def cmd_create(args: argparse.Namespace) -> None:
     name = args.name
     if not NAME_RE.match(name):
         raise WbError("name: lower-case letters, digits and dashes, max 20 chars")
+    if name in RESERVED_NAMES:
+        raise WbError(f"{name} is reserved: {RESERVED_NAMES[name]}")
     if (wb_dir(name) / "workbench.json").exists():
         raise WbError(f"workbench {name} already exists")
     spec = read_spec(args.spec)
@@ -2830,6 +2874,10 @@ def cmd_destroy(args: argparse.Namespace) -> None:
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="wb", description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("lab-preview", help="show the autonomous lab at lab-<name>.<domain>")
+    s.add_argument("state", choices=["on", "off"])
+    s.set_defaults(func=cmd_lab_preview)
 
     s = sub.add_parser("init", help="write the config file and check secrets")
     s.set_defaults(func=cmd_init)

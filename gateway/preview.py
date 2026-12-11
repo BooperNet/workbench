@@ -11,6 +11,16 @@ a workbench's network except through its own sidecar:
   network only. It holds no secrets. It sends ``pv-<name>.<domain>`` to that
   workbench's sidecar and answers 404 to anything else. It never joins a
   workbench's network, so one workbench can't reach another's preview.
+- **The autonomous lab** shows its services at ``lab-<name>.<domain>``. The
+  router sends all of them to one more sidecar, ``wb-lab-preview``
+  (``preview_lab_domain`` set), which accepts any ``lab-<name>`` host, checks
+  the user the same way, and passes the request on to the lab's ingress with
+  its Host header, so the lab can route by name:
+
+  cloudflared ─▶ wb-preview-router ─▶ wb-lab-preview ─▶ host.containers.internal:8480
+                                                        (the Mac, forwarded by Lima to
+                                                        the lab VM's ingress)
+
 - **Sidecar** (``preview_role=sidecar``): one per workbench with a preview on,
   in reverse mode to that workbench's port. It verifies the Access JWT
   itself (signature, issuer, audience, email allowlist), so anything else on
@@ -36,6 +46,8 @@ log = logging.getLogger(__name__)
 
 NAME_RE = r"[a-z][a-z0-9-]{0,19}"
 PREFIX = "pv-"
+LAB_PREFIX = "lab-"
+LAB_SIDECAR = "wb-lab-preview"
 SIDECAR_PORT = 8080
 LEEWAY = 60  # seconds of clock skew allowed on exp and nbf
 KEYS_TTL = 3600
@@ -51,7 +63,14 @@ def route(host_header: str | None, domain: str) -> str | None:
     """The sidecar for a preview host name, or None if it isn't one."""
     host = (host_header or "").split(":", 1)[0]
     m = re.fullmatch(rf"{PREFIX}({NAME_RE})\.{re.escape(domain.lower())}", host.lower())
-    return f"wb-{m.group(1)}-preview" if m else None
+    if m:
+        return f"wb-{m.group(1)}-preview"
+    return LAB_SIDECAR if is_lab_host(host, domain) else None
+
+
+def is_lab_host(host: str, domain: str) -> bool:
+    return re.fullmatch(rf"{LAB_PREFIX}{NAME_RE}\.{re.escape(domain.lower())}",
+                        host.lower()) is not None
 
 
 def b64url(s: str) -> bytes:
@@ -179,6 +198,8 @@ class Preview:
         loader.add_option("preview_role", str, "", "router or sidecar")
         loader.add_option("preview_domain", str, "", "router: the domain under pv-<name>.")
         loader.add_option("preview_host", str, "", "sidecar: its own host name")
+        loader.add_option("preview_lab_domain", str, "",
+                          "lab sidecar: accept every lab-<name>.<this domain> host instead")
         loader.add_option("preview_team", str, "", "sidecar: the Access team domain")
         loader.add_option("preview_aud_file", str, "/run/secrets/access_aud", "sidecar")
         loader.add_option("preview_emails_file", str, "/run/secrets/allowed_emails", "sidecar")
@@ -191,8 +212,11 @@ class Preview:
         if o.preview_role == "router" and not o.preview_domain:
             raise ValueError("the router needs preview_domain")
         if o.preview_role == "sidecar":
-            if not (o.preview_host and o.preview_team):
-                raise ValueError("a sidecar needs preview_host and preview_team")
+            if not ((o.preview_host or o.preview_lab_domain) and o.preview_team):
+                raise ValueError("a sidecar needs preview_host (or preview_lab_domain) "
+                                 "and preview_team")
+            if o.preview_host and o.preview_lab_domain:
+                raise ValueError("a sidecar has preview_host or preview_lab_domain, not both")
             self.audience = read_one(o.preview_aud_file)
             self.emails = read_list(o.preview_emails_file)
             if not self.audience or not self.emails:
@@ -215,7 +239,12 @@ class Preview:
             return
         # sidecar
         req = flow.request
-        if (req.host_header or "").split(":", 1)[0].lower() != ctx.options.preview_host:
+        host = (req.host_header or "").split(":", 1)[0].lower()
+        if ctx.options.preview_lab_domain:
+            allowed = is_lab_host(host, ctx.options.preview_lab_domain)
+        else:
+            allowed = host == ctx.options.preview_host
+        if not allowed:
             flow.response = http.Response.make(404, b"No such preview.\n", {"content-type": "text/plain"})
             return
         token = req.headers.get("cf-access-jwt-assertion", "")
@@ -237,7 +266,7 @@ class Preview:
         cookies = [strip_cookies(c) for c in req.headers.get_all("cookie")]
         req.headers.set_all("cookie", [c for c in cookies if c])
         req.headers["x-forwarded-proto"] = "https"
-        req.headers["x-forwarded-host"] = ctx.options.preview_host
+        req.headers["x-forwarded-host"] = host
 
     @staticmethod
     def _kid(token: str) -> str | None:
