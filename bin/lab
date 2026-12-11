@@ -60,8 +60,8 @@ LAB_HOME = Path(os.environ.get("LAB_HOME", Path.home() / ".local/share/boopernet
 LABD = "/usr/local/lib/lab/src/lab/labd.py"
 PASS_CLI = os.environ.get("PASS_CLI", str(Path.home() / ".local/bin/pass-cli"))
 PASS_VAULT = "BooperNet"
-# Podman secret in the VM -> (Proton Pass item, field)
-SECRETS = {
+# Podman secret name in the VM -> (Proton Pass item title, field name)
+PASS_ITEMS = {
     "lab_github_app_key": ("BooperLab Github App", "Private Key"),
     "lab_claude_token": ("Claude token", "CLAUDE_CODE_OAUTH_TOKEN"),
 }
@@ -175,7 +175,7 @@ def cmd_secrets(_: argparse.Namespace) -> None:
     """Pipes each value from pass-cli straight into `podman secret create` in
     the VM. It never passes through this process's variables or a file."""
     require_running()
-    for podman_name, (item, field) in SECRETS.items():
+    for podman_name, (item, field) in PASS_ITEMS.items():
         src = subprocess.Popen([PASS_CLI, "item", "view", "--vault-name", PASS_VAULT,
                                 "--item-title", item, "--field", field],
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
