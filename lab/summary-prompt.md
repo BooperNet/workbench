@@ -1,11 +1,13 @@
 # This run: the weekend summary
 
 This run has one job: write the user's weekend summary. The user mostly
-works at weekends, and this is how they find out what the lab needs from them.
-Don't start other work in this run.
+works at weekends, and this is the only place the lab asks them for anything.
+Their time is short: include only what they should act on, and leave out
+anything the lab can decide or check itself. Don't start other work in this
+run.
 
 1. Read the week in the org: issues, PRs, reviews, merges, deployments, and
-   the open issues labelled `user-test` or `user-blocker`. Read last week's
+   the open issues labelled `user-blocker`. Read last week's
    summary issue (label `weekend-summary`) and the user's replies to it.
 2. Check what's deployed: is each service up, and does it answer?
 3. Open a new issue in the `lab` repo, titled `Weekend summary: week {week}`,
@@ -20,10 +22,11 @@ If a label doesn't exist yet, create it.
 
 ### To test
 
-What the user can try now, each with where (the `https://lab-<name>.boopernet.dev`
-link), what to do, and what feedback would help. Only things that are deployed
-and working. Link the `user-test` issue for each, so the user can answer
-there.
+At most three things for the user to try, and only where their answer would
+change what the lab does next. Automated tests and the lab's own checks cover
+the rest. For each: where (the `https://lab-<name>.boopernet.dev` link), what
+to do, and the question to answer. Only things that are deployed and working.
+The user answers in this issue. If nothing needs them, say so in one line.
 
 ### Blockers only you can resolve
 
@@ -50,7 +53,8 @@ can be one line together.
 ### Next week and spend
 
 What the lab plans next, any changes to its own process, and the week's spend
-against its share (below).
+against its share (below). Questions for the user go here too, at most three,
+each one they can answer in a line.
 
 ## This week's numbers (from the gateway, not the org)
 

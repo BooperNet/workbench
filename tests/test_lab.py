@@ -466,9 +466,13 @@ class WeekendSummary(unittest.TestCase):
         text = (ROOT / "lab" / "summary-prompt.md").read_text()
         for ph in ("{week}", "{numbers}", "{walls}"):
             self.assertIn(ph, text)
-        for label in ("user-test", "user-blocker", "weekend-summary"):
+        run_prompt = (ROOT / "lab" / "run-prompt.md").read_text()
+        for label in ("user-blocker", "weekend-summary"):
             self.assertIn(label, text)
-            self.assertIn(label, (ROOT / "lab" / "run-prompt.md").read_text())
+            self.assertIn(label, run_prompt)
+        # Only the summary asks the user for anything (runs remove the old label).
+        self.assertNotIn("user-test", text)
+        self.assertIn("Don't @-mention them", run_prompt)
 
 
 class Sync(unittest.TestCase):
@@ -508,8 +512,8 @@ class Sync(unittest.TestCase):
             (Path(d) / "config.json").write_text('{"org": "BooperLab"}')
             with mock.patch.object(lab, "LAB_HOME", Path(d)), mock.patch.object(lab, "run", side_effect=fake):
                 out = lab.github_activity()
-        self.assertEqual([(a["kind"], a["number"]) for a in out["asks"]], [("user-test", 4), ("weekend-summary", 9)])
-        self.assertIn("q=org:BooperLab is:open label:weekend-summary,user-blocker,user-test", calls[-1])
+        self.assertEqual([(a["kind"], a["number"]) for a in out["asks"]], [("weekend-summary", 9)])
+        self.assertIn("q=org:BooperLab is:open label:weekend-summary", calls[-1])
 
     def test_with_limits(self):
         cfg = {"org": "BooperLab", "ceiling": "five_hour=0.5,seven_day=0.95", "weekly_share": 0.75,
