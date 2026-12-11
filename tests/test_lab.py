@@ -318,6 +318,14 @@ class Pace(unittest.TestCase):
         p = labd.pace(PCFG, nxt + 61, [usage(nxt, 0.02, RESET + labd.WEEK), usage(nxt + 60, 0.03, RESET + labd.WEEK)])
         self.assertAlmostEqual(p["used"], 0.01)
 
+    def test_readings_without_a_reset_time_are_kept(self):
+        base = ts(2026, 12, 11, 10)
+        old = [{k: v for k, v in usage(base + i * 60, 0.20 + i / 100).items() if k != "resets"} for i in range(3)]
+        labd.pace(PCFG, base + 200, old)
+        p = labd.pace(PCFG, base + 300, [usage(base + 240, 0.23)])
+        self.assertAlmostEqual(p["used"], 0.03)
+        self.assertEqual(p["week_resets"], RESET)
+
     def test_night_ceiling(self):
         self.assertEqual(labd.current_ceiling(PCFG, ts(2026, 12, 11, 12)), "five_hour=0.5,seven_day=0.95")
         self.assertEqual(labd.current_ceiling(PCFG, ts(2026, 12, 11, 23)), "five_hour=1,seven_day=0.95")

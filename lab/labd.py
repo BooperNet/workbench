@@ -444,8 +444,11 @@ def update_pace(cfg: dict, events: list[dict], now: float) -> dict:
         reset = (e.get("resets") or {}).get("seven_day")
         if ts is None or not isinstance(used, (int, float)):
             continue
-        if isinstance(reset, (int, float)) and abs(reset - st.get("week_reset", 0)) > 3600:
-            st.update(week_reset=reset, lab_used=0.0, last=None)
+        if isinstance(reset, (int, float)):
+            if not st.get("week_reset"):
+                st["week_reset"] = reset  # the first reading that says when: keep the tally
+            elif abs(reset - st["week_reset"]) > 3600:
+                st.update(week_reset=reset, lab_used=0.0, last=None)
         last = st.get("last")
         if last and 0 <= ts - last["ts"] <= USAGE_GAP and used > last["used"] \
                 and in_span(span, ts, tz):
