@@ -598,7 +598,9 @@ export interface LabRun {
   state: "running" | "finished";
   started?: Iso;
   /** From the run's last result line (agent text). */
-  summary?: { result?: string; ok?: boolean; durationMs?: number; turns?: number };
+  summary?: { result?: string; ok?: boolean; durationMs?: number; turns?: number;
+    /** Stopped by the lab's usage ceiling. */
+    quota?: boolean };
 }
 
 export interface LabWallHit { ts: Iso; host: string; path?: string; why?: string; reason?: string; method?: string }
@@ -631,6 +633,8 @@ export interface LabView {
   maxRuns?: number;
   /** The gateway's limits right now (the night's, at night). */
   ceiling?: { five_hour: number; seven_day: number };
+  /** When the window holding the lab back resets, if it's at its limit. */
+  ceilingUntil?: Iso;
   night?: boolean;
   /** The lab's own use this week against its paced share. */
   pace?: { active: boolean; share?: number; used: number; allowed?: number; weekResets?: Iso };

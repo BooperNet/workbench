@@ -331,12 +331,26 @@ class Pace(unittest.TestCase):
         self.assertEqual(labd.current_ceiling(PCFG, ts(2026, 12, 11, 23)), "five_hour=1,seven_day=0.95")
         self.assertEqual(labd.night_env(PCFG), "23:00-07:00,Europe/Oslo,five_hour=1")
 
+    def test_ceiling_until_from_the_last_reading(self):
+        day = ts(2026, 12, 11, 15)  # 16:00 in Oslo: 5-hour limit 50%
+        reset5 = day + 3 * 3600
+        ev = [{"event": "usage", "ts": "x", "windows": {"five_hour": 0.57, "seven_day": 0.3},
+               "resets": {"five_hour": reset5, "seven_day": RESET}}]
+        self.assertEqual(labd.ceiling_until(PCFG, day, ev), reset5)
+        self.assertIsNone(labd.ceiling_until(PCFG, reset5 + 1, ev))          # it reset
+        self.assertIsNone(labd.ceiling_until(PCFG, ts(2026, 12, 11, 22, 30), [
+            {**ev[0], "resets": {"five_hour": ts(2026, 12, 12, 1), "seven_day": RESET}}]))  # night: 100%
+        ev[0]["windows"]["seven_day"] = 0.96
+        self.assertEqual(labd.ceiling_until(PCFG, reset5 + 1, ev), RESET)
+        self.assertIsNone(labd.ceiling_until(PCFG, day, [{"event": "usage", "windows": {"five_hour": 0.9}}]))
+
     def test_tick_waits_on_pace(self):
         with mock.patch.object(labd, "STOPPED", Path(self.d.name) / "stopped"), \
                 mock.patch.object(labd, "config", return_value=PCFG), \
                 mock.patch.object(labd, "start_gateway"), mock.patch.object(labd, "harvest"), \
                 mock.patch.object(labd, "locked", return_value=False), \
                 mock.patch.object(labd, "recently_at_ceiling", return_value=False), \
+                mock.patch.object(labd, "ceiling_until", return_value=None), \
                 mock.patch.object(labd, "running_runs", return_value=[]), \
                 mock.patch.object(labd, "start_run") as start:
             for why, n in (("pace", 0), ("off-hours", 0), (None, 1)):
@@ -422,6 +436,7 @@ class WeekendSummary(unittest.TestCase):
                 mock.patch.object(labd, "locked", return_value=False), \
                 mock.patch.object(labd, "recently_at_ceiling", return_value=False), \
                 mock.patch.object(labd, "summary_due", return_value=True), \
+                mock.patch.object(labd, "ceiling_until", return_value=None), \
                 mock.patch.object(labd, "start_summary") as summ, mock.patch.object(labd, "start_run") as run:
             with mock.patch.object(labd, "running_runs", return_value=["lab-run-x"]):
                 labd.cmd_tick(None)
@@ -449,7 +464,12 @@ class Sync(unittest.TestCase):
                         "num_turns": 4}),
         ])
         self.assertEqual(lab.run_summary(text),
-                         {"result": "Merged #6", "ok": True, "duration_ms": 900, "turns": 4})
+                         {"result": "Merged #6", "ok": True, "quota": False, "duration_ms": 900, "turns": 4})
+        refused = json.dumps({"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429,
+                              "result": "API Error · lab gateway: the lab's share of the subscription is used up"})
+        self.assertTrue(lab.run_summary(refused)["quota"])
+        long = json.dumps({"type": "result", "subtype": "success", "result": "Start. " + "x" * 5000})
+        self.assertTrue(lab.run_summary(long)["result"].startswith("Start. "))
         self.assertEqual(lab.run_summary("not json\n{broken"), {})
 
     def test_github_activity_lists_what_the_lab_asks(self):

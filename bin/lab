@@ -293,8 +293,11 @@ def run_summary(text: str) -> dict:
         except ValueError:
             continue
         if ev.get("type") == "result":
-            out = {**out, "result": str(ev.get("result", ""))[-600:],
+            result = str(ev.get("result", ""))
+            out = {**out, "result": result[:4000],
                    "ok": ev.get("subtype") == "success" and not ev.get("is_error"),
+                   # Stopped by the lab's usage ceiling (the gateway's 429).
+                   "quota": ev.get("api_error_status") == 429 and "lab's share" in result,
                    "duration_ms": ev.get("duration_ms"), "turns": ev.get("num_turns")}
     return out
 
@@ -393,6 +396,8 @@ def cmd_sync(args: argparse.Namespace) -> None:
             if log.returncode == 0:
                 write_atomic(local, log.stdout.encode())
                 summaries[name] = run_summary(log.stdout)
+        elif local.exists() and "quota" not in summaries.get(name, {}):
+            summaries[name] = run_summary(local.read_text(errors="replace"))  # from an older sync
         run_["summary"] = summaries.get(name, {})
     keep = {f"{x['name']}.jsonl" for x in status.get("runs", [])}
     for f in sorted(runs_dir.glob("lab-*.jsonl"))[:-KEEP_RUNS]:

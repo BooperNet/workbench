@@ -3,7 +3,7 @@ import type { EgressEntry } from "../../shared/types";
 import { EgressList } from "../components/EgressList";
 import { Empty, Section, Segmented } from "../components/ui";
 import { relTime } from "../format";
-import { go } from "../router";
+import { SecurityHead } from "./Access";
 import { actions, useStore } from "../store";
 
 /** ntfy settings. The topic is a secret: whoever has it can read the messages. */
@@ -47,11 +47,7 @@ export function Activity({ tab }: { tab: "audit" | "egress" }) {
 
   return (
     <div className="screen">
-      <header className="screen-head">
-        <h1>Activity</h1>
-        <Segmented label="Log" value={tab} onChange={(t) => go({ name: "activity", tab: t })}
-          options={[{ value: "audit", label: "Audit" }, { value: "egress", label: "Egress" }]} />
-      </header>
+      <SecurityHead tab={tab} />
       {tab === "audit" && <Notifications />}
       {tab === "audit" ? (
         <Section title="Audit log" action={

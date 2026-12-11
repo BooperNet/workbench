@@ -22,15 +22,14 @@ const NAV = [
   { key: "plans", label: "Plans", icon: "plan", to: { name: "plans" } },
   { key: "services", label: "Services", icon: "server", to: { name: "services" } },
   { key: "lab", label: "Lab", icon: "flask", to: { name: "lab" } },
-  { key: "access", label: "Access", icon: "shield", to: { name: "access", tab: "network" } },
-  { key: "activity", label: "Activity", icon: "activity", to: { name: "activity", tab: "audit" } },
+  { key: "access", label: "Security", icon: "shield", to: { name: "access", tab: "network" } },
 ] as const satisfies readonly { key: string; label: string; icon: string; to: Route }[];
 
 function section(r: Route): (typeof NAV)[number]["key"] {
   switch (r.name) {
     case "inbox": return "inbox";
     case "plans": case "plan": case "issue": case "unplanned": case "new-plan": case "plan-settings": case "ask-planner": case "proposal": return "plans";
-    case "activity": return "activity";
+    case "activity": return "access";
     case "services": return "services";
     case "lab": case "lab-run": return "lab";
     case "access": case "credential": return "access";

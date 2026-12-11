@@ -487,6 +487,26 @@ def pace(cfg: dict, now: float, events: list[dict] | None = None) -> dict | None
     return out
 
 
+def ceiling_until(cfg: dict, now: float, events: list[dict]) -> float | None:
+    """When the gateway's last reading says a model request would be refused
+    now: the time that window resets. None if it would be sent.
+
+    Usage windows only drop when they reset, so the last reading holds until
+    then. This keeps the tick from starting runs that are refused at once.
+    """
+    usage = next((e for e in reversed(events) if e.get("event") == "usage" and e.get("resets")), None)
+    if not usage:
+        return None
+    limits = {k: float(v) for k, v in (p.split("=") for p in current_ceiling(cfg, now).split(","))}
+    until = None
+    for name, used in (usage.get("windows") or {}).items():
+        reset = (usage.get("resets") or {}).get(name)
+        if isinstance(used, (int, float)) and isinstance(reset, (int, float)) \
+                and name in limits and used >= limits[name] and reset > now:
+            until = max(until or 0.0, float(reset))
+    return until
+
+
 def waiting_for(p: dict | None) -> str | None:
     """Why new runs wait on the schedule: 'off-hours', 'pace' or None."""
     if not p:
@@ -610,10 +630,14 @@ def cmd_tick(_: argparse.Namespace) -> None:
     if locked():
         log("the gateway is locked (kill switch); no new runs until `bin/lab unlock`")
         return
+    now = time.time()
+    until = ceiling_until(cfg, now, tail_log(4000))
+    if until:
+        log(f"at the usage ceiling until {datetime.fromtimestamp(until, tz_of(cfg)):%a %H:%M}; no new run")
+        return
     if recently_at_ceiling(ceiling_backoff(cfg)):
         log("at the usage ceiling; no new run")
         return
-    now = time.time()
     if summary_due(cfg, now):
         if not running_runs():
             start_summary(cfg, now)
@@ -777,6 +801,7 @@ def cmd_export(_: argparse.Namespace) -> None:
     cfg = config()
     log = tail_log(4000)
     pc = pace(cfg, time.time(), log)
+    cu = ceiling_until(cfg, time.time(), log)
     usage = next((e for e in reversed(log) if e.get("event") == "usage"), None)
     walls = [{k: e.get(k) for k in ("ts", "host", "path", "why", "reason", "method")}
              for e in log if e.get("action") == "deny"][-50:]
@@ -807,7 +832,8 @@ def cmd_export(_: argparse.Namespace) -> None:
         "timer": sh("systemctl", "is-active", "lab-tick.timer", check=False).stdout.strip(),
         "gateway": "running" if gateway_running() else "down",
         "locked": locked(),
-        "at_ceiling_recently": recently_at_ceiling(ceiling_backoff(cfg)),
+        "at_ceiling_recently": bool(cu) or recently_at_ceiling(ceiling_backoff(cfg)),
+        "ceiling_until": cu and datetime.fromtimestamp(cu, timezone.utc).isoformat(timespec="seconds"),
         "ceiling": current_ceiling(cfg, time.time()), "night": night_active(cfg, time.time()),
         "max_runs": cfg["max_runs"], "pace": pc, "waiting": waiting_for(pc),
         "usage": usage and {"ts": usage.get("ts"), "readable": usage.get("readable"),
