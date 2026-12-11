@@ -28,9 +28,25 @@ isn't committed:
  "permissions": {"...": "the installation's permissions"},
  "git_name": "booperlabs[bot]", "git_email": "<bot id>+booperlabs[bot]@users.noreply.github.com",
  "trusted": ["<your login>", "booperlabs[bot]"],
- "ceiling": "five_hour=0.5,seven_day=0.75",
- "interval_minutes": 2, "ceiling_backoff_minutes": 15, "model": "opus", "max_runs": 2, "run_timeout_minutes": 60, "run_memory": "2g"}
+ "ceiling": "five_hour=0.5,seven_day=0.95",
+ "timezone": "Europe/Oslo", "active": "Sun 23:00-Fri 23:00", "weekly_share": 0.75,
+ "night": {"hours": "23:00-07:00", "limits": "five_hour=1"},
+ "interval_minutes": 2, "ceiling_backoff_minutes": 15, "model": "opus", "max_runs": 1, "run_timeout_minutes": 60, "run_memory": "2g"}
 ```
+
+How much the lab may use:
+
+- `weekly_share` is the lab's share of the subscription's weekly window, spent
+  evenly over its active hours. By any moment it may have used
+  `weekly_share × (active hours so far this week / active hours in the week)`.
+  When it's ahead of that line, new runs wait; when it's behind, it catches
+  up. Its own use is the rise in the weekly reading between model replies a
+  few minutes apart, so the user's use between its bursts isn't counted.
+- `active` is a weekly span of local time (`timezone`): no runs start outside
+  it. Runs already going finish.
+- `ceiling` is the gateway's hard limit, and `night` replaces some of its
+  limits during those hours. The weekly limit is only a backstop: it counts
+  the user's use too, so with a 0.75 share it has to sit above 0.75.
 
 To see what the agents deploy, turn on the lab's preview in the main Podman
 machine once: `bin/wb lab-preview on`. Then `https://lab-<name>.boopernet.dev`

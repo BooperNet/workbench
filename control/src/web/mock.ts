@@ -560,7 +560,8 @@ export function mockLab(): LabView & { mockEvents: RunEvent[] } {
   const stamp = (min: number) => new Date(now - min * 60_000).toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
   return {
     synced: ago(0.5), stale: false, vm: "Running", state: "running", gateway: "running", maxRuns: 2,
-    ceiling: { five_hour: 0.5, seven_day: 0.75 },
+    ceiling: { five_hour: 0.5, seven_day: 0.95 }, night: false,
+    pace: { active: true, share: 0.75, used: 0.18, allowed: 0.24, weekResets: new Date(now + 4 * 86_400_000).toISOString() },
     usage: { ts: ago(1), readable: true, five_hour: 0.31, seven_day: 0.22 },
     org: "BooperLab",
     runs: [

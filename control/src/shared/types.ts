@@ -620,10 +620,14 @@ export interface LabView {
   synced?: Iso;
   stale: boolean;
   vm: string;
-  state: "running" | "stopped" | "locked" | "ceiling" | "vm-down" | "unknown";
+  state: "running" | "stopped" | "locked" | "ceiling" | "pace" | "off-hours" | "vm-down" | "unknown";
   gateway?: string;
   maxRuns?: number;
+  /** The gateway's limits right now (the night's, at night). */
   ceiling?: { five_hour: number; seven_day: number };
+  night?: boolean;
+  /** The lab's own use this week against its paced share. */
+  pace?: { active: boolean; share?: number; used: number; allowed?: number; weekResets?: Iso };
   usage?: { ts?: Iso; readable?: boolean; five_hour?: number; seven_day?: number };
   runs: LabRun[];
   walls: LabWallHit[];

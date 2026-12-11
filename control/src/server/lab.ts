@@ -32,6 +32,8 @@ export interface LabDeps {
 interface Status {
   version?: number; vm?: string; synced?: string; stopped?: boolean; gateway?: string;
   locked?: boolean; at_ceiling_recently?: boolean; ceiling?: string; max_runs?: number;
+  night?: boolean; waiting?: string | null;
+  pace?: { active?: boolean; share?: number | null; used?: number; allowed?: number | null; week_resets?: number | null } | null;
   usage?: { ts?: string; readable?: boolean; windows?: Record<string, number> } | null;
   runs?: { name?: string; state?: string; summary?: Record<string, unknown> }[];
   walls?: Record<string, unknown>[];
@@ -106,7 +108,8 @@ export class Lab {
     if (s.github_error) errors.push(`GitHub activity: ${s.github_error.slice(0, 200)}`);
     const vm = str(s.vm, 40) ?? "unknown";
     const state: LabView["state"] = vm !== "Running" ? "vm-down" : s.locked ? "locked"
-      : s.stopped ? "stopped" : s.at_ceiling_recently ? "ceiling" : "running";
+      : s.stopped ? "stopped" : s.at_ceiling_recently ? "ceiling"
+      : s.waiting === "off-hours" ? "off-hours" : s.waiting === "pace" ? "pace" : "running";
     const org = str(gh?.org, 60);
     const runs: LabRun[] = (s.runs ?? []).flatMap((r) => {
       const name = str(r.name, 60);
@@ -141,7 +144,11 @@ export class Lab {
     const w = s.usage?.windows ?? {};
     return {
       synced, stale, vm, state, gateway: str(s.gateway, 20), maxRuns: num(s.max_runs),
-      ceiling: parseCeiling(s.ceiling),
+      ceiling: parseCeiling(s.ceiling), night: s.night === true,
+      pace: s.pace && typeof s.pace.used === "number" ? {
+        active: s.pace.active !== false, share: num(s.pace.share), used: s.pace.used, allowed: num(s.pace.allowed),
+        weekResets: num(s.pace.week_resets) !== undefined ? new Date(s.pace.week_resets! * 1000).toISOString() : undefined,
+      } : undefined,
       usage: s.usage ? { ts: str(s.usage.ts, 40), readable: s.usage.readable === true,
         five_hour: num(w.five_hour), seven_day: num(w.seven_day) } : undefined,
       runs, walls, services, org, activity, repos, requests: this.requests(), errors,
