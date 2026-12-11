@@ -68,6 +68,9 @@ describe("lab view", () => {
         { name: "evil", url: "https://evil.example/" },
         { name: "js", url: "javascript:alert(1)" },
         { name: "nested", url: "https://lab-bike.boopernet.dev.evil.example" },
+        { name: "path", url: "https://lab-bike.boopernet.dev/x" },
+        { name: "creds", url: "https://user@lab-bike.boopernet.dev" },
+        { name: "upper", url: "https://LAB-bike.boopernet.dev" },
       ],
     }), {
       org: "BooperLab",
@@ -80,7 +83,8 @@ describe("lab view", () => {
     }).lab.view();
     expect(v.runs).toEqual([]);
     expect(v.services.map((s) => [s.name, s.url])).toEqual([
-      ["good", "https://lab-bike.boopernet.dev"], ["evil", undefined], ["js", undefined], ["nested", undefined]]);
+      ["good", "https://lab-bike.boopernet.dev"], ["evil", undefined], ["js", undefined], ["nested", undefined],
+      ["path", undefined], ["creds", undefined], ["upper", undefined]]);
     expect(v.activity.map((a) => a.number)).toEqual([1]);
     expect(v.repos.map((r) => r.name)).toEqual(["a"]);
   });

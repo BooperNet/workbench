@@ -76,10 +76,18 @@ export class Lab {
       ? u : undefined;
   }
 
+  /** https://lab-<name>.<domain>, nothing more (no path, port or credentials). */
   private serviceUrl(v: unknown): string | undefined {
     const u = str(v, 200);
-    const host = new RegExp(`^https://lab-[a-z][a-z0-9-]{0,19}\\.${this.domain.replace(/\./g, "\\.")}/?$`);
-    return u && host.test(u) ? u : undefined;
+    if (!u) return undefined;
+    let url: URL;
+    try { url = new URL(u); } catch { return undefined; }
+    const [label, ...rest] = url.hostname.split(".");
+    const ok = url.protocol === "https:" && !url.port && !url.username && !url.password
+      && url.pathname === "/" && !url.search && !url.hash
+      && /^lab-[a-z][a-z0-9-]{0,19}$/.test(label ?? "") && rest.join(".") === this.domain.toLowerCase()
+      && /^https:\/\/lab-[a-z0-9-]+\.[a-z0-9.-]+\/?$/.test(u);
+    return ok ? u : undefined;
   }
 
   view(): LabView {
