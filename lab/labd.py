@@ -62,8 +62,12 @@ ALLOW = [
     "ghcr.io", "pkg-containers.githubusercontent.com", "quay.io", "*.quay.io",
     # Debian and Alpine packages inside images
     "deb.debian.org", "security.debian.org", "dl-cdn.alpinelinux.org",
-    # Browsers for Playwright tests
+    # Browsers for Playwright tests. `npx playwright install` is redirected to
+    # storage.googleapis.com, which isn't allowed: any bucket there could take
+    # uploads. Microsoft's registry has Playwright images with the browsers in
+    # (mcr.microsoft.com/playwright:v<version>); pulls only, its blobs on *.data.
     "cdn.playwright.dev", "playwright.download.prss.microsoft.com",
+    "mcr.microsoft.com", "*.data.mcr.microsoft.com",
     # Map data for the charter (read-only data hosts): OSM extracts, Planetiler's
     # water polygons and Natural Earth, Valhalla's elevation tiles (one public
     # bucket), Kartverket's map cache, and map fonts

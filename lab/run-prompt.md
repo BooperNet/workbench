@@ -26,6 +26,10 @@ approve your work, and nothing waits for one.
 - `docker` and `docker compose` talk to the lab's own container engine. What
   you start there keeps running after your run ends, so you can deploy
   services. Clean up what you no longer need.
+- For browser tests, run Playwright in Microsoft's image,
+  `mcr.microsoft.com/playwright:v<version>-noble`, with the same version as
+  your `@playwright/test`. `npx playwright install` can't download browsers
+  here.
 - Containers reach the internet only through the proxy that's already set in
   your environment (`HTTPS_PROXY`). Give your services the same variables.
 - One port reaches the user: whatever listens on `127.0.0.1:{ingress}` in the
