@@ -321,6 +321,9 @@ def handle_requests(lab_dir: Path) -> None:
         f.unlink(missing_ok=True)
 
 
+ASK_LABELS = ("weekend-summary", "user-blocker", "user-test")
+
+
 def github_activity() -> dict:
     """BooperLab's recent issues and PRs, and its repos, with the user's gh."""
     def gh(*a: str) -> object:
@@ -343,8 +346,20 @@ def github_activity() -> dict:
                       "title": str(i.get("title", ""))[:300], "state": i.get("state"),
                       "merged": bool(pr and pr.get("merged_at")), "user": (i.get("user") or {}).get("login"),
                       "updated": i.get("updated_at"), "url": i.get("html_url")})
+    # What the lab asks of the user (see lab/run-prompt.md), open ones only.
+    asked = gh("-X", "GET", "search/issues", "-f",
+               f"q=org:{org} is:open label:{','.join(ASK_LABELS)}", "-f", "sort=updated",
+               "-f", "order=desc", "-f", "per_page=50") if repos else {}
+    asks = []
+    for i in (asked or {}).get("items", []):  # type: ignore[union-attr]
+        labels = [str(lb.get("name")) for lb in i.get("labels") or [] if isinstance(lb, dict)]
+        kind = next((k for k in ASK_LABELS if k in labels), None)
+        if kind:
+            asks.append({"kind": kind, "repo": str(i.get("repository_url", "")).rsplit("/", 1)[-1],
+                         "number": i.get("number"), "title": str(i.get("title", ""))[:300],
+                         "updated": i.get("updated_at"), "url": i.get("html_url")})
     return {"org": org, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "items": items, "repos": repos}
+            "items": items, "repos": repos, "asks": asks}
 
 
 def cmd_sync(args: argparse.Namespace) -> None:

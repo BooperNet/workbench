@@ -3,7 +3,7 @@
 // `bin/lab sync` on the Mac (about once a minute); start and stop are requests
 // that sync carries out. Anything the agents wrote is shown as untrusted.
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { LabRun, LabView, RunEvent } from "../../shared/types";
+import type { LabAsk, LabRun, LabView, RunEvent } from "../../shared/types";
 import { Card, Empty, Icon, Meter, Pill, Section, Untrusted, type Tone } from "../components/ui";
 import { clock, relTime } from "../format";
 import { lab as api } from "../live";
@@ -129,6 +129,8 @@ export function Lab() {
         <p className="fine">The kill switch also works from the Mac: <span className="mono">bin/lab stop</span>.</p>
       </Card>
 
+      {view && <WaitingOnYou asks={view.asks} />}
+
       <Section title="Running now" count={running.length}>
         {running.length === 0 ? <Empty>{view ? "No run is going." : "Loading…"}</Empty> : (
           <div className="grid">{running.map((r) => <RunCard key={r.name} r={r} />)}</div>
@@ -192,6 +194,37 @@ export function Lab() {
         )}
       </Section>
     </div>
+  );
+}
+
+const ASK: Record<LabAsk["kind"], [Tone, string]> = {
+  "weekend-summary": ["accent", "summary"],
+  "user-blocker": ["danger", "blocker"],
+  "user-test": ["info", "to test"],
+};
+
+/** The lab's open asks: its latest weekend summary, then blockers, then things to test. */
+function WaitingOnYou({ asks }: { asks: LabAsk[] }) {
+  const summary = asks.filter((a) => a.kind === "weekend-summary").sort((a, b) => b.number - a.number)[0];
+  const rest = asks.filter((a) => a.kind !== "weekend-summary")
+    .sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "user-blocker" ? -1 : 1));
+  return (
+    <Section title="Waiting on you" count={rest.length + (summary ? 1 : 0)}>
+      {!summary && rest.length === 0 ? <Empty>The lab hasn't asked you for anything. Its weekend summary comes on Friday evening.</Empty> : (
+        <ul className="plain lab-activity">
+          {[...(summary ? [summary] : []), ...rest].map((a) => (
+            <li key={a.url} className="row gap-s">
+              <Pill tone={ASK[a.kind][0]}>{ASK[a.kind][1]}</Pill>
+              <a href={a.url} target="_blank" rel="noreferrer noopener" className="grow ellipsis">
+                <span className="muted mono tiny">{a.repo}#{a.number}</span> <span title="Written by the lab's agents">{a.title}</span>
+              </a>
+              {a.updated && <span className="tiny muted nowrap">{relTime(a.updated)}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="fine">Open issues the lab labelled for you. Answer on GitHub: the next run reads it. Titles are written by the lab's agents.</p>
+    </Section>
   );
 }
 

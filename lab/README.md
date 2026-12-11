@@ -30,7 +30,7 @@ isn't committed:
  "trusted": ["<your login>", "booperlabs[bot]"],
  "ceiling": "five_hour=0.5,seven_day=0.95",
  "timezone": "Europe/Oslo", "active": "Sun 23:00-Fri 23:00", "weekly_share": 0.75,
- "night": {"hours": "23:00-07:00", "limits": "five_hour=1"},
+ "night": {"hours": "23:00-07:00", "limits": "five_hour=1"}, "summary": "Fri 21:00-Sat 12:00",
  "interval_minutes": 2, "ceiling_backoff_minutes": 15, "model": "opus", "max_runs": 1, "run_timeout_minutes": 60, "run_memory": "2g"}
 ```
 
@@ -44,6 +44,14 @@ How much the lab may use:
   few minutes apart, so the user's use between its bursts isn't counted.
 - `active` is a weekly span of local time (`timezone`): no runs start outside
   it. Runs already going finish.
+- `summary` is when the weekend summary is written: in that span one run a
+  week, before any other, writes an issue labelled `weekend-summary` in the
+  `lab` repo (`lab/summary-prompt.md`). It covers what to test, blockers only
+  the user can resolve, what shipped, incidents and backups, the walls hit, and
+  next week and spend. The gateway's refusals and the week's spend are put in
+  its prompt, since runs can't read the gateway log. During the week, runs
+  label issues `user-test` and `user-blocker`; the Lab tab lists those and the
+  latest summary under "Waiting on you".
 - `ceiling` is the gateway's hard limit, and `night` replaces some of its
   limits during those hours. The weekly limit is only a backstop: it counts
   the user's use too, so with a 0.75 share it has to sit above 0.75.

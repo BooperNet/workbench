@@ -9,7 +9,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { LabActivity, LabRequest, LabRun, LabService, LabView, LabWallHit, RunEvent } from "../shared/types.ts";
+import type { LabActivity, LabAsk, LabRequest, LabRun, LabService, LabView, LabWallHit, RunEvent } from "../shared/types.ts";
 import { CommandError } from "./exec.ts";
 import { parseStream, readJson } from "./state.ts";
 
@@ -18,6 +18,7 @@ const REQUEST_ID_RE = /^[0-9a-f]{16}$/;
 const STALE_MS = 3 * 60_000;
 const ANSWER_WITHIN_MS = 5 * 60_000;
 const KEEP_REQUESTS = 30;
+const ASK_KINDS: LabAsk["kind"][] = ["weekend-summary", "user-blocker", "user-test"];
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 
 export interface LabDeps {
@@ -94,11 +95,12 @@ export class Lab {
 
   view(): LabView {
     const s = readJson<Status | undefined>(join(this.dir, "status.json"), undefined);
-    const gh = readJson<{ org?: string; items?: Record<string, unknown>[]; repos?: Record<string, unknown>[] } | undefined>(
+    const gh = readJson<{ org?: string; items?: Record<string, unknown>[]; repos?: Record<string, unknown>[];
+      asks?: Record<string, unknown>[] } | undefined>(
       join(this.dir, "github.json"), undefined);
     const errors: string[] = [];
     if (!s || s.version !== 1) {
-      return { stale: true, vm: "unknown", state: "unknown", runs: [], walls: [], services: [], activity: [],
+      return { stale: true, vm: "unknown", state: "unknown", runs: [], walls: [], services: [], activity: [], asks: [],
         repos: [], requests: this.requests(),
         errors: ["No lab status yet. On the Mac, run `bin/lab sync --install` in workbench/."] };
     }
@@ -137,6 +139,13 @@ export class Lab {
         state: str(i.state, 20) ?? "", merged: i.merged === true, user: str(i.user, 60), updated, url,
       }] : [];
     });
+    const asks: LabAsk[] = (gh?.asks ?? []).flatMap((a) => {
+      const url = this.githubUrl(a.url, org), title = str(a.title), n = num(a.number);
+      const kind = ASK_KINDS.find((k) => k === a.kind);
+      return url && title !== undefined && n !== undefined && kind ? [{
+        kind, repo: str(a.repo, 100) ?? "", number: n, title, updated: str(a.updated, 40), url,
+      }] : [];
+    });
     const repos = (gh?.repos ?? []).flatMap((r) => {
       const url = this.githubUrl(r.url, org), name = str(r.name, 100);
       return url && name ? [{ name, url, updated: str(r.updated, 40) }] : [];
@@ -151,7 +160,7 @@ export class Lab {
       } : undefined,
       usage: s.usage ? { ts: str(s.usage.ts, 40), readable: s.usage.readable === true,
         five_hour: num(w.five_hour), seven_day: num(w.seven_day) } : undefined,
-      runs, walls, services, org, activity, repos, requests: this.requests(), errors,
+      runs, walls, services, org, activity, asks, repos, requests: this.requests(), errors,
     };
   }
 

@@ -348,6 +348,98 @@ class Pace(unittest.TestCase):
                 self.assertEqual(start.call_count, n, why)
 
 
+class WeekendSummary(unittest.TestCase):
+    CFG = {**PCFG, "summary": "Fri 21:00-Sat 12:00"}
+    FRI_2130 = ts(2026, 12, 11, 20, 30)
+
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        root = Path(self.d.name)
+        (root / "runs").mkdir()
+        self.patches = [mock.patch.object(labd, "SUMMARY", root / "summary.json"),
+                        mock.patch.object(labd, "STATE", root),
+                        mock.patch.object(labd, "PACE", root / "pace.json")]
+        for pt in self.patches:
+            pt.start()
+        self.root = root
+
+    def tearDown(self):
+        for pt in self.patches:
+            pt.stop()
+        self.d.cleanup()
+
+    def finish(self, name, ok):
+        (self.root / "runs" / f"{name}.jsonl").write_text(
+            '{"type":"system"}\n' + json.dumps({"type": "result", "subtype": "success" if ok else "error_max_turns",
+                                                 "is_error": not ok}) + "\n")
+
+    def record(self, *runs, done=False):
+        (self.root / "summary.json").write_text(json.dumps(
+            {"week": labd.summary_week(self.CFG, self.FRI_2130), "runs": list(runs), "done": done}))
+
+    def test_due_only_in_its_span(self):
+        self.assertTrue(labd.summary_due(self.CFG, self.FRI_2130))
+        self.assertFalse(labd.summary_due(self.CFG, ts(2026, 12, 11, 19)))   # Fri 20:00
+        self.assertFalse(labd.summary_due(self.CFG, ts(2026, 12, 12, 11)))   # Sat 12:00
+        self.assertFalse(labd.summary_due(PCFG, self.FRI_2130))              # not configured
+
+    def test_once_a_week_with_retries(self):
+        self.record("lab-run-a")
+        self.assertFalse(labd.summary_due(self.CFG, self.FRI_2130))  # still running
+        self.finish("lab-run-a", ok=False)
+        self.assertTrue(labd.summary_due(self.CFG, self.FRI_2130))   # failed: try again
+        self.record("lab-run-a", "lab-run-b")
+        self.finish("lab-run-b", ok=True)
+        self.assertFalse(labd.summary_due(self.CFG, self.FRI_2130))  # written
+        self.record("a", "b", "c")
+        for n in "abc":
+            self.finish(n, ok=False)
+        self.assertFalse(labd.summary_due(self.CFG, self.FRI_2130))  # gave up after 3
+        self.assertTrue(labd.summary_due(self.CFG, self.FRI_2130 + labd.WEEK))  # next week
+
+    def test_numbers_and_walls(self):
+        now = self.FRI_2130
+        ev = [usage(now - 600, 0.30), usage(now - 540, 0.32),
+              {"action": "deny", "why": "lab-guard", "host": "api.github.com", "method": "POST",
+               "path": "/repos/x/y/forks", "reason": "no forks", "ts": usage(now - 100, 0)["ts"]},
+              {"action": "deny", "why": "lab-guard", "host": "api.github.com", "method": "POST",
+               "path": "/repos/x/z/forks", "reason": "no forks", "ts": usage(now - 50, 0)["ts"]},
+              {"action": "deny", "why": "usage-ceiling", "host": "api.anthropic.com", "ts": usage(now - 40, 0)["ts"]},
+              {"action": "deny", "why": "host", "host": "old.example", "ts": usage(now - 8 * 86400, 0)["ts"]}]
+        walls = labd.week_walls(ev, now)
+        self.assertIn("2× lab-guard: POST api.github.com/repos/x/y/forks (no forks)", walls)
+        self.assertNotIn("old.example", walls)
+        self.assertNotIn("anthropic", walls)
+        nums = labd.week_numbers(self.CFG, now, ev)
+        self.assertIn("own use of the weekly window: 2%", nums)
+        self.assertIn("refused at the usage ceiling: 1", nums)
+        self.assertEqual(labd.week_walls([], now), "None.")
+
+    def test_tick_writes_the_summary_first(self):
+        with mock.patch.object(labd, "STOPPED", self.root / "stopped"), \
+                mock.patch.object(labd, "config", return_value=self.CFG), \
+                mock.patch.object(labd, "start_gateway"), mock.patch.object(labd, "harvest"), \
+                mock.patch.object(labd, "locked", return_value=False), \
+                mock.patch.object(labd, "recently_at_ceiling", return_value=False), \
+                mock.patch.object(labd, "summary_due", return_value=True), \
+                mock.patch.object(labd, "start_summary") as summ, mock.patch.object(labd, "start_run") as run:
+            with mock.patch.object(labd, "running_runs", return_value=["lab-run-x"]):
+                labd.cmd_tick(None)
+            summ.assert_not_called()
+            with mock.patch.object(labd, "running_runs", return_value=[]):
+                labd.cmd_tick(None)
+            summ.assert_called_once()
+            run.assert_not_called()
+
+    def test_summary_prompt_placeholders(self):
+        text = (ROOT / "lab" / "summary-prompt.md").read_text()
+        for ph in ("{week}", "{numbers}", "{walls}"):
+            self.assertIn(ph, text)
+        for label in ("user-test", "user-blocker", "weekend-summary"):
+            self.assertIn(label, text)
+            self.assertIn(label, (ROOT / "lab" / "run-prompt.md").read_text())
+
+
 class Sync(unittest.TestCase):
     def test_run_summary(self):
         text = "\n".join([
@@ -359,6 +451,29 @@ class Sync(unittest.TestCase):
         self.assertEqual(lab.run_summary(text),
                          {"result": "Merged #6", "ok": True, "duration_ms": 900, "turns": 4})
         self.assertEqual(lab.run_summary("not json\n{broken"), {})
+
+    def test_github_activity_lists_what_the_lab_asks(self):
+        repos = [{"name": "bike", "pushed_at": "2026-12-11T10:00:00Z", "html_url": "https://github.com/BooperLab/bike", "private": True}]
+        recent = {"items": []}
+        asked = {"items": [
+            {"number": 4, "title": "Try the crosshair", "repository_url": "https://api.github.com/repos/BooperLab/bike",
+             "labels": [{"name": "user-test"}], "updated_at": "2026-12-11T12:00:00Z", "html_url": "https://github.com/BooperLab/bike/issues/4"},
+            {"number": 9, "title": "Weekend summary: week 2026-W50", "repository_url": "https://api.github.com/repos/BooperLab/lab",
+             "labels": [{"name": "weekend-summary"}, {"name": "user-test"}], "updated_at": "2026-12-11T21:00:00Z",
+             "html_url": "https://github.com/BooperLab/lab/issues/9"},
+            {"number": 5, "title": "unlabelled", "repository_url": "x", "labels": [], "html_url": "y"}]}
+        calls = []
+
+        def fake(cmd, **_):
+            calls.append(cmd)
+            q = next((a for a in cmd if a.startswith("q=")), "")
+            return done(json.dumps(repos if "orgs/" in " ".join(cmd) else asked if "label:" in q else recent))
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "config.json").write_text('{"org": "BooperLab"}')
+            with mock.patch.object(lab, "LAB_HOME", Path(d)), mock.patch.object(lab, "run", side_effect=fake):
+                out = lab.github_activity()
+        self.assertEqual([(a["kind"], a["number"]) for a in out["asks"]], [("user-test", 4), ("weekend-summary", 9)])
+        self.assertIn("q=org:BooperLab is:open label:weekend-summary,user-blocker,user-test", calls[-1])
 
     def test_only_start_and_stop_are_carried_out(self):
         with tempfile.TemporaryDirectory() as d:
