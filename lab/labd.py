@@ -203,6 +203,15 @@ def locked() -> bool:
     return (STATE / "logs" / "lockdown.json").exists()
 
 
+def ceiling_backoff(cfg: dict) -> float:
+    """Minutes to wait after a usage-ceiling refusal before trying a run again.
+
+    Separate from the tick interval, so ticks can be frequent (a new run soon
+    after one finishes) without a refused run every tick at the ceiling.
+    """
+    return float(cfg.get("ceiling_backoff_minutes", 15))
+
+
 def recently_at_ceiling(minutes: float) -> bool:
     """Whether the gateway refused a model request for the ceiling lately."""
     path = STATE / "logs" / "egress.jsonl"
@@ -339,7 +348,7 @@ def cmd_tick(_: argparse.Namespace) -> None:
     if locked():
         log("the gateway is locked (kill switch); no new runs until `bin/lab unlock`")
         return
-    if recently_at_ceiling(cfg["interval_minutes"]):
+    if recently_at_ceiling(ceiling_backoff(cfg)):
         log("at the usage ceiling; no new run")
         return
     if len(running_runs()) >= int(cfg["max_runs"]):
@@ -523,7 +532,7 @@ def cmd_export(_: argparse.Namespace) -> None:
         "timer": sh("systemctl", "is-active", "lab-tick.timer", check=False).stdout.strip(),
         "gateway": "running" if gateway_running() else "down",
         "locked": locked(),
-        "at_ceiling_recently": recently_at_ceiling(cfg["interval_minutes"]),
+        "at_ceiling_recently": recently_at_ceiling(ceiling_backoff(cfg)),
         "ceiling": cfg["ceiling"], "max_runs": cfg["max_runs"],
         "usage": usage and {"ts": usage.get("ts"), "readable": usage.get("readable"),
                             "windows": usage.get("windows")},

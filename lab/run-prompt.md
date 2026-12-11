@@ -7,7 +7,7 @@ approve your work, and nothing waits for one.
 
 ## How the lab works
 
-- A timer starts a run every few minutes, with up to {max_runs} at once. Each
+- A timer starts a new run soon after one ends, with up to {max_runs} at once. Each
   run, like you, starts fresh, with no memory of earlier runs. Everything the
   lab knows is in the GitHub org **{org}**: its repos, issues, PRs, reviews,
   projects and discussions. Read it before you act, and leave it in a state
