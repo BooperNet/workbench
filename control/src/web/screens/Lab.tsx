@@ -15,7 +15,7 @@ import { EventRow } from "./RunDetail";
 const STATE: Record<LabView["state"], [Tone, string]> = {
   running: ["ok", "Running"],
   ceiling: ["warn", "Paused at its usage share"],
-  pace: ["info", "Waiting: ahead of its weekly pace"],
+  pace: ["info", "Waiting: its share so far is used"],
   idle: ["neutral", "Idle: nothing pushed lately, so runs are spaced out"],
   "off-hours": ["neutral", "Off hours: no new runs"],
   stopped: ["neutral", "Stopped"],

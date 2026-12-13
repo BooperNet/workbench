@@ -25,7 +25,7 @@ import pwd
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -373,6 +373,10 @@ def start_run(cfg: dict, task: str = NEXT_THING, extra: str = "") -> str:
 #                                     evenly over the active hours of the week
 #   "night": {"hours": "23:00-07:00", "limits": "five_hour=1"}
 #                                     other gateway limits at night
+#   "release": "night"                hand out the share a day at a time, at the
+#                                     start of each night, instead of evenly:
+#                                     the lab does most of its work at night,
+#                                     and unused share carries over
 #
 # The lab's own use is the rise in the weekly reading between model replies
 # that come close together, during its active hours. Readings further apart
@@ -446,6 +450,20 @@ def night_active(cfg: dict, ts: float) -> bool:
     return start <= m < end if start < end else (m >= start or m < end)
 
 
+def night_starts(cfg: dict, a: float, b: float) -> int:
+    """How many nights begin in (a, b]."""
+    tz = tz_of(cfg)
+    h, m = (int(x) for x in cfg["night"]["hours"].split("-")[0].split(":"))
+    day = datetime.fromtimestamp(a, tz).date()
+    n = 0
+    while True:
+        t = datetime(day.year, day.month, day.day, h, m, tzinfo=tz).timestamp()
+        if t > b:
+            return n
+        n += a < t
+        day += timedelta(days=1)
+
+
 def current_ceiling(cfg: dict, ts: float) -> str:
     """The gateway's limits at `ts`, as a ceiling string."""
     limits = dict(p.split("=") for p in cfg["ceiling"].replace(" ", "").split(","))
@@ -504,9 +522,14 @@ def pace(cfg: dict, now: float, events: list[dict] | None = None) -> dict | None
     reset = st.get("week_reset")
     if share and reset:
         start = reset - WEEK
-        total = active_seconds(span, tz, start, reset)
-        done = active_seconds(span, tz, start, min(now, reset))
-        out["allowed"] = round(share * done / total, 4) if total else share
+        if cfg.get("release") == "night" and cfg.get("night"):
+            nights = night_starts(cfg, start, reset)
+            done = night_starts(cfg, start, min(now, reset))
+            out["allowed"] = round(share * done / nights, 4) if nights else share
+        else:
+            total = active_seconds(span, tz, start, reset)
+            done = active_seconds(span, tz, start, min(now, reset))
+            out["allowed"] = round(share * done / total, 4) if total else share
     return out
 
 
@@ -727,7 +750,7 @@ def cmd_tick(_: argparse.Namespace) -> None:
     if why == "off-hours":
         return
     if why == "pace":
-        log(f"ahead of the weekly pace ({p['used']:.0%} used, {p['allowed']:.0%} allowed so far); no new run")
+        log(f"its share so far is used ({p['used']:.0%} used, {p['allowed']:.0%} allowed so far); no new run")
         return
     if len(running_runs()) >= int(cfg["max_runs"]):
         return

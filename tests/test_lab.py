@@ -294,6 +294,24 @@ class Labd(unittest.TestCase):
             labd.cmd_tick(None)
         start.assert_not_called()
 
+    def test_night_release_steps_up_at_each_night(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        oslo = ZoneInfo("Europe/Oslo")
+        at = lambda d, h, m=0: datetime(2026, 12, d, h, m, tzinfo=oslo).timestamp()
+        cfg = {**CFG, "timezone": "Europe/Oslo", "weekly_share": 0.7, "release": "night",
+               "night": {"hours": "23:00-07:00", "limits": "five_hour=1"}}
+        self.assertEqual(labd.night_starts(cfg, at(10, 12), at(10, 22, 59)), 0)
+        self.assertEqual(labd.night_starts(cfg, at(10, 12), at(10, 23)), 1)
+        self.assertEqual(labd.night_starts(cfg, at(10, 12), at(17, 12)), 7)
+        reset = at(17, 12)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(labd, "PACE", Path(d) / "pace.json"):
+            (Path(d) / "pace.json").write_text(json.dumps({"week_reset": reset, "lab_used": 0.0}))
+            self.assertEqual(labd.pace(cfg, at(10, 22), [])["allowed"], 0.0)
+            self.assertEqual(labd.pace(cfg, at(10, 23, 30), [])["allowed"], 0.1)
+            self.assertEqual(labd.pace(cfg, at(12, 15), [])["allowed"], 0.2)
+            self.assertEqual(labd.pace(cfg, at(16, 23, 5), [])["allowed"], 0.7)
+
     def test_ceiling_backoff_defaults_to_15(self):
         self.assertEqual(labd.ceiling_backoff({}), 15.0)
 
