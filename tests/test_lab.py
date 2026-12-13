@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import subprocess
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -247,6 +248,72 @@ class Labd(unittest.TestCase):
             labd.cmd_tick(None)
         ceil.assert_called_once_with(15.0)
         start.assert_not_called()
+
+    def _runs(self, d: Path, starts: list[str], ends: list[float]) -> None:
+        (d / "runs").mkdir()
+        for name, end in zip(starts, ends):
+            f = d / "runs" / f"lab-run-{name}.jsonl"
+            f.write_text("{}")
+            os.utime(f, (end, end))
+
+    def test_idle_after_three_runs_without_a_push(self):
+        from datetime import datetime, timezone
+        t = lambda hms: datetime.strptime("20261213-" + hms, "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).timestamp()
+        starts = ["20261213-" + x for x in ("100000", "100500", "101000", "101500")]
+        ends = [t("100400"), t("100900"), t("101400"), t("101900")]
+        push = [{"event": "request", "path": "/BooperLab/bike.git/git-receive-pack", "ts": "2026-12-13T10:02:00Z"}]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(labd, "STATE", Path(d)), \
+                mock.patch.object(labd, "ETC", Path(d) / "etc"):
+            self._runs(Path(d), starts, ends)
+            now = t("102000")
+            self.assertEqual(labd.idle_wait(CFG, now, push), t("101900") + 30 * 60)
+            self.assertIsNone(labd.idle_wait(CFG, t("105000"), push))  # backoff over
+            late = [{**push[0], "ts": "2026-12-13T10:16:00Z"}]
+            self.assertIsNone(labd.idle_wait(CFG, now, late))  # the last run pushed
+            self.assertIsNone(labd.idle_wait({**CFG, "idle_after_runs": 0}, now, push))
+            (Path(d) / "etc").mkdir()
+            note = Path(d) / "etc" / "note.md"
+            note.write_text("do something")
+            os.utime(note, (t("101930"), t("101930")))
+            self.assertIsNone(labd.idle_wait(CFG, now, push))  # a new note wakes it
+
+    def test_tick_waits_when_idle(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(labd, "STOPPED", Path(d) / "stopped"), \
+                mock.patch.object(labd, "config", return_value=CFG), \
+                mock.patch.object(labd, "start_gateway"), mock.patch.object(labd, "harvest"), \
+                mock.patch.object(labd, "locked", return_value=False), \
+                mock.patch.object(labd, "ceiling_until", return_value=None), \
+                mock.patch.object(labd, "tail_log", return_value=[]), \
+                mock.patch.object(labd, "recently_at_ceiling", return_value=False), \
+                mock.patch.object(labd, "summary_due", return_value=False), \
+                mock.patch.object(labd, "pace", return_value=None), \
+                mock.patch.object(labd, "running_runs", return_value=[]), \
+                mock.patch.object(labd, "idle_wait", return_value=9e9), \
+                mock.patch.object(labd, "start_run") as start:
+            labd.cmd_tick(None)
+        start.assert_not_called()
+
+    def test_night_release_steps_up_at_each_night(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        oslo = ZoneInfo("Europe/Oslo")
+        at = lambda d, h, m=0: datetime(2026, 12, d, h, m, tzinfo=oslo).timestamp()
+        cfg = {**CFG, "timezone": "Europe/Oslo", "weekly_share": 0.7, "release": "night",
+               "night": {"hours": "23:00-07:00", "limits": "five_hour=1"}}
+        self.assertEqual(labd.night_starts(cfg, at(10, 12), at(10, 22, 59)), 0)
+        self.assertEqual(labd.night_starts(cfg, at(10, 12), at(10, 23, 1)), 1)
+        self.assertEqual(labd.night_starts(cfg, at(16, 23), at(23, 23)), 7)  # week starts at 23:00
+        self.assertEqual(labd.night_starts(cfg, at(10, 12), at(17, 12)), 7)
+        reset = at(17, 12)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(labd, "PACE", Path(d) / "pace.json"):
+            (Path(d) / "pace.json").write_text(json.dumps({"week_reset": reset, "lab_used": 0.0}))
+            self.assertEqual(labd.pace(cfg, at(10, 22), [])["allowed"], 0.0)
+            self.assertEqual(labd.pace(cfg, at(10, 23, 30), [])["allowed"], 0.1)
+            self.assertEqual(labd.pace(cfg, at(12, 15), [])["allowed"], 0.2)
+            self.assertEqual(labd.pace(cfg, at(16, 23, 5), [])["allowed"], 0.7)
+            (Path(d) / "pace.json").write_text(json.dumps({"week_reset": at(23, 23), "lab_used": 0.0}))
+            self.assertEqual(labd.pace(cfg, at(16, 23, 1), [])["allowed"], 0.1)  # the first night at once
 
     def test_ceiling_backoff_defaults_to_15(self):
         self.assertEqual(labd.ceiling_backoff({}), 15.0)

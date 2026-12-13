@@ -55,6 +55,7 @@ describe("lab view", () => {
     expect(setup(status({ at_ceiling_recently: true, waiting: "pace" })).lab.view().state).toBe("ceiling");
     expect(setup(status({ waiting: "off-hours" })).lab.view().state).toBe("off-hours");
     expect(setup(status({ waiting: "pace" })).lab.view().state).toBe("pace");
+    expect(setup(status({ waiting: "idle" })).lab.view().state).toBe("idle");
   });
 
   it("reads what the lab asks of the user, from its org only", () => {

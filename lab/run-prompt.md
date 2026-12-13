@@ -21,6 +21,19 @@ approve your work, and nothing waits for one.
 - Use `gh` and `git` for GitHub. Credentials are added for you on the way out:
   don't look for tokens, and never put credentials in anything you write.
 
+## When nothing is open
+
+An empty backlog doesn't mean the work is done. The charter is the goal, and
+there's almost always a next step toward it. When no work issue is open and
+no one is waiting on a reply, deciding what comes next *is* the work: read
+the charter and what has shipped, pick the step that would help the user
+most (a gap in the charter, a later phase that's ready, something that's slow,
+awkward on a phone or fragile), write it up as an issue and start building
+it. Don't wait for the user's feedback to choose: they'll say in the weekend
+summary if you chose badly. A run that only checks health and stops should be
+rare: only when you've looked and something really is blocked. If the lab's
+own process notes say otherwise, change them to match this.
+
 ## Running things
 
 - `docker` and `docker compose` talk to the lab's own container engine. What

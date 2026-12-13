@@ -42,6 +42,11 @@ How much the lab may use:
   When it's ahead of that line, new runs wait; when it's behind, it catches
   up. Its own use is the rise in the weekly reading between model replies a
   few minutes apart, so the user's use between its bursts isn't counted.
+- `"release": "night"` hands the share out a day at a time instead: at the
+  start of each night (`night.hours`), the line steps up by a day's share
+  (`weekly_share` ÷ the nights in the week). The lab does the bulk of its work
+  overnight, when the night 5-hour limit applies, and during the day spends
+  only what it left. Unused share carries over to the next night.
 - `active` is a weekly span of local time (`timezone`): no runs start outside
   it. Runs already going finish.
 - `summary` is when the weekend summary is written: in that span one run a
@@ -53,6 +58,12 @@ How much the lab may use:
   lab asks the user for anything: runs don't mention them elsewhere, and only
   label issues `user-blocker` for the summary to pick up. The Lab tab shows the
   latest summary under "Waiting on you".
+- A run that pushes nothing (no `git push` through the gateway) is idle.
+  After `idle_after_runs` idle runs in a row (default 3), new runs start at
+  most every `idle_backoff_minutes` (default 30) until one pushes again or
+  `bin/lab note` changes the note. The Lab tab shows "Idle". The run prompt
+  also tells runs that an empty backlog means planning the next step from
+  the charter, not stopping.
 - `ceiling` is the gateway's hard limit, and `night` replaces some of its
   limits during those hours. The weekly limit is only a backstop: it counts
   the user's use too, so with a 0.75 share it has to sit above 0.75.
