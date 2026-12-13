@@ -114,7 +114,8 @@ export class Lab {
     const vm = str(s.vm, 40) ?? "unknown";
     const state: LabView["state"] = vm !== "Running" ? "vm-down" : s.locked ? "locked"
       : s.stopped ? "stopped" : s.at_ceiling_recently ? "ceiling"
-      : s.waiting === "off-hours" ? "off-hours" : s.waiting === "pace" ? "pace" : "running";
+      : s.waiting === "off-hours" ? "off-hours" : s.waiting === "pace" ? "pace"
+      : s.waiting === "idle" ? "idle" : "running";
     const org = str(gh?.org, 60);
     const runs: LabRun[] = (s.runs ?? []).flatMap((r) => {
       const name = str(r.name, 60);

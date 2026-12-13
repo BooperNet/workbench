@@ -53,6 +53,12 @@ How much the lab may use:
   lab asks the user for anything: runs don't mention them elsewhere, and only
   label issues `user-blocker` for the summary to pick up. The Lab tab shows the
   latest summary under "Waiting on you".
+- A run that pushes nothing (no `git push` through the gateway) is idle.
+  After `idle_after_runs` idle runs in a row (default 3), new runs start at
+  most every `idle_backoff_minutes` (default 30) until one pushes again or
+  `bin/lab note` changes the note. The Lab tab shows "Idle". The run prompt
+  also tells runs that an empty backlog means planning the next step from
+  the charter, not stopping.
 - `ceiling` is the gateway's hard limit, and `night` replaces some of its
   limits during those hours. The weekly limit is only a backstop: it counts
   the user's use too, so with a 0.75 share it has to sit above 0.75.

@@ -531,7 +531,8 @@ def ceiling_until(cfg: dict, now: float, events: list[dict]) -> float | None:
 
 
 def waiting_for(p: dict | None) -> str | None:
-    """Why new runs wait on the schedule: 'off-hours', 'pace' or None."""
+    """Why new runs wait on the schedule: 'off-hours', 'pace' or None.
+    (The export adds 'idle' from idle_wait.)"""
     if not p:
         return None
     if not p["active"]:
@@ -539,6 +540,62 @@ def waiting_for(p: dict | None) -> str | None:
     if p["allowed"] is not None and p["used"] >= p["allowed"]:
         return "pace"
     return None
+
+
+# --- idle backoff ------------------------------------------------------------------
+#
+# A run that pushes nothing is idle. After `idle_after_runs` idle runs in a row
+# (default 3), new runs start at most every `idle_backoff_minutes` (default 30)
+# until one pushes again, or the user's note changes. A quiet lab then costs
+# little, whatever the reason it's quiet.
+
+RUN_PREFIX = "lab-run-"
+
+
+def run_window(path: Path) -> tuple[float, float] | None:
+    """A collected run's start (from its name) and end (when it was saved)."""
+    try:
+        start = datetime.strptime(path.stem[len(RUN_PREFIX):], "%Y%m%d-%H%M%S") \
+            .replace(tzinfo=timezone.utc).timestamp()
+        return start, path.stat().st_mtime
+    except (ValueError, OSError):
+        return None
+
+
+def push_times(events: list[dict]) -> list[float]:
+    return [t for e in events
+            if e.get("event") == "request" and str(e.get("path", "")).endswith("/git-receive-pack")
+            and (t := parse_ts(e.get("ts"))) is not None]
+
+
+def idle_streak(runs: list[Path], pushes: list[float]) -> int:
+    """How many of the latest collected runs in a row pushed nothing."""
+    n = 0
+    for path in reversed(runs):
+        w = run_window(path)
+        if w is None:
+            continue
+        if any(w[0] <= t <= w[1] + 60 for t in pushes):
+            break
+        n += 1
+    return n
+
+
+def idle_wait(cfg: dict, now: float, events: list[dict] | None = None) -> float | None:
+    """Until when new runs wait because the lab has gone idle, or None."""
+    runs = sorted((STATE / "runs").glob(f"{RUN_PREFIX}*.jsonl"))
+    after = int(cfg.get("idle_after_runs", 3))
+    if after <= 0 or len(runs) < after:
+        return None
+    pushes = push_times(tail_log(20_000) if events is None else events)
+    if idle_streak(runs[-(after + 1):], pushes) < after:
+        return None
+    last_end = runs[-1].stat().st_mtime
+    note = ETC / "note.md"
+    if note.exists() and note.stat().st_mtime > last_end:
+        return None  # the user said something since: try again now
+    until = last_end + float(cfg.get("idle_backoff_minutes", 30)) * 60
+    return until if now < until else None
 
 
 # --- the weekend summary -------------------------------------------------------------
@@ -673,6 +730,10 @@ def cmd_tick(_: argparse.Namespace) -> None:
         log(f"ahead of the weekly pace ({p['used']:.0%} used, {p['allowed']:.0%} allowed so far); no new run")
         return
     if len(running_runs()) >= int(cfg["max_runs"]):
+        return
+    idle = idle_wait(cfg, now)
+    if idle:
+        log(f"the last runs pushed nothing; next run after {datetime.fromtimestamp(idle, tz_of(cfg)):%H:%M}")
         return
     start_run(cfg)
 
@@ -876,7 +937,8 @@ def cmd_export(_: argparse.Namespace) -> None:
         "at_ceiling_recently": bool(cu) or recently_at_ceiling(ceiling_backoff(cfg)),
         "ceiling_until": cu and datetime.fromtimestamp(cu, timezone.utc).isoformat(timespec="seconds"),
         "ceiling": current_ceiling(cfg, time.time()), "night": night_active(cfg, time.time()),
-        "max_runs": cfg["max_runs"], "limits": limits_view(cfg), "pace": pc, "waiting": waiting_for(pc),
+        "max_runs": cfg["max_runs"], "limits": limits_view(cfg), "pace": pc,
+        "waiting": waiting_for(pc) or ("idle" if not running_runs() and idle_wait(cfg, time.time()) else None),
         "usage": usage and {"ts": usage.get("ts"), "readable": usage.get("readable"),
                             "windows": usage.get("windows")},
         "runs": runs, "walls": walls, "services": services,

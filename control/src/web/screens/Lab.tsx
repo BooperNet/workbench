@@ -16,6 +16,7 @@ const STATE: Record<LabView["state"], [Tone, string]> = {
   running: ["ok", "Running"],
   ceiling: ["warn", "Paused at its usage share"],
   pace: ["info", "Waiting: ahead of its weekly pace"],
+  idle: ["neutral", "Idle: nothing pushed lately, so runs are spaced out"],
   "off-hours": ["neutral", "Off hours: no new runs"],
   stopped: ["neutral", "Stopped"],
   locked: ["danger", "Locked by the kill switch"],

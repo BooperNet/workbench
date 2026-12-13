@@ -637,7 +637,7 @@ export interface LabView {
   synced?: Iso;
   stale: boolean;
   vm: string;
-  state: "running" | "stopped" | "locked" | "ceiling" | "pace" | "off-hours" | "vm-down" | "unknown";
+  state: "running" | "stopped" | "locked" | "ceiling" | "pace" | "idle" | "off-hours" | "vm-down" | "unknown";
   gateway?: string;
   maxRuns?: number;
   /** The gateway's limits right now (the night's, at night). */
