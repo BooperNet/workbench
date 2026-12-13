@@ -302,7 +302,8 @@ class Labd(unittest.TestCase):
         cfg = {**CFG, "timezone": "Europe/Oslo", "weekly_share": 0.7, "release": "night",
                "night": {"hours": "23:00-07:00", "limits": "five_hour=1"}}
         self.assertEqual(labd.night_starts(cfg, at(10, 12), at(10, 22, 59)), 0)
-        self.assertEqual(labd.night_starts(cfg, at(10, 12), at(10, 23)), 1)
+        self.assertEqual(labd.night_starts(cfg, at(10, 12), at(10, 23, 1)), 1)
+        self.assertEqual(labd.night_starts(cfg, at(16, 23), at(23, 23)), 7)  # week starts at 23:00
         self.assertEqual(labd.night_starts(cfg, at(10, 12), at(17, 12)), 7)
         reset = at(17, 12)
         with tempfile.TemporaryDirectory() as d, mock.patch.object(labd, "PACE", Path(d) / "pace.json"):
@@ -311,6 +312,8 @@ class Labd(unittest.TestCase):
             self.assertEqual(labd.pace(cfg, at(10, 23, 30), [])["allowed"], 0.1)
             self.assertEqual(labd.pace(cfg, at(12, 15), [])["allowed"], 0.2)
             self.assertEqual(labd.pace(cfg, at(16, 23, 5), [])["allowed"], 0.7)
+            (Path(d) / "pace.json").write_text(json.dumps({"week_reset": at(23, 23), "lab_used": 0.0}))
+            self.assertEqual(labd.pace(cfg, at(16, 23, 1), [])["allowed"], 0.1)  # the first night at once
 
     def test_ceiling_backoff_defaults_to_15(self):
         self.assertEqual(labd.ceiling_backoff({}), 15.0)

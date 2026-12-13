@@ -451,16 +451,17 @@ def night_active(cfg: dict, ts: float) -> bool:
 
 
 def night_starts(cfg: dict, a: float, b: float) -> int:
-    """How many nights begin in (a, b]."""
+    """How many nights begin in [a, b): a night that starts as the week
+    starts is that week's, not the last one's."""
     tz = tz_of(cfg)
     h, m = (int(x) for x in cfg["night"]["hours"].split("-")[0].split(":"))
     day = datetime.fromtimestamp(a, tz).date()
     n = 0
     while True:
         t = datetime(day.year, day.month, day.day, h, m, tzinfo=tz).timestamp()
-        if t > b:
+        if t >= b:
             return n
-        n += a < t
+        n += a <= t
         day += timedelta(days=1)
 
 
