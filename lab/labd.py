@@ -70,10 +70,11 @@ ALLOW = [
     "mcr.microsoft.com", "*.data.mcr.microsoft.com",
     # Map data for the charter (read-only data hosts): OSM extracts, Planetiler's
     # water polygons and Natural Earth, Valhalla's elevation tiles (one public
-    # bucket), Kartverket's map cache, and map fonts
+    # bucket), Kartverket's map cache, map fonts, and Statens vegvesen's NVDB
+    # read API (traffic volume and road width; read-only, no storage, bike#181)
     "download.geofabrik.de", "osmdata.openstreetmap.de", "naciscdn.org",
     "elevation-tiles-prod.s3.amazonaws.com", "elevation-tiles-prod.s3.us-east-1.amazonaws.com",
-    "cache.kartverket.no", "protomaps.github.io",
+    "cache.kartverket.no", "protomaps.github.io", "nvdbapiles.atlas.vegvesen.no",
 ]
 
 
