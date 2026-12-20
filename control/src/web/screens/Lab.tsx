@@ -162,6 +162,16 @@ export function Lab() {
         {running.length === 0 ? <Empty>{view ? "No run is going." : "Loading…"}</Empty> : (
           <div className="grid">{running.map((r) => <RunCard key={r.name} r={r} />)}</div>
         )}
+        {view?.next && (
+          <p className="small">Next run: <strong>{view.next.tier}</strong>
+            {view.models?.tiers[view.next.tier] ? ` (${shortModel(view.models.tiers[view.next.tier] ?? "")})` : ""} on{" "}
+            <a href={view.next.issue} target="_blank" rel="noreferrer">{issueRef(view.next.issue)}</a>, handed off by the last run.</p>
+        )}
+        {view?.models && (
+          <p className="fine">Models: default {view.models.default ? shortModel(view.models.default) : "Claude Code's"}
+            {Object.entries(view.models.tiers).map(([t, m]) => ` · ${t} ${shortModel(m)}`).join("")}.
+            {Object.keys(view.models.tiers).length ? " Runs pick a tier for the next run's work." : ""} Set in the lab's config.json on the Mac.</p>
+        )}
       </Section>
 
       <Section title="Recent activity" count={view?.activity.length}>
@@ -389,6 +399,22 @@ function FinishedRuns({ runs, loaded }: { runs: LabRun[]; loaded: boolean }) {
   );
 }
 
+/** "claude-haiku-5-5" → "haiku-5-5"; aliases stay as they are. */
+function shortModel(m: string): string {
+  return m.replace(/^claude-/, "");
+}
+
+function runModel(r: LabRun): string {
+  if (!r.model && !r.tier) return "";
+  return ` · ${r.tier ? `${r.tier}${r.model ? ` (${shortModel(r.model)})` : ""}` : shortModel(r.model!)}`;
+}
+
+/** https://github.com/Org/repo/issues/7 → repo#7 */
+function issueRef(url: string): string {
+  const m = /github\.com\/[^/]+\/([^/]+)\/issues\/(\d+)/.exec(url);
+  return m ? `${m[1]}#${m[2]}` : url;
+}
+
 function RunRow({ r }: { r: LabRun }) {
   const s = r.summary;
   const [tone, label]: [Tone, string] = s?.quota ? ["warn", "quota"] : s?.ok === false ? ["danger", "failed"] : ["ok", "done"];
@@ -397,7 +423,7 @@ function RunRow({ r }: { r: LabRun }) {
       <a href={href({ name: "lab-run", id: r.name })} className="run-row">
         <div className="row gap-s">
           <Pill tone={tone}>{label}</Pill>
-          <span className="tiny muted grow ellipsis">{r.started && relTime(r.started)}{s?.durationMs ? ` · ${duration(s.durationMs)}` : ""}{s?.turns ? ` · ${s.turns} turns` : ""}</span>
+          <span className="tiny muted grow ellipsis">{r.started && relTime(r.started)}{runModel(r)}{s?.durationMs ? ` · ${duration(s.durationMs)}` : ""}{s?.turns ? ` · ${s.turns} turns` : ""}</span>
           <Icon name="chevron" size={14} />
         </div>
         {s?.result && <p className="run-headline" title="Written by the lab's agents">{headline(s.result)}</p>}
@@ -415,7 +441,7 @@ function RunCard({ r }: { r: LabRun }) {
         {r.state === "running" ? <Pill tone="info" dot>Running</Pill>
           : <Pill tone={s?.ok === false ? "danger" : "ok"}>{s?.ok === false ? "Failed" : "Finished"}</Pill>}
       </div>
-      <div className="tiny muted">{r.started && `started ${relTime(r.started)}`}{s?.durationMs ? ` · ${duration(s.durationMs)}` : ""}{s?.turns ? ` · ${s.turns} turns` : ""}</div>
+      <div className="tiny muted">{r.started && `started ${relTime(r.started)}`}{runModel(r)}{r.issue ? ` · on ${issueRef(r.issue)}` : ""}{s?.durationMs ? ` · ${duration(s.durationMs)}` : ""}{s?.turns ? ` · ${s.turns} turns` : ""}</div>
       {s?.result && <p className="run-headline" title="Written by the lab's agents">{headline(s.result)}</p>}
     </Card>
   );

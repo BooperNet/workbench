@@ -597,6 +597,11 @@ export interface LabRun {
   name: string;
   state: "running" | "finished";
   started?: Iso;
+  /** The model it ran on (alias or ID), and its tier if it had one. */
+  model?: string;
+  tier?: string;
+  /** The issue it was started on (a hand-off or `bin/lab run --issue`). */
+  issue?: string;
   /** From the run's last result line (agent text). */
   summary?: { result?: string; ok?: boolean; durationMs?: number; turns?: number;
     /** Stopped by the lab's usage ceiling. */
@@ -662,6 +667,10 @@ export interface LabView {
   walls: LabWallHit[];
   services: LabService[];
   library: LabLibraryFile[];
+  /** The models runs may use: the default, and the tiers the lab picks from. */
+  models?: { default?: string; tiers: Record<string, string> };
+  /** The work the last run handed to the next one. */
+  next?: { tier: string; issue: string; from?: string };
   /** The leak scanner on the Mac; absent until it has run. */
   leaks?: { enabled: boolean; last?: Iso; hits: LabLeak[] };
   org?: string;

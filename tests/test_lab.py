@@ -776,3 +776,122 @@ class LabdLibrary(unittest.TestCase):
     def test_open_data_hosts_are_allowed(self):
         self.assertIn("api.open5e.com", labd.ALLOW)
         self.assertIn("game-icons.net", labd.ALLOW)
+
+
+TIERS = {**CFG, "model": "sonnet", "tiers": {"light": "haiku", "standard": "sonnet", "heavy": "opus"}}
+
+
+class Tiers(unittest.TestCase):
+    def _state(self, d: str):
+        return mock.patch.multiple(labd, STATE=Path(d), NEXT=Path(d) / "next.json")
+
+    def _collected(self, d: str, name: str, result: str) -> None:
+        (Path(d) / "runs").mkdir(exist_ok=True)
+        (Path(d) / "runs" / f"{name}.jsonl").write_text("\n".join([
+            json.dumps({"type": "system", "subtype": "init", "model": "claude-sonnet-5-5"}),
+            json.dumps({"type": "result", "subtype": "success", "result": result})]))
+
+    def test_tiers_keep_only_valid_entries(self):
+        self.assertEqual(labd.tiers(CFG), {})
+        self.assertEqual(labd.tiers({**CFG, "tiers": {"light": "haiku", "Bad Name": "x", "heavy": "opus; rm",
+                                                      "ok": 3}}), {"light": "haiku"})
+        with self.assertRaises(labd.LabError):
+            labd.tier_model(TIERS, "huge")
+
+    def test_issue_url_stays_in_the_org(self):
+        url = "https://github.com/BooperLab/tabletop/issues/20"
+        self.assertEqual(labd.issue_url(TIERS, "BooperLab/tabletop#20"), url)
+        self.assertEqual(labd.issue_url(TIERS, url), url)
+        self.assertEqual(labd.issue_url(TIERS, "booperlab/tabletop#20"), url)
+        for bad in ("Other/tabletop#20", "BooperLab/..#2", "BooperLab/tabletop", "BooperLab/t#20 extra",
+                    "https://evil.com/BooperLab/t/issues/1"):
+            self.assertIsNone(labd.issue_url(TIERS, bad), bad)
+
+    def test_handoff_is_read_from_the_last_lines(self):
+        with tempfile.TemporaryDirectory() as d, self._state(d), mock.patch.object(labd, "log"):
+            self._collected(d, "lab-run-a", "Did the schema.\n\n`NEXT: light BooperLab/tabletop#20`")
+            h = labd.read_handoff(TIERS, "lab-run-a")
+            self.assertEqual((h["tier"], h["issue"], h["from"]),
+                             ("light", "https://github.com/BooperLab/tabletop/issues/20", "lab-run-a"))
+            self.assertIsNone(labd.read_handoff(CFG, "lab-run-a"))  # no tiers configured
+            self._collected(d, "lab-run-b", "NEXT: huge BooperLab/tabletop#20")
+            self.assertIsNone(labd.read_handoff(TIERS, "lab-run-b"))
+            self._collected(d, "lab-run-c", "NEXT: heavy Elsewhere/repo#1")
+            self.assertIsNone(labd.read_handoff(TIERS, "lab-run-c"))
+            self._collected(d, "lab-run-d", "NEXT: heavy BooperLab/tabletop#1\n" + "more\n" * 10)
+            self.assertIsNone(labd.read_handoff(TIERS, "lab-run-d"))  # not at the end
+            self.assertIsNone(labd.read_handoff(TIERS, "lab-run-missing"))
+
+    def test_start_run_uses_the_tier_model_and_records_it(self):
+        with tempfile.TemporaryDirectory() as d, self._state(d), \
+                mock.patch.object(labd, "prompt", return_value="P") as prompt, \
+                mock.patch.object(labd, "run_args", return_value=["podman", "run"]), \
+                mock.patch.object(labd, "as_lab") as as_lab, mock.patch.object(labd, "log"):
+            name = labd.start_run(TIERS, "T", tier="light", issue="https://github.com/BooperLab/t/issues/1")
+            cmd = as_lab.call_args.args
+            self.assertEqual(cmd[cmd.index("--model") + 1], "haiku")
+            prompt.assert_called_with(TIERS, "haiku", "light")
+            meta = json.loads((Path(d) / "runs" / f"{name}.meta.json").read_text())
+            self.assertEqual(meta, {"model": "haiku", "tier": "light",
+                                    "issue": "https://github.com/BooperLab/t/issues/1"})
+            labd.start_run(TIERS)
+            cmd = as_lab.call_args.args
+            self.assertEqual(cmd[cmd.index("--model") + 1], "sonnet")
+
+    def test_start_next_takes_the_handoff_once(self):
+        with tempfile.TemporaryDirectory() as d, self._state(d), \
+                mock.patch.object(labd, "start_run", return_value="r") as start:
+            labd.write_next({"tier": "heavy", "issue": "https://github.com/BooperLab/t/issues/4"})
+            self.assertTrue(labd.pending_handoff(TIERS))
+            labd.start_next(TIERS)
+            self.assertEqual(start.call_args.kwargs, {"tier": "heavy", "issue": "https://github.com/BooperLab/t/issues/4"})
+            self.assertIn("issues/4", start.call_args.args[1])
+            labd.start_next(TIERS)
+            self.assertEqual(start.call_args.args, (TIERS,))  # used up: picks its own work
+            # A hand-off whose tier the user has since removed is dropped.
+            labd.write_next({"tier": "heavy", "issue": "https://github.com/BooperLab/t/issues/4"})
+            self.assertIsNone(labd.pending_handoff({**TIERS, "tiers": {"light": "haiku"}}))
+            labd.write_next({"tier": "heavy", "issue": "https://github.com/Other/t/issues/4"})
+            self.assertIsNone(labd.pending_handoff(TIERS))
+
+    def test_harvest_keeps_the_handoff(self):
+        with tempfile.TemporaryDirectory() as d, self._state(d), mock.patch.object(labd, "log"):
+            (Path(d) / "runs").mkdir()
+            out = json.dumps({"type": "result", "subtype": "success", "result": "x\nNEXT: standard BooperLab/bike#3"})
+
+            def fake(*args, **kw):
+                if "ps" in args:
+                    return done("lab-run-z\n")
+                if "logs" in args:
+                    return done(out)
+                return done()
+            with mock.patch.object(labd, "as_lab", side_effect=fake):
+                labd.harvest(TIERS)
+            self.assertEqual(labd.pending_handoff(TIERS)["issue"], "https://github.com/BooperLab/bike/issues/3")
+
+    def test_prompt_explains_tiers_only_when_set(self):
+        self.assertEqual(labd.tiers_prompt(CFG, "sonnet", None), "")
+        text = labd.tiers_prompt(TIERS, "haiku", "light")
+        self.assertIn("the light tier (haiku)", text)
+        self.assertIn("`heavy` (opus)", text)
+        self.assertIn("NEXT: <tier> <org>/<repo>#<number>", text)
+
+    def test_run_command_checks_tier_and_issue(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(labd, "STOPPED", Path(d) / "stopped"), \
+                mock.patch.object(labd, "config", return_value=TIERS), mock.patch.object(labd, "start_gateway"), \
+                mock.patch.object(labd, "start_run", return_value="r") as start:
+            with self.assertRaises(labd.LabError):
+                labd.cmd_run(SimpleNamespace(tier=None, issue="BooperLab/t#1"))
+            with self.assertRaises(labd.LabError):
+                labd.cmd_run(SimpleNamespace(tier="huge", issue=None))
+            with self.assertRaises(labd.LabError):
+                labd.cmd_run(SimpleNamespace(tier="light", issue="Other/t#1"))
+            start.assert_not_called()
+            labd.cmd_run(SimpleNamespace(tier="light", issue="BooperLab/t#1"))
+            self.assertEqual(start.call_args.kwargs["issue"], "https://github.com/BooperLab/t/issues/1")
+            labd.cmd_run(SimpleNamespace(tier=None, issue=None))
+            self.assertEqual(start.call_args.kwargs, {"tier": None})
+
+    def test_run_summary_has_the_model(self):
+        text = json.dumps({"type": "system", "subtype": "init", "model": "claude-haiku-5-5"})
+        self.assertEqual(lab.run_summary(text), {"model": "claude-haiku-5-5"})
