@@ -123,6 +123,25 @@ describe("lab view", () => {
     expect(v.repos.map((r) => r.name)).toEqual(["a"]);
   });
 
+  it("reads each run's model and tier, the tiers and the hand-off, linking only into the org", () => {
+    const v = setup(status({
+      runs: [{ name: "lab-run-20261220-172114", state: "finished", tier: "light", model: "haiku",
+        issue: "https://github.com/BooperLab/tabletop/issues/20" },
+      { name: "lab-run-20261220-182114", state: "finished", tier: "Bad Tier", issue: "https://evil.example/x",
+        summary: { model: "claude-sonnet-5-5" } }],
+      model: "sonnet", tiers: { light: "haiku", heavy: "opus", "Bad Tier": "x", standard: 3 },
+      next: { tier: "heavy", issue: "https://github.com/BooperLab/tabletop/issues/13", from: "lab-run-20261220-172114" },
+    }), { org: "BooperLab" }).lab.view();
+    expect(v.runs.find((r) => r.name.endsWith("172114"))).toMatchObject(
+      { tier: "light", model: "haiku", issue: "https://github.com/BooperLab/tabletop/issues/20" });
+    expect(v.runs.find((r) => r.name.endsWith("182114"))).toMatchObject(
+      { tier: undefined, model: "claude-sonnet-5-5", issue: undefined });
+    expect(v.models).toEqual({ default: "sonnet", tiers: { light: "haiku", heavy: "opus" } });
+    expect(v.next).toEqual({ tier: "heavy", issue: "https://github.com/BooperLab/tabletop/issues/13", from: "lab-run-20261220-172114" });
+    const off = setup(status({ next: { tier: "heavy", issue: "https://evil.example/x" } }), { org: "BooperLab" }).lab.view();
+    expect(off).toMatchObject({ next: undefined, models: undefined });
+  });
+
   it("reads the library and the leak scanner's findings, linking only into the org", () => {
     const v = setup(status({
       library: [{ name: "phb.pdf", title: "PHB", license: "own copy", open: false, bytes: 1000 }, { title: "no name" }],

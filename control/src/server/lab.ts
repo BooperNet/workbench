@@ -39,7 +39,10 @@ interface Status {
     night_five_hour?: number | null; night_hours?: string | null } | null;
   pace?: { active?: boolean; share?: number | null; used?: number; allowed?: number | null; week_resets?: number | null } | null;
   usage?: { ts?: string; readable?: boolean; windows?: Record<string, number> } | null;
-  runs?: { name?: string; state?: string; summary?: Record<string, unknown> }[];
+  runs?: { name?: string; state?: string; model?: unknown; tier?: unknown; issue?: unknown; summary?: Record<string, unknown> }[];
+  model?: unknown;
+  tiers?: Record<string, unknown> | null;
+  next?: { tier?: unknown; issue?: unknown; from?: unknown } | null;
   walls?: Record<string, unknown>[];
   services?: Record<string, unknown>[];
   library?: Record<string, unknown>[];
@@ -50,6 +53,8 @@ interface Status {
 
 const str = (v: unknown, max = 300): string | undefined =>
   typeof v === "string" && v ? v.slice(0, max) : undefined;
+const tierName = (v: unknown): string | undefined =>
+  typeof v === "string" && /^[a-z][a-z0-9-]{0,19}$/.test(v) ? v : undefined;
 const num = (v: unknown): number | undefined =>
   typeof v === "number" && Number.isFinite(v) ? v : undefined;
 
@@ -131,6 +136,7 @@ export class Lab {
       const sm = r.summary ?? {};
       return [{
         name, state: r.state === "running" ? "running" as const : "finished" as const, started: runStarted(name),
+        model: str(r.model, 80) ?? str(sm.model, 80), tier: tierName(r.tier), issue: this.githubUrl(r.issue, org),
         summary: { result: str(sm.result, 4000), ok: typeof sm.ok === "boolean" ? sm.ok : undefined,
           durationMs: num(sm.duration_ms), turns: num(sm.turns), quota: sm.quota === true },
       }];
@@ -175,6 +181,13 @@ export class Lab {
           path: str(h.path, 300), matches: n, url, found: str(h.found, 40) }] : [];
       }).reverse(),
     } : undefined;
+    const tiers = Object.fromEntries(Object.entries(s.tiers ?? {}).flatMap(([k, m]) => {
+      const t = tierName(k), model = str(m, 80);
+      return t && model ? [[t, model]] : [];
+    }));
+    const models = s.model !== undefined || Object.keys(tiers).length ? { default: str(s.model, 80), tiers } : undefined;
+    const nextTier = tierName(s.next?.tier), nextIssue = this.githubUrl(s.next?.issue, org);
+    const next = nextTier && nextIssue ? { tier: nextTier, issue: nextIssue, from: str(s.next?.from, 60) } : undefined;
     const w = s.usage?.windows ?? {};
     return {
       synced, stale, vm, state, gateway: str(s.gateway, 20), maxRuns: num(s.max_runs),
@@ -189,7 +202,7 @@ export class Lab {
       } : undefined,
       usage: s.usage ? { ts: str(s.usage.ts, 40), readable: s.usage.readable === true,
         five_hour: num(w.five_hour), seven_day: num(w.seven_day) } : undefined,
-      runs, walls, services, library, leaks, org, activity, asks, repos, requests: this.requests(), errors,
+      runs, walls, services, library, models, next, leaks, org, activity, asks, repos, requests: this.requests(), errors,
     };
   }
 

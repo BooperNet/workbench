@@ -31,7 +31,8 @@ isn't committed:
  "ceiling": "five_hour=0.5,seven_day=0.95",
  "timezone": "Europe/Oslo", "active": "Sun 23:00-Fri 23:00", "weekly_share": 0.75,
  "night": {"hours": "23:00-07:00", "limits": "five_hour=1"}, "summary": "Fri 21:00-Sat 12:00",
- "interval_minutes": 2, "ceiling_backoff_minutes": 15, "model": "opus", "max_runs": 1, "run_timeout_minutes": 60, "run_memory": "2g"}
+ "interval_minutes": 2, "ceiling_backoff_minutes": 15, "model": "sonnet",
+ "tiers": {"light": "haiku", "standard": "sonnet", "heavy": "opus"}, "max_runs": 1, "run_timeout_minutes": 60, "run_memory": "2g"}
 ```
 
 How much the lab may use:
@@ -89,7 +90,8 @@ change is needed: the `*.boopernet.dev` route and Access app already cover it.
 | `bin/lab status` | The VM, gateway, lock, ceiling and runs |
 | `bin/lab limits [KEY=PERCENT ...]` | Shows or changes the usage limits; no gateway restart |
 | `bin/lab note -m TEXT` | A note every run reads with the charter. `--clear` removes it; no flag opens `$EDITOR`. |
-| `bin/lab run` | One run now |
+| `bin/lab run` | One run now, on the default model |
+| `bin/lab run --tier light --issue BooperLab/tabletop#20` | One run on a tier's model, working on that issue |
 | `bin/lab attach` | An interactive Claude session in the lab, with the same walls |
 | `bin/lab logs [RUN]` | Finished runs, or one run's transcript |
 | `bin/lab unlock` | Clears the gateway's kill-switch lock (repeated refusals or leaks) |
@@ -124,6 +126,25 @@ that runs every minute (`bin/lab sync --install`):
   `$WB_HOME/lab/requests`. Nothing else is accepted.
 
 The LaunchAgent runs this checkout's `bin/lab`.
+
+## Models and tiers
+
+`model` is the default: runs that choose their own work, and the weekend
+summary, use it. `tiers` are the models the lab may choose from, by name.
+Only you set them; leave `tiers` out and every run uses `model`.
+
+- Runs label the issues they plan with a tier (`tier:light` and so on).
+- A run can end its final message with `NEXT: <tier> <org>/<repo>#<n>`. labd
+  reads that line when it collects the run, and the next run then works on
+  that issue on that tier's model. A tier that isn't in `tiers`, or an issue
+  outside the org, is ignored. A pending hand-off also skips the idle
+  back-off: the last run said what comes next.
+- Inside a run, the agent can also give parts of the work to subagents on a
+  tier's model, such as many similar content files from a schema.
+- The pace and the ceiling are the same for every model. A cheaper model
+  draws less of the share, so the same allowance lasts more runs.
+- The Lab tab shows each run's model and tier, the pending hand-off, and the
+  tiers. Change `model` or `tiers` in `config.json` and run `bin/lab deploy`.
 
 ## The library
 

@@ -19,7 +19,9 @@ heartbeat) is the Mac side's, set up by lab/provision.sh.
   lab charter F   set the charter from a file;  lab note [-m TEXT | --clear]
   lab start       start the heartbeat (and the gateway)
   lab stop        the kill switch: stop runs, the heartbeat and the gateway
-  lab run         start one run now
+  lab run         start one run now, on the default model
+  lab run --tier T [--issue ORG/REPO#N]
+                  on a tier's model ("tiers" in config.json), on that issue
   lab attach      an interactive session in the lab, with the same walls
   lab status      the VM and the lab;  lab logs [RUN]
   lab unlock      clear the gateway's kill-switch lock
@@ -245,9 +247,10 @@ def cmd_stop(_: argparse.Namespace) -> None:
     labd("stop", capture=False)
 
 
-def cmd_run(_: argparse.Namespace) -> None:
+def cmd_run(args: argparse.Namespace) -> None:
     require_running()
-    labd("run", capture=False)
+    extra = ([f"--tier={args.tier}"] if args.tier else []) + ([f"--issue={args.issue}"] if args.issue else [])
+    labd("run", *extra, capture=False)
 
 
 def cmd_probe(_: argparse.Namespace) -> None:
@@ -686,6 +689,8 @@ def run_summary(text: str) -> dict:
             ev = json.loads(line)
         except ValueError:
             continue
+        if ev.get("type") == "system" and ev.get("subtype") == "init" and isinstance(ev.get("model"), str):
+            out = {**out, "model": ev["model"][:80]}
         if ev.get("type") == "result":
             result = str(ev.get("result", ""))
             out = {**out, "result": result[:4000],
@@ -1109,7 +1114,9 @@ def main(argv: list[str] | None = None) -> None:
     n.add_argument("--clear", action="store_true")
     sub.add_parser("start", help="start the heartbeat")
     sub.add_parser("stop", help="kill switch: stop runs, heartbeat and gateway")
-    sub.add_parser("run", help="start one run now")
+    r = sub.add_parser("run", help="start one run now")
+    r.add_argument("--tier", help="run on this tier's model")
+    r.add_argument("--issue", help="the issue it works on, ORG/REPO#N (needs --tier)")
     sub.add_parser("attach", help="interactive session in the lab")
     lg = sub.add_parser("logs", help="finished runs, or one run's log")
     lg.add_argument("run", nargs="?")

@@ -10,7 +10,9 @@ minutes, and from `bin/lab` on the Mac through `limactl shell`. It owns:
   /etc/lab/stopped       exists while the lab is stopped (`bin/lab stop`)
   /var/lib/lab-library/  the user's library: reference files runs can read
                          at /library but never change (`bin/lab library`)
-  /var/lib/lab/          the gateway's CA and log, and finished runs' logs
+  /var/lib/lab/          the gateway's CA and log, finished runs' logs (and
+                         each run's model and tier), and next.json: the
+                         hand-off the last run asked for
   root Podman            the gateway container `lab-gw` and its secrets
                          lab_github_app_key and lab_claude_token
 
@@ -24,6 +26,7 @@ import argparse
 import json
 import os
 import pwd
+import re
 import subprocess
 import sys
 import time
@@ -290,8 +293,9 @@ def running_runs() -> list[str]:
     return [n for n in r.stdout.split() if n]
 
 
-def harvest() -> None:
-    """Save finished runs' output where agents can't change it, then remove them."""
+def harvest(cfg: dict | None = None) -> None:
+    """Save finished runs' output where agents can't change it, then remove them.
+    With the config, a run's hand-off line is kept for the next run."""
     r = as_lab("podman", "ps", "-a", "--filter", f"label={RUN_LABEL}",
                "--filter", "status=exited", "--format", "{{.Names}}", check=False)
     for name in r.stdout.split():
@@ -301,6 +305,9 @@ def harvest() -> None:
         path.chmod(0o600)
         as_lab("podman", "rm", "-f", name, check=False)
         log(f"collected {name}")
+        if cfg is not None and (h := read_handoff(cfg, name)):
+            write_next(h)
+            log(f"{name} handed off {h['issue']} to the {h['tier']} tier")
 
 
 def library_index() -> list[dict]:
@@ -340,7 +347,7 @@ def library_prompt(files: list[dict]) -> str:
             "library and reports long matches to the user.")
 
 
-def prompt(cfg: dict) -> str:
+def prompt(cfg: dict, model: str | None = None, tier: str | None = None) -> str:
     base = (SRC / "lab" / "run-prompt.md").read_text()
     charter = (ETC / "charter.md").read_text() if (ETC / "charter.md").exists() else \
         "(No charter yet. Do nothing but say so.)"
@@ -351,6 +358,7 @@ def prompt(cfg: dict) -> str:
                 .replace("{max_runs}", str(cfg["max_runs"]))
                 .replace("{ingress}", str(INGRESS_PORT))
             + "\n\n# The charter\n\n" + charter.strip()
+            + tiers_prompt(cfg, model, tier)
             + library_prompt(library_index())
             + ("\n\n# The user's current note\n\n" + note if note else ""))
 
@@ -403,16 +411,152 @@ def run_args(cfg: dict, name: str, interactive: bool = False, probe: bool = Fals
 NEXT_THING = "Do the next most useful thing for the lab, then stop."
 
 
-def start_run(cfg: dict, task: str = NEXT_THING, extra: str = "") -> str:
+def start_run(cfg: dict, task: str = NEXT_THING, extra: str = "",
+              tier: str | None = None, issue: str | None = None) -> str:
+    """Start one run: on its tier's model, or on the default model without one."""
     name = f"lab-run-{now_id()}"
-    system = prompt(cfg) + (f"\n\n{extra.strip()}" if extra else "")
+    model = tier_model(cfg, tier) if tier else cfg.get("model")
+    system = prompt(cfg, model, tier) + (f"\n\n{extra.strip()}" if extra else "")
     cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose",
            "--dangerously-skip-permissions", "--append-system-prompt", system, task]
-    if cfg.get("model"):
-        cmd[1:1] = ["--model", cfg["model"]]
+    if model:
+        cmd[1:1] = ["--model", model]
+    runs = STATE / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    meta = runs / f"{name}.meta.json"
+    meta.write_text(json.dumps({"model": model, "tier": tier, "issue": issue}))
+    meta.chmod(0o600)
     as_lab(*run_args(cfg, name), *cmd)
-    log(f"started {name}")
+    log(f"started {name}" + (f" ({tier}: {model})" if tier else f" ({model})" if model else ""))
     return name
+
+
+# --- model tiers ------------------------------------------------------------------------
+#
+#   "model": "sonnet"   runs that choose their own work, and the weekend summary
+#   "tiers": {"light": "haiku", "standard": "sonnet", "heavy": "opus"}
+#
+# The tiers are the models the lab may pick from, and only the user sets them.
+# A run can end its last message with a hand-off line, `NEXT: <tier> <issue>`.
+# The next run then works on that issue, on that tier's model. A hand-off
+# naming an unknown tier, or an issue outside the org, is ignored.
+
+NEXT = STATE / "next.json"
+TIER_RE = r"[a-z][a-z0-9-]{0,19}"
+MODEL_RE = r"[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,79}"
+ISSUE_RE = (r"(?:https://github\.com/)?(?P<org>[A-Za-z0-9-]{1,39})/(?P<repo>[A-Za-z0-9._-]{1,100})"
+            r"(?:#|/issues/)(?P<n>[0-9]{1,7})")
+HANDOFF_RE = rf"NEXT:\s*(?P<tier>{TIER_RE})\s+{ISSUE_RE}"
+
+
+def tiers(cfg: dict) -> dict[str, str]:
+    t = cfg.get("tiers")
+    if not isinstance(t, dict):
+        return {}
+    return {k: v for k, v in t.items() if isinstance(k, str) and re.fullmatch(TIER_RE, k)
+            and isinstance(v, str) and re.fullmatch(MODEL_RE, v)}
+
+
+def tier_model(cfg: dict, tier: str) -> str:
+    t = tiers(cfg)
+    if tier not in t:
+        raise LabError(f"no tier {tier!r}; the tiers are: {', '.join(t) or 'none (set tiers in config.json)'}")
+    return t[tier]
+
+
+def issue_url(cfg: dict, text: str) -> str | None:
+    """`org/repo#7` or the issue's URL, as its URL, if it's in the lab's org."""
+    m = re.fullmatch(ISSUE_RE, text.strip())
+    if not m or m["org"].lower() != cfg["org"].lower() or m["repo"] in (".", ".."):
+        return None
+    return f"https://github.com/{cfg['org']}/{m['repo']}/issues/{m['n']}"
+
+
+def result_text(name: str) -> str | None:
+    """A collected run's final message."""
+    path = STATE / "runs" / f"{name}.jsonl"
+    try:
+        lines = path.read_text(errors="replace").splitlines()[-50:]
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and e.get("type") == "result":
+            return e.get("result") if isinstance(e.get("result"), str) else None
+    return None
+
+
+def read_handoff(cfg: dict, name: str) -> dict | None:
+    """The hand-off on the last lines of a run's final message, if it's valid."""
+    text = result_text(name)
+    if not text or not tiers(cfg):
+        return None
+    for line in reversed(text.strip().splitlines()[-5:]):
+        m = re.fullmatch(HANDOFF_RE, line.strip().strip("`*_ "))
+        if not m:
+            continue
+        url = issue_url(cfg, f"{m['org']}/{m['repo']}#{m['n']}")
+        if m["tier"] not in tiers(cfg) or not url:
+            log(f"{name}: ignored a hand-off to {m['tier']!r} {m['org']}/{m['repo']}#{m['n']}")
+            return None
+        return {"tier": m["tier"], "issue": url, "from": name,
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    return None
+
+
+def write_next(h: dict) -> None:
+    NEXT.write_text(json.dumps(h))
+    NEXT.chmod(0o600)
+
+
+def pending_handoff(cfg: dict) -> dict | None:
+    try:
+        h = json.loads(NEXT.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(h, dict) or h.get("tier") not in tiers(cfg) \
+            or not isinstance(h.get("issue"), str) or issue_url(cfg, h["issue"]) != h["issue"]:
+        return None
+    return h
+
+
+def start_next(cfg: dict) -> str:
+    """The next run: the one the last run handed off, or one that picks its own work."""
+    h = pending_handoff(cfg)
+    NEXT.unlink(missing_ok=True)
+    if not h:
+        return start_run(cfg)
+    task = (f"Work on {h['issue']}, then stop. The previous run handed it to you as "
+            f"{h['tier']} work.")
+    return start_run(cfg, task, tier=h["tier"], issue=h["issue"])
+
+
+def tiers_prompt(cfg: dict, model: str | None, tier: str | None) -> str:
+    t = tiers(cfg)
+    if not t:
+        return ""
+    names = ", ".join(f"`{k}` ({v})" for k, v in t.items())
+    you = f"the {tier} tier ({model})" if tier else f"the default model ({model or 'Claude Code’s default'})"
+    return ("\n\n# Models\n\n"
+            f"You are running on {you}. The lab's tiers: {names}. Fit the model to the work:\n\n"
+            "- When you plan work, label each issue with its tier (`tier:<name>`). Cheap "
+            "models do well on mechanical work with a clear spec and a check (content "
+            "files from a documented schema, renames, small fixes with tests); most "
+            "features need the middle tier; design, subtle rules interactions and "
+            "debugging what others couldn't need the strongest.\n"
+            "- To choose the next run's work and model, make the last line of your final "
+            "message `NEXT: <tier> <org>/<repo>#<number>`. The next run then starts on "
+            "that tier's model with that issue as its task. Without that line, it starts "
+            "on the default model and picks its own work. Hand off only an issue a fresh "
+            "run on that model can finish from what's written in it.\n"
+            "- Within your run, you can give parts of the work to subagents on one of the "
+            "tiers' models (the Agent tool's `model`), for example many similar content "
+            "files. Check what they return (validators, tests, spot checks) before you "
+            "commit it.\n"
+            "- Every model draws on the lab's share; cheaper ones draw less.")
 
 
 # --- schedule and pace ------------------------------------------------------------------
@@ -780,7 +924,7 @@ def cmd_tick(_: argparse.Namespace) -> None:
         return
     cfg = config()
     start_gateway(cfg)
-    harvest()
+    harvest(cfg)
     if locked():
         log("the gateway is locked (kill switch); no new runs until `bin/lab unlock`")
         return
@@ -805,19 +949,31 @@ def cmd_tick(_: argparse.Namespace) -> None:
         return
     if len(running_runs()) >= int(cfg["max_runs"]):
         return
-    idle = idle_wait(cfg, now)
+    idle = None if pending_handoff(cfg) else idle_wait(cfg, now)
     if idle:
         log(f"the last runs pushed nothing; next run after {datetime.fromtimestamp(idle, tz_of(cfg)):%H:%M}")
         return
-    start_run(cfg)
+    start_next(cfg)
 
 
-def cmd_run(_: argparse.Namespace) -> None:
+def cmd_run(args: argparse.Namespace) -> None:
     if STOPPED.exists():
         raise LabError("the lab is stopped; `bin/lab start` first")
     cfg = config()
+    tier, issue = getattr(args, "tier", None), getattr(args, "issue", None)
+    if issue and not tier:
+        raise LabError("--issue needs --tier")
+    if tier:
+        tier_model(cfg, tier)
+    url = issue and issue_url(cfg, issue)
+    if issue and not url:
+        raise LabError(f"not an issue in {cfg['org']}: {issue}")
     start_gateway(cfg)
-    print(start_run(cfg))
+    if url:
+        print(start_run(cfg, f"Work on {url}, then stop. The user chose it as {tier} work.",
+                        tier=tier, issue=url))
+    else:
+        print(start_run(cfg, tier=tier))
 
 
 def cmd_attach(_: argparse.Namespace) -> None:
@@ -986,6 +1142,13 @@ def cmd_export(_: argparse.Namespace) -> None:
     for f in sorted((STATE / "runs").glob("lab-*.jsonl"))[-50:]:
         if f.stem not in running:
             runs.append({"name": f.stem, "state": "finished", "bytes": f.stat().st_size})
+    for r in runs:
+        try:
+            meta = json.loads((STATE / "runs" / f"{r['name']}.meta.json").read_text())
+        except (OSError, ValueError):
+            meta = {}
+        if isinstance(meta, dict):
+            r.update({k: meta.get(k) for k in ("model", "tier", "issue") if isinstance(meta.get(k), str)})
     ps = as_lab("podman", "ps", "-a", "--format", "json", check=False)
     services = []
     try:
@@ -1018,6 +1181,7 @@ def cmd_export(_: argparse.Namespace) -> None:
         "runs": runs, "walls": walls, "services": services,
         "library": [{k: f.get(k) for k in ("name", "title", "license", "open", "bytes")}
                     for f in library_index()],
+        "model": cfg.get("model"), "tiers": tiers(cfg), "next": pending_handoff(cfg),
     }))
 
 
@@ -1055,9 +1219,12 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit("labd runs as root")
     p = argparse.ArgumentParser(prog="labd")
     sub = p.add_subparsers(dest="cmd", required=True)
-    for c in ("build", "install", "gateway", "probe", "start", "stop", "tick", "run", "attach",
+    for c in ("build", "install", "gateway", "probe", "start", "stop", "tick", "attach",
               "status", "unlock", "export", "limits"):
         sub.add_parser(c)
+    run = sub.add_parser("run")
+    run.add_argument("--tier")
+    run.add_argument("--issue")
     sub.add_parser("runlog").add_argument("name")
     args = p.parse_args(argv)
     try:

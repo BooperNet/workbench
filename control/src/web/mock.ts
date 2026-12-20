@@ -571,8 +571,9 @@ export function mockLab(): LabView & { mockEvents: RunEvent[] } {
       { kind: "user-blocker", repo: "bike", number: 5, title: "Planetiler needs 3 GiB for eastern Norway", updated: ago(600), url: "https://github.com/BooperLab/bike/issues/5" },
     ],
     runs: [
-      { name: `lab-run-${stamp(6)}`, state: "running", started: ago(6) },
-      { name: `lab-run-${stamp(22)}`, state: "finished", started: ago(22),
+      { name: `lab-run-${stamp(6)}`, state: "running", started: ago(6), model: "haiku", tier: "light",
+        issue: "https://github.com/BooperLab/tabletop/issues/20" },
+      { name: `lab-run-${stamp(22)}`, state: "finished", started: ago(22), model: "claude-sonnet-5-5",
         summary: { ok: true, durationMs: 14 * 60_000, turns: 41, result: "Opened PR #7: crosshair editor with add/move/delete and snapping. Reviewed PR #6 (Valhalla compose service) and merged it." } },
       { name: `lab-run-${stamp(48)}`, state: "finished", started: ago(48),
         summary: { ok: false, durationMs: 60 * 60_000, turns: 120, result: "Planetiler build for eidsvoll ran out of memory at 2 GiB; wrote up the measurements in issue #5." } },
@@ -584,6 +585,8 @@ export function mockLab(): LabView & { mockEvents: RunEvent[] } {
     library: [
       { name: "SRD_CC_v5.2.1.pdf", title: "System Reference Document 5.2.1", license: "CC-BY-4.0", open: true, bytes: 12_400_000 },
       { name: "phb-2024.pdf", title: "Player's Handbook (2024)", license: "own copy", open: false, bytes: 182_000_000 }],
+    models: { default: "sonnet", tiers: { light: "haiku", standard: "sonnet", heavy: "opus" } },
+    next: { tier: "heavy", issue: "https://github.com/BooperLab/tabletop/issues/13", from: `lab-run-${stamp(22)}` },
     leaks: { enabled: true, last: ago(20), hits: [
       { where: "commit", repo: "tabletop", ref: "3f2a9c1d0b7e", path: "content/subclasses/oath-of-vengeance.json", matches: 9,
         url: "https://github.com/BooperLab/tabletop/commit/3f2a9c1d0b7e", found: ago(20) }] },
