@@ -581,6 +581,12 @@ export function mockLab(): LabView & { mockEvents: RunEvent[] } {
       reason: "creating a repository: say \"private\": true; GitHub would make it public" }],
     services: [{ name: "bike-valhalla", image: "ghcr.io/valhalla/valhalla:latest", state: "running", status: "Up 2 hours" },
       { name: "bike-backend", image: "localhost/bike-backend:latest", state: "running", status: "Up 20 minutes", url: "https://lab-bike.boopernet.dev" }],
+    library: [
+      { name: "SRD_CC_v5.2.1.pdf", title: "System Reference Document 5.2.1", license: "CC-BY-4.0", open: true, bytes: 12_400_000 },
+      { name: "phb-2024.pdf", title: "Player's Handbook (2024)", license: "own copy", open: false, bytes: 182_000_000 }],
+    leaks: { enabled: true, last: ago(20), hits: [
+      { where: "commit", repo: "tabletop", ref: "3f2a9c1d0b7e", path: "content/subclasses/oath-of-vengeance.json", matches: 9,
+        url: "https://github.com/BooperLab/tabletop/commit/3f2a9c1d0b7e", found: ago(20) }] },
     activity: [
       { kind: "pr", repo: "bike-companion", number: 7, title: "Crosshair editor: add, move and delete waypoints", state: "open", merged: false, user: "booperlabs[bot]", updated: ago(8), url: "https://github.com/BooperLab/bike-companion/pull/7" },
       { kind: "pr", repo: "bike-companion", number: 6, title: "Valhalla service for Eidsvoll", state: "closed", merged: true, user: "booperlabs[bot]", updated: ago(25), url: "https://github.com/BooperLab/bike-companion/pull/6" },

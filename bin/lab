@@ -27,6 +27,11 @@ heartbeat) is the Mac side's, set up by lab/provision.sh.
   lab limits [K=V ...]  show or change the usage limits, in percent:
                   weekly_share, five_hour, seven_day, night_five_hour
                   (the gateway applies them without a restart)
+  lab library [add FILE [--open LICENSE] [--title T] | remove NAME | push]
+                  reference files runs can read at /library, never change;
+                  PDFs get a text copy (needs pdftotext: brew install poppler)
+  lab scan [--clear]  look for long passages of the library's non-open files
+                  in the lab's GitHub org (sync does it hourly)
   lab sync        copy the lab's status, run logs and GitHub activity to
                   $WB_HOME/lab for the control plane's Lab tab, and carry out
                   its start/stop/limits requests (`--install`: every minute, LaunchAgent)
@@ -41,10 +46,14 @@ even with `mounts: []` in lab/lima.yaml, so always create it through here.
 from __future__ import annotations
 
 import argparse
+import calendar
+import hashlib
 import io
 import json
 import os
 import random
+import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -52,8 +61,10 @@ import tarfile
 import tempfile
 import threading
 import time
+from array import array
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Iterator
 
 ROOT = Path(__file__).resolve().parent.parent
 LAB_DIR = ROOT / "lab"
@@ -267,6 +278,386 @@ def cmd_logs(args: argparse.Namespace) -> None:
                 "/var/lib/lab/runs", capture=False)
 
 
+# --- the library ---------------------------------------------------------------------
+#
+# Reference files for the lab: rulebooks and the like. The Mac copy in
+# $LAB_HOME/library is the original. The VM's copy is root's, and runs read it
+# at /library. Files that aren't openly licensed are the user's own copies:
+# `lab scan` reports it when their text turns up in the lab's GitHub org.
+
+LIBRARY = LAB_HOME / "library"
+VM_LIBRARY = "/var/lib/lab-library"
+LIBRARY_NAME_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
+TEXT_SUFFIXES = (".txt", ".md", ".markdown", ".json", ".csv")
+PDFTOTEXT = os.environ.get("PDFTOTEXT", "pdftotext")
+
+
+def read_library() -> list[dict]:
+    try:
+        return json.loads((LIBRARY / "index.json").read_text())["files"]
+    except (OSError, ValueError, KeyError):
+        return []
+
+
+def write_library(files: list[dict]) -> bytes:
+    LIBRARY.mkdir(parents=True, exist_ok=True, mode=0o700)
+    doc = json.dumps({"files": files}, indent=1).encode()
+    write_atomic(LIBRARY / "index.json", doc)
+    return doc
+
+
+def vm_library_put(name: str, src: io.BufferedIOBase | bytes) -> None:
+    """A library file in the VM: root's, readable by everyone there, sent on stdin."""
+    target = f"{VM_LIBRARY}/{name}"
+    cmd = [LIMACTL, "shell", "--workdir", "/", INSTANCE, "--", "sudo", "sh", "-c",
+           f'mkdir -p -m 755 {VM_LIBRARY} && umask 022 && cat > "{target}.new" '
+           f'&& chmod 644 "{target}.new" && mv "{target}.new" "{target}"']
+    if isinstance(src, bytes):
+        subprocess.run(cmd, input=src, check=True)
+    else:
+        subprocess.run(cmd, stdin=src, check=True)
+
+
+def vm_library_remove(names: list[str]) -> None:
+    if names:
+        limactl("shell", "--workdir", "/", INSTANCE, "--", "sudo", "rm", "-f",
+                *[f"{VM_LIBRARY}/{n}" for n in names])
+
+
+def library_files(entry: dict) -> list[str]:
+    return [entry["name"]] + ([entry["text"]] if entry.get("text") else [])
+
+
+def extract_text(src: Path, dst: Path) -> bool:
+    """A PDF's text layer as UTF-8, next to it. False for other files."""
+    if src.suffix.lower() != ".pdf":
+        return False
+    try:
+        run([PDFTOTEXT, "-enc", "UTF-8", str(src), str(dst)], timeout=1800)
+    except FileNotFoundError as e:
+        raise LabError("PDFs need pdftotext for their text: brew install poppler") from e
+    return True
+
+
+def library_text(entry: dict) -> str | None:
+    """The text the scanner checks for one library file, if it has any."""
+    name = entry.get("text") or (entry["name"] if entry["name"].lower().endswith(TEXT_SUFFIXES) else None)
+    if not name:
+        return None
+    try:
+        return (LIBRARY / name).read_text(errors="replace")
+    except OSError:
+        return None
+
+
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def cmd_library(args: argparse.Namespace) -> None:
+    files = read_library()
+    if args.action in (None, "list"):
+        if not files:
+            print("the library is empty; add files with `lab library add FILE`")
+        for f in files:
+            lic = f"open, {f['license']}" if f.get("open") else "own copy"
+            text = f", text {f['text']}" if f.get("text") else ""
+            print(f"{f['name']}  ({f['bytes'] / 1e6:.1f} MB, {lic}{text})  {f.get('title') or ''}".rstrip())
+        return
+    if args.action == "add":
+        if not args.file:
+            raise LabError("which file? lab library add FILE")
+        src = Path(args.file).expanduser()
+        if not src.is_file():
+            raise LabError(f"no such file: {src}")
+        name = args.name or src.name
+        if not re.fullmatch(LIBRARY_NAME_RE, name) or name == "index.json" or name.endswith(".new"):
+            raise LabError(f"bad name {name!r}: letters, digits, '.', '_' and '-' only (--name)")
+        require_running()
+        LIBRARY.mkdir(parents=True, exist_ok=True, mode=0o700)
+        dst = LIBRARY / name
+        if src.resolve() != dst.resolve():
+            shutil.copyfile(src, dst)
+        text = f"{name}.txt"
+        has_text = extract_text(dst, LIBRARY / text)
+        entry = {"name": name, "text": text if has_text else None, "title": args.title or None,
+                 "open": bool(args.open), "license": args.open or "own copy",
+                 "bytes": dst.stat().st_size,
+                 "sha256": file_sha256(dst),
+                 "added": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        old = next((f for f in files if f["name"] == name), None)
+        files = [f for f in files if f["name"] != name] + [entry]
+        with dst.open("rb") as fh:
+            vm_library_put(name, fh)
+        if has_text:
+            with (LIBRARY / text).open("rb") as fh:
+                vm_library_put(text, fh)
+        if old and old.get("text") and not has_text:
+            vm_library_remove([old["text"]])
+        vm_library_put("index.json", write_library(files))
+        body = library_text(entry)
+        n = len(words(body)) if body else 0
+        print(f"added {name}: {entry['bytes'] / 1e6:.1f} MB, {n} words of text; the next run sees it")
+        if body is not None and n < 100:
+            print("lab: little or no text: a scan without OCR? The lab can't read it, and "
+                  "`lab scan` can't check for it.", file=sys.stderr)
+        return
+    if args.action == "remove":
+        entry = next((f for f in files if f["name"] == args.file), None)
+        if not entry:
+            raise LabError(f"no {args.file!r} in the library")
+        require_running()
+        for n in library_files(entry):
+            (LIBRARY / n).unlink(missing_ok=True)
+        vm_library_remove(library_files(entry))
+        vm_library_put("index.json", write_library([f for f in files if f is not entry]))
+        print(f"removed {entry['name']}")
+        return
+    if args.action == "push":  # after recreating the VM, or to repair it
+        require_running()
+        keep = {"index.json"} | {n for f in files for n in library_files(f)}
+        have = limactl("shell", "--workdir", "/", INSTANCE, "--", "sudo", "sh", "-c",
+                       f"ls -1 {VM_LIBRARY} 2>/dev/null || true").stdout.split()
+        vm_library_remove([n for n in have if n not in keep])
+        for f in files:
+            for n in library_files(f):
+                with (LIBRARY / n).open("rb") as fh:
+                    vm_library_put(n, fh)
+        vm_library_put("index.json", write_library(files))
+        print(f"pushed {len(files)} file(s) to the VM")
+        return
+    raise LabError(f"unknown action {args.action!r}")
+
+
+# --- the leak scanner ---------------------------------------------------------------
+#
+# Fingerprints of the library's non-open text (runs of SHINGLE words), minus
+# the open files' (the SRD is a copy of large parts of the books, and the lab
+# may publish it). Checks what's new in the lab's GitHub org: every commit on
+# every ref (pull request refs too) and issues, pull requests and comments. A
+# match of MIN_MATCHES runs is about 14 words in a row. Not checked: releases,
+# wikis, discussions, and the deployed apps (only the user's friends reach them).
+
+SCAN_HOME = LAB_HOME / "scan"
+SHINGLE = 12
+MIN_MATCHES = 3
+SCAN_EVERY = 3600
+KEEP_HITS = 200
+
+
+def words(text: str) -> list[str]:
+    return re.findall(r"\w+", re.sub(r"-\s*\n\s*", "", text).lower())
+
+
+def shingles(text: str) -> set[int]:
+    ws = words(text)
+    return {int.from_bytes(hashlib.blake2b(" ".join(ws[i:i + SHINGLE]).encode(), digest_size=8).digest(), "big")
+            for i in range(len(ws) - SHINGLE + 1)}
+
+
+def fingerprint_key(files: list[dict]) -> str | None:
+    """Changes whenever the files the scanner checks for change; None if there are none."""
+    closed = [f for f in files if not f.get("open")]
+    if not closed:
+        return None
+    return hashlib.sha256(json.dumps([(f["name"], f.get("sha256"), bool(f.get("open"))) for f in files],
+                                     sort_keys=True).encode()).hexdigest()[:16]
+
+
+def fingerprints(files: list[dict]) -> set[int]:
+    key = fingerprint_key(files)
+    if key is None:
+        return set()
+    cache = SCAN_HOME / f"fingerprints-{key}.bin"
+    if cache.exists():
+        a = array("Q")
+        a.frombytes(cache.read_bytes())
+        return set(a)
+    closed: set[int] = set()
+    opened: set[int] = set()
+    for f in files:
+        text = library_text(f)
+        if text:
+            (opened if f.get("open") else closed).update(shingles(text))
+    fp = closed - opened
+    SCAN_HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for old in SCAN_HOME.glob("fingerprints-*.bin"):
+        old.unlink()
+    write_atomic(cache, array("Q", sorted(fp)).tobytes())
+    return fp
+
+
+def matches(text: str, fp: set[int]) -> int:
+    return len(shingles(text) & fp) if fp and text else 0
+
+
+def parse_log(lines) -> Iterator[tuple[str, str, str]]:
+    """(commit, path, added text) from `git log -p --format=%x00%H%n%B`. The
+    commit message counts as the path "(commit message)"."""
+    sha, path, buf = None, "", []
+    def flush():
+        if sha and buf:
+            yield sha, path, "\n".join(buf)
+    for line in lines:
+        line = line.rstrip("\n")
+        if line.startswith("\0"):
+            yield from flush()
+            sha, path, buf = line[1:].strip(), "(commit message)", []
+        elif line.startswith("diff --git "):
+            yield from flush()
+            path, buf = line.rsplit(" b/", 1)[-1], []
+        elif path == "(commit message)":
+            buf.append(line)
+        elif line.startswith("+") and not line.startswith("+++ "):
+            buf.append(line[1:])
+    yield from flush()
+
+
+def git_mirror(org: str, repo: str) -> Path:
+    d = SCAN_HOME / "repos" / f"{repo}.git"
+    git = ["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
+    if d.exists():
+        run([*git, "-C", str(d), "fetch", "--prune", "--quiet"], timeout=1800)
+    else:
+        d.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        run([*git, "clone", "--mirror", "--quiet", f"https://github.com/{org}/{repo}.git", str(d)], timeout=1800)
+    return d
+
+
+def scan_git(org: str, repo: str, d: Path, seen: list[str], fp: set[int]) -> tuple[list[dict], list[str]]:
+    """Hits in commits that aren't reachable from `seen`, and the refs' tips now."""
+    tips = sorted(set(run(["git", "-C", str(d), "for-each-ref", "--format=%(objectname)"]).stdout.split()))
+    if not tips:  # an empty repo
+        return [], []
+    known = subprocess.run(["git", "-C", str(d), "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                           input="\n".join(seen) + "\n", capture_output=True, text=True).stdout
+    old = [ln.split()[0] for ln in known.splitlines() if ln.endswith(" commit")]
+    hits = []
+    proc = subprocess.Popen(["git", "-C", str(d), "log", "--all", "--no-merges", "-p", "--unified=0", "--no-color",
+                             "--no-ext-diff", "--no-renames", "--format=%x00%H%n%B", "--not", *old],
+                            stdout=subprocess.PIPE, text=True, errors="replace")
+    assert proc.stdout is not None
+    for sha, path, text in parse_log(proc.stdout):
+        n = matches(text, fp)
+        if n >= MIN_MATCHES:
+            hits.append({"where": "commit", "repo": repo, "ref": sha[:12], "path": path, "matches": n,
+                         "url": f"https://github.com/{org}/{repo}/commit/{sha}"})
+    if proc.wait() != 0:
+        raise LabError(f"git log failed in {repo}")
+    return hits, tips
+
+
+def gh_pages(path: str) -> list:
+    r = run(["gh", "api", "--paginate", "--slurp", path], check=False, timeout=300)
+    if r.returncode != 0:
+        raise LabError((r.stderr or "gh failed").strip()[:200])
+    return [x for page in json.loads(r.stdout or "[]") for x in (page if isinstance(page, list) else [])]
+
+
+def scan_github(org: str, repo: str, since: str | None, fp: set[int]) -> list[dict]:
+    q = f"&since={since}" if since else ""
+    hits = []
+    for kind, path in (("issue or PR", f"repos/{org}/{repo}/issues?state=all&per_page=100{q}"),
+                       ("comment", f"repos/{org}/{repo}/issues/comments?per_page=100{q}"),
+                       ("review comment", f"repos/{org}/{repo}/pulls/comments?per_page=100{q}")):
+        for it in gh_pages(path):
+            n = matches(f"{it.get('title') or ''}\n{it.get('body') or ''}", fp)
+            if n >= MIN_MATCHES:
+                hits.append({"where": kind, "repo": repo, "ref": str(it.get("number") or it.get("id")),
+                             "path": None, "matches": n, "url": it.get("html_url")})
+    return hits
+
+
+def scan(now: float | None = None) -> dict:
+    """One pass of the scanner; returns its report (also in $LAB_HOME/scan)."""
+    now = time.time() if now is None else now
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    files = read_library()
+    key = fingerprint_key(files)
+    SCAN_HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
+    state_path, hits_path = SCAN_HOME / "state.json", SCAN_HOME / "hits.json"
+    try:
+        state = json.loads(state_path.read_text())
+    except (OSError, ValueError):
+        state = {}
+    if key is None:
+        report = {"enabled": False, "last": stamp, "hits": [], "errors": []}
+        write_atomic(SCAN_HOME / "report.json", json.dumps(report).encode())
+        return report
+    if state.get("key") != key:  # different files to look for: check everything again
+        state = {"key": key, "repos": {}}
+    fp = fingerprints(files)
+    org = json.loads((LAB_HOME / "config.json").read_text())["org"]
+    try:
+        hits = json.loads(hits_path.read_text())
+    except (OSError, ValueError):
+        hits = []
+    errors = []
+    for r in gh_pages(f"orgs/{org}/repos?per_page=100"):
+        repo = str(r.get("name") or "")
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", repo):
+            continue
+        st = state["repos"].setdefault(repo, {})
+        try:
+            new, st["tips"] = scan_git(org, repo, git_mirror(org, repo), st.get("tips", []), fp)
+            new += scan_github(org, repo, st.get("since"), fp)
+            st["since"] = stamp
+        except (LabError, OSError, ValueError, subprocess.SubprocessError) as e:
+            errors.append(f"{repo}: {str(e)[:200]}")
+            continue
+        for h in new:
+            h["found"] = stamp
+            hits = [x for x in hits if (x.get("url"), x.get("path")) != (h["url"], h["path"])] + [h]
+    hits = hits[-KEEP_HITS:]
+    state["last"] = stamp
+    write_atomic(hits_path, json.dumps(hits).encode())
+    write_atomic(state_path, json.dumps(state).encode())
+    report = {"enabled": True, "last": stamp, "hits": hits, "errors": errors}
+    write_atomic(SCAN_HOME / "report.json", json.dumps(report).encode())
+    return report
+
+
+def scan_due(now: float) -> bool:
+    if fingerprint_key(read_library()) is None:
+        return False
+    try:
+        st = json.loads((SCAN_HOME / "state.json").read_text())
+        last = calendar.timegm(time.strptime(st["last"], "%Y-%m-%dT%H:%M:%SZ"))
+    except (OSError, ValueError, KeyError):
+        return True
+    return now - last >= SCAN_EVERY or st.get("key") != fingerprint_key(read_library())
+
+
+def last_report() -> dict | None:
+    try:
+        return json.loads((SCAN_HOME / "report.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def cmd_scan(args: argparse.Namespace) -> None:
+    if args.clear:
+        (SCAN_HOME / "hits.json").unlink(missing_ok=True)
+        rep = last_report()
+        if rep:
+            rep["hits"] = []
+            write_atomic(SCAN_HOME / "report.json", json.dumps(rep).encode())
+        print("cleared the scanner's findings")
+        return
+    rep = scan()
+    if not rep["enabled"]:
+        print("nothing to look for: the library has no files of your own (only open ones)")
+        return
+    for h in rep["hits"]:
+        print(f"{h['found']}  {h['repo']} {h['where']} {h['ref']}{' ' + h['path'] if h.get('path') else ''}"
+              f"  {h['matches']} matching runs  {h['url']}")
+    for e in rep["errors"]:
+        print(f"lab: {e}", file=sys.stderr)
+    print(f"{len(rep['hits'])} finding(s)" + (", errors above" if rep["errors"] else ""))
+    return False if rep["errors"] else None
+
+
 # --- the control plane's Lab tab -----------------------------------------------------
 
 WB_HOME = Path(os.environ.get("WB_HOME", Path.home() / ".local/share/boopernet-workbench"))
@@ -475,6 +866,12 @@ def cmd_sync(args: argparse.Namespace) -> None:
         write_atomic(lab_dir / "github.json", json.dumps(github_activity()).encode())
     except (LabError, OSError, ValueError, subprocess.TimeoutExpired) as e:
         status["github_error"] = str(e)[:200]
+    if scan_due(time.time()):
+        try:
+            scan()
+        except (LabError, OSError, ValueError, subprocess.SubprocessError) as e:
+            status["scan_error"] = str(e)[:200]
+    status["leaks"] = last_report()
     status["vm"] = "Running"
     status["synced"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     write_atomic(lab_dir / "status.json", json.dumps(status).encode())
@@ -720,6 +1117,14 @@ def main(argv: list[str] | None = None) -> None:
     li.add_argument("set", nargs="*", metavar="KEY=PERCENT")
     sub.add_parser("unlock", help="clear the gateway's kill-switch lock")
     sub.add_parser("probe", help="check the gateway and runs from a real lab container")
+    lb = sub.add_parser("library", help="reference files runs can read at /library")
+    lb.add_argument("action", nargs="?", choices=("list", "add", "remove", "push"))
+    lb.add_argument("file", nargs="?", help="add: the file; remove: its name in the library")
+    lb.add_argument("--open", metavar="LICENSE", help="openly licensed, e.g. CC-BY-4.0 (not scanned for)")
+    lb.add_argument("--title", help="what it is, for the runs")
+    lb.add_argument("--name", help="its name in the library (default: the file's)")
+    sc = sub.add_parser("scan", help="look for the library's text in the lab's GitHub org")
+    sc.add_argument("--clear", action="store_true", help="forget the findings so far")
     sy = sub.add_parser("sync", help="copy status, logs and activity for the control plane")
     sy.add_argument("--install", action="store_true", help="run it every minute (LaunchAgent)")
     args = p.parse_args(argv)

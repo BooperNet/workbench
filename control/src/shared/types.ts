@@ -607,6 +607,14 @@ export interface LabWallHit { ts: Iso; host: string; path?: string; why?: string
 
 export interface LabService { name: string; image: string; state: string; status: string; url?: string }
 
+/** A reference file in the lab's library (`bin/lab library`): the user's, not the agents'. */
+export interface LabLibraryFile { name: string; title?: string; license: string; open: boolean; bytes: number }
+
+/** Text from the library's non-open files that `bin/lab scan` found in the lab's org. */
+export interface LabLeak {
+  where: string; repo: string; ref: string; path?: string; matches: number; url: string; found?: Iso;
+}
+
 /** Something the lab asks of the user: a label on an open issue (lab/run-prompt.md). */
 export interface LabAsk {
   kind: "weekend-summary" | "user-blocker" | "user-test";
@@ -653,6 +661,9 @@ export interface LabView {
   runs: LabRun[];
   walls: LabWallHit[];
   services: LabService[];
+  library: LabLibraryFile[];
+  /** The leak scanner on the Mac; absent until it has run. */
+  leaks?: { enabled: boolean; last?: Iso; hits: LabLeak[] };
   org?: string;
   activity: LabActivity[];
   asks: LabAsk[];

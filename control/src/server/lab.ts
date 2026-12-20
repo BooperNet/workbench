@@ -9,7 +9,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { LabActivity, LabAsk, LabLimits, LabRequest, LabRun, LabService, LabView, LabWallHit, RunEvent } from "../shared/types.ts";
+import type { LabActivity, LabAsk, LabLibraryFile, LabLimits, LabRequest, LabRun, LabService, LabView, LabWallHit, RunEvent } from "../shared/types.ts";
 import { CommandError } from "./exec.ts";
 import { parseStream, readJson } from "./state.ts";
 
@@ -42,7 +42,10 @@ interface Status {
   runs?: { name?: string; state?: string; summary?: Record<string, unknown> }[];
   walls?: Record<string, unknown>[];
   services?: Record<string, unknown>[];
+  library?: Record<string, unknown>[];
+  leaks?: { enabled?: boolean; last?: string; hits?: Record<string, unknown>[]; errors?: unknown[] } | null;
   github_error?: string;
+  scan_error?: string;
 }
 
 const str = (v: unknown, max = 300): string | undefined =>
@@ -103,7 +106,7 @@ export class Lab {
       join(this.dir, "github.json"), undefined);
     const errors: string[] = [];
     if (!s || s.version !== 1) {
-      return { stale: true, vm: "unknown", state: "unknown", runs: [], walls: [], services: [], activity: [], asks: [],
+      return { stale: true, vm: "unknown", state: "unknown", runs: [], walls: [], services: [], library: [], activity: [], asks: [],
         repos: [], requests: this.requests(),
         errors: ["No lab status yet. On the Mac, run `bin/lab sync --install` in workbench/."] };
     }
@@ -111,6 +114,11 @@ export class Lab {
     const stale = !synced || this.now() - Date.parse(synced) > STALE_MS;
     if (stale) errors.push("The lab's status is out of date: is `bin/lab sync` running on the Mac?");
     if (s.github_error) errors.push(`GitHub activity: ${s.github_error.slice(0, 200)}`);
+    if (s.scan_error) errors.push(`Leak scanner: ${s.scan_error.slice(0, 200)}`);
+    for (const e of (s.leaks?.errors ?? []).slice(0, 5)) {
+      const t = str(e, 200);
+      if (t) errors.push(`Leak scanner: ${t}`);
+    }
     const vm = str(s.vm, 40) ?? "unknown";
     const state: LabView["state"] = vm !== "Running" ? "vm-down" : s.locked ? "locked"
       : s.stopped ? "stopped" : s.at_ceiling_recently ? "ceiling"
@@ -154,6 +162,19 @@ export class Lab {
       const url = this.githubUrl(r.url, org), name = str(r.name, 100);
       return url && name ? [{ name, url, updated: str(r.updated, 40) }] : [];
     });
+    const library: LabLibraryFile[] = (s.library ?? []).flatMap((f) => {
+      const name = str(f.name, 100);
+      return name ? [{ name, title: str(f.title, 200), license: str(f.license, 60) ?? "", open: f.open === true,
+        bytes: num(f.bytes) ?? 0 }] : [];
+    });
+    const leaks: LabView["leaks"] = s.leaks ? {
+      enabled: s.leaks.enabled === true, last: str(s.leaks.last, 40),
+      hits: (s.leaks.hits ?? []).flatMap((h) => {
+        const url = this.githubUrl(h.url, org), repo = str(h.repo, 100), ref = str(h.ref, 40), n = num(h.matches);
+        return url && repo && ref && n !== undefined ? [{ where: str(h.where, 40) ?? "", repo, ref,
+          path: str(h.path, 300), matches: n, url, found: str(h.found, 40) }] : [];
+      }).reverse(),
+    } : undefined;
     const w = s.usage?.windows ?? {};
     return {
       synced, stale, vm, state, gateway: str(s.gateway, 20), maxRuns: num(s.max_runs),
@@ -168,7 +189,7 @@ export class Lab {
       } : undefined,
       usage: s.usage ? { ts: str(s.usage.ts, 40), readable: s.usage.readable === true,
         five_hour: num(w.five_hour), seven_day: num(w.seven_day) } : undefined,
-      runs, walls, services, org, activity, asks, repos, requests: this.requests(), errors,
+      runs, walls, services, library, leaks, org, activity, asks, repos, requests: this.requests(), errors,
     };
   }
 
