@@ -123,6 +123,21 @@ describe("lab view", () => {
     expect(v.repos.map((r) => r.name)).toEqual(["a"]);
   });
 
+  it("reads the library and the leak scanner's findings, linking only into the org", () => {
+    const v = setup(status({
+      library: [{ name: "phb.pdf", title: "PHB", license: "own copy", open: false, bytes: 1000 }, { title: "no name" }],
+      leaks: { enabled: true, last: "2026-12-11T11:00:00Z", errors: ["tabletop: fetch failed"], hits: [
+        { where: "commit", repo: "tabletop", ref: "abc", path: "x.json", matches: 4, url: "https://github.com/BooperLab/tabletop/commit/abc" },
+        { where: "issue or PR", repo: "tabletop", ref: "7", matches: 5, url: "https://evil.example/x" }] },
+      scan_error: "gh failed",
+    }), { org: "BooperLab" }).lab.view();
+    expect(v.library).toEqual([{ name: "phb.pdf", title: "PHB", license: "own copy", open: false, bytes: 1000 }]);
+    expect(v.leaks?.enabled).toBe(true);
+    expect(v.leaks?.hits.map((h) => [h.ref, h.path])).toEqual([["abc", "x.json"]]);
+    expect(v.errors).toEqual(expect.arrayContaining(["Leak scanner: gh failed", "Leak scanner: tabletop: fetch failed"]));
+    expect(setup(status()).lab.view()).toMatchObject({ library: [], leaks: undefined });
+  });
+
   it("trims long agent text", () => {
     const v = setup(status({ runs: [{ name: RUN, state: "finished", summary: { result: "x".repeat(5000) } }] })).lab.view();
     expect(v.runs[0]!.summary!.result!.length).toBe(4000);

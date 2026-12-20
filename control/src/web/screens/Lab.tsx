@@ -156,6 +156,8 @@ export function Lab() {
 
       {view && <WaitingOnYou asks={view.asks} />}
 
+      {view?.leaks && view.leaks.hits.length > 0 && <Leaks leaks={view.leaks} />}
+
       <Section title="Running now" count={running.length}>
         {running.length === 0 ? <Empty>{view ? "No run is going." : "Loading…"}</Empty> : (
           <div className="grid">{running.map((r) => <RunCard key={r.name} r={r} />)}</div>
@@ -198,6 +200,27 @@ export function Lab() {
         )}
       </Section>
 
+      <Section title="Library" count={view?.library.length}>
+        {!view || view.library.length === 0 ? <Empty>{view ? "No reference files. On the Mac: bin/lab library add FILE." : "Loading…"}</Empty> : (
+          <ul className="plain tiny">
+            {view.library.map((f) => (
+              <li key={f.name} className="row gap-s">
+                <span className="mono ellipsis grow">{f.name}</span>
+                {f.title && <span className="muted ellipsis">{f.title}</span>}
+                <Pill tone={f.open ? "ok" : "neutral"}>{f.open ? f.license : "own copy"}</Pill>
+                <span className="muted nowrap">{(f.bytes / 1e6).toFixed(1)} MB</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className="fine">
+          Runs read these at /library and can't change them.{" "}
+          {view?.leaks?.enabled
+            ? <>The leak scanner checks the lab's GitHub for your own copies' text every hour{view.leaks.last ? `, last ${relTime(view.leaks.last)}` : ""}.</>
+            : "The leak scanner starts when the library has a file of your own."}
+        </p>
+      </Section>
+
       <Section title="Walls hit" count={view?.walls.length}>
         {!view || view.walls.length === 0 ? <Empty>{view ? "The gateway hasn't refused anything." : "Loading…"}</Empty> : (
           <ul className="plain tiny">
@@ -215,6 +238,26 @@ export function Lab() {
 
       <FinishedRuns runs={finished} loaded={!!view} />
     </div>
+  );
+}
+
+/** Library text the scanner found in the lab's GitHub. */
+function Leaks({ leaks }: { leaks: NonNullable<LabView["leaks"]> }) {
+  return (
+    <Section title="Library text on GitHub" count={leaks.hits.length}>
+      <ul className="plain tiny">
+        {leaks.hits.slice(0, 20).map((h) => (
+          <li key={`${h.url} ${h.path ?? ""}`} className="row gap-s">
+            <Pill tone="danger">{h.matches} matches</Pill>
+            <a href={h.url} target="_blank" rel="noreferrer noopener" className="grow ellipsis">
+              <span className="muted mono">{h.repo} {h.where} {h.ref}</span>{h.path && <> <span className="mono" title="Named by the lab's agents">{h.path}</span></>}
+            </a>
+            {h.found && <span className="muted nowrap">{relTime(h.found)}</span>}
+          </li>
+        ))}
+      </ul>
+      <p className="fine">Long passages from your own copies in the library. The repos are private, so nothing is public, but the text should go: remove it (and rewrite history if it matters), then run <span className="mono">bin/lab scan --clear</span>.</p>
+    </Section>
   );
 }
 

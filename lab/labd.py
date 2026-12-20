@@ -8,6 +8,8 @@ minutes, and from `bin/lab` on the Mac through `limactl shell`. It owns:
   /etc/lab/charter.md    the user's charter        (`bin/lab charter`)
   /etc/lab/note.md       the user's current note   (`bin/lab note`)
   /etc/lab/stopped       exists while the lab is stopped (`bin/lab stop`)
+  /var/lib/lab-library/  the user's library: reference files runs can read
+                         at /library but never change (`bin/lab library`)
   /var/lib/lab/          the gateway's CA and log, and finished runs' logs
   root Podman            the gateway container `lab-gw` and its secrets
                          lab_github_app_key and lab_claude_token
@@ -46,6 +48,9 @@ SECRET_CLAUDE = "lab_claude_token"
 GITHUB_PH = "wb-placeholder-github"
 CLAUDE_PH = "wb-placeholder-claude_code"
 INGRESS_PORT = 8480
+# Reference files from the user (rulebooks and the like), with index.json.
+# Root's, readable by `lab`; runs get it read-only at /library.
+LIBRARY = Path("/var/lib/lab-library")
 
 ALLOW = [
     # Claude Code
@@ -75,6 +80,10 @@ ALLOW = [
     "download.geofabrik.de", "osmdata.openstreetmap.de", "naciscdn.org",
     "elevation-tiles-prod.s3.amazonaws.com", "elevation-tiles-prod.s3.us-east-1.amazonaws.com",
     "cache.kartverket.no", "protomaps.github.io", "nvdbapiles.atlas.vegvesen.no",
+    # Openly licensed game data and art for the tabletop engine: Open5e's
+    # read-only API (SRD 5.2 among others, as JSON) and game-icons.net's
+    # CC-BY icons. Neither takes uploads.
+    "api.open5e.com", "game-icons.net",
 ]
 
 
@@ -294,6 +303,43 @@ def harvest() -> None:
         log(f"collected {name}")
 
 
+def library_index() -> list[dict]:
+    """The library's files, as `bin/lab library` described them."""
+    try:
+        doc = json.loads((LIBRARY / "index.json").read_text())
+    except (OSError, ValueError):
+        return []
+    files = doc.get("files") if isinstance(doc, dict) else None
+    return [f for f in files or [] if isinstance(f, dict) and isinstance(f.get("name"), str)]
+
+
+def library_prompt(files: list[dict]) -> str:
+    if not files:
+        return ""
+    lines = []
+    for f in files:
+        what = f"`/library/{f['name']}`"
+        if f.get("text"):
+            what += f" (text: `/library/{f['text']}`)"
+        title = f" {f['title']}." if f.get("title") else ""
+        lic = (f"Openly licensed ({f['license']})." if f.get("open")
+               else "The user's own copy, for private use.")
+        lines.append(f"- {what}:{title} {lic}")
+    return ("\n\n# The user's library\n\n"
+            "Reference files the user gave the lab, read-only at /library:\n\n"
+            + "\n".join(lines) + "\n\n"
+            "Read them freely and turn what they say into mechanics, data and code. "
+            "Files that aren't openly licensed are the user's own copies: never put "
+            "their text, or long passages close to it, into a repo, issue, pull "
+            "request, comment, commit message or log. Short names and numbers are "
+            "fine. The user can show the full text in their own running app, loaded "
+            "from the library at runtime, never from a repo: containers you start "
+            f"with Podman mount it from `{LIBRARY}` (read-only). Openly licensed files can "
+            "be used as their licence allows, with the attribution it asks for. A "
+            "scanner outside the lab compares the lab's GitHub content with the "
+            "library and reports long matches to the user.")
+
+
 def prompt(cfg: dict) -> str:
     base = (SRC / "lab" / "run-prompt.md").read_text()
     charter = (ETC / "charter.md").read_text() if (ETC / "charter.md").exists() else \
@@ -305,6 +351,7 @@ def prompt(cfg: dict) -> str:
                 .replace("{max_runs}", str(cfg["max_runs"]))
                 .replace("{ingress}", str(INGRESS_PORT))
             + "\n\n# The charter\n\n" + charter.strip()
+            + library_prompt(library_index())
             + ("\n\n# The user's current note\n\n" + note if note else ""))
 
 
@@ -340,6 +387,8 @@ def run_args(cfg: dict, name: str, interactive: bool = False, probe: bool = Fals
             "--tmpfs", "/home/agent:size=1g,U",
             "-v", f"{PUBLIC_CA}:/etc/workbench/gateway-ca.pem:ro",
             "-v", f"/run/user/{uid}/podman/podman.sock:/run/podman/podman.sock"]
+    if LIBRARY.is_dir():
+        args += ["-v", f"{LIBRARY}:/library:ro"]
     if interactive:
         args += ["-it", "--rm"]
     elif probe:
@@ -967,6 +1016,8 @@ def cmd_export(_: argparse.Namespace) -> None:
         "usage": usage and {"ts": usage.get("ts"), "readable": usage.get("readable"),
                             "windows": usage.get("windows")},
         "runs": runs, "walls": walls, "services": services,
+        "library": [{k: f.get(k) for k in ("name", "title", "license", "open", "bytes")}
+                    for f in library_index()],
     }))
 
 

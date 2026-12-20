@@ -637,3 +637,142 @@ class Sync(unittest.TestCase):
             self.assertTrue(results[good]["ok"])
             self.assertFalse(results[bad]["ok"])
             self.assertEqual(list((lab_dir / "requests").glob("*.json")), [])
+
+
+BOOK = ("The ancient wyrm coils around the burning tower while the party argues "
+        "about whether the lever opens the portcullis or floods the lower vault, "
+        "and every minute they wait the cultists below finish another verse of the ritual "
+        "that will wake the drowned god beneath the harbour of the city.")
+SHARED = ("Each creature in a twenty foot radius sphere centered on that point must make "
+          "a Dexterity saving throw taking eight d six fire damage on a failed save or half "
+          "as much damage on a successful one and flammable objects in the area ignite.")
+
+
+class Library(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        home = Path(self.d.name)
+        self.patches = [mock.patch.object(lab, "LAB_HOME", home),
+                        mock.patch.object(lab, "LIBRARY", home / "library"),
+                        mock.patch.object(lab, "SCAN_HOME", home / "scan"),
+                        mock.patch.object(lab, "require_running"),
+                        mock.patch.object(lab, "vm_library_put"),
+                        mock.patch.object(lab, "vm_library_remove")]
+        for p in self.patches:
+            p.start()
+        (home / "config.json").write_text('{"org": "BooperLab"}')
+        self.home = home
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.d.cleanup()
+
+    def add(self, name, text, **kw):
+        src = self.home / f"src-{name}"
+        src.write_text(text)
+        args = SimpleNamespace(action="add", file=str(src), name=name, title=None, open=None)
+        for k, v in kw.items():
+            setattr(args, k, v)
+        lab.cmd_library(args)
+
+    def test_add_list_remove(self):
+        self.add("book.md", BOOK + " " + SHARED, title="My book")
+        self.add("srd.md", SHARED, open="CC-BY-4.0")
+        files = lab.read_library()
+        self.assertEqual([(f["name"], f["open"], f["license"]) for f in files],
+                         [("book.md", False, "own copy"), ("srd.md", True, "CC-BY-4.0")])
+        self.assertEqual(lab.vm_library_put.call_args.args[0], "index.json")
+        lab.cmd_library(SimpleNamespace(action="remove", file="srd.md"))
+        self.assertEqual([f["name"] for f in lab.read_library()], ["book.md"])
+        self.assertFalse((self.home / "library" / "srd.md").exists())
+        lab.vm_library_remove.assert_called_with(["srd.md"])
+
+    def test_names_are_checked(self):
+        for bad in ("../x", ".hidden", "index.json", "a b", "x.new"):
+            with self.assertRaises(lab.LabError, msg=bad):
+                lab.cmd_library(SimpleNamespace(action="add", file=__file__, name=bad, title=None, open=None))
+        self.assertEqual(lab.read_library(), [])
+
+    def test_pdfs_need_pdftotext(self):
+        with mock.patch.object(lab, "run", side_effect=FileNotFoundError):
+            with self.assertRaisesRegex(lab.LabError, "poppler"):
+                self.add("book.pdf", "%PDF-1.7")
+
+    def test_fingerprints_leave_out_open_text(self):
+        self.add("srd.md", SHARED, open="CC-BY-4.0")
+        self.assertIsNone(lab.fingerprint_key(lab.read_library()))  # nothing of the user's own
+        self.add("book.md", BOOK + " " + SHARED)
+        fp = lab.fingerprints(lab.read_library())
+        self.assertEqual(lab.matches(SHARED, fp), 0)
+        # Case, punctuation, line breaks and hyphenation don't hide a copy.
+        copied = BOOK.upper().replace(" the ", "\n the ").replace("portcullis", "port-\ncullis")
+        self.assertGreaterEqual(lab.matches(f'{{"description": "{copied}"}}', fp), lab.MIN_MATCHES)
+        self.assertLess(lab.matches(" ".join(BOOK.split()[:13]), fp), lab.MIN_MATCHES)
+        self.assertEqual(lab.fingerprints(lab.read_library()), fp)  # from the cache
+
+    def test_parse_log(self):
+        out = ("\0" + "a" * 40 + "\nAdd rules\n\nlong body\n\n"
+               "diff --git a/data/x.json b/data/x.json\n--- a/data/x.json\n+++ b/data/x.json\n"
+               "@@ -0,0 +1,2 @@\n+one\n+two\n-gone\n"
+               "\0" + "b" * 40 + "\nSecond\n\n")
+        got = list(lab.parse_log(out.splitlines(keepends=True)))
+        self.assertEqual([(s[:1], p) for s, p, _ in got],
+                         [("a", "(commit message)"), ("a", "data/x.json"), ("b", "(commit message)")])
+        self.assertEqual(got[1][2], "one\ntwo")
+
+    def test_scan_reports_issues_and_rescans_when_the_library_changes(self):
+        self.add("book.md", BOOK)
+        issue = {"number": 7, "title": "Rules", "body": BOOK, "html_url": "https://github.com/BooperLab/game/issues/7"}
+        pages = {"orgs/BooperLab/repos?per_page=100": [{"name": "game"}],
+                 "repos/BooperLab/game/issues?state=all&per_page=100": [issue]}
+        seen = []
+
+        def gh(path):
+            seen.append(path)
+            return pages.get(path.split("&since=")[0], [])
+        with mock.patch.object(lab, "gh_pages", side_effect=gh), \
+             mock.patch.object(lab, "git_mirror", return_value=Path("/nonexistent")), \
+             mock.patch.object(lab, "scan_git", return_value=([], ["c" * 40])):
+            rep = lab.scan(now=1_800_000_000)
+            self.assertEqual([(h["where"], h["ref"]) for h in rep["hits"]], [("issue or PR", "7")])
+            self.assertFalse(lab.scan_due(1_800_000_000 + 60))
+            self.assertTrue(lab.scan_due(1_800_000_000 + lab.SCAN_EVERY))
+            lab.scan(now=1_800_000_100)
+            self.assertIn("&since=", seen[-1])
+            self.assertEqual(len(lab.last_report()["hits"]), 1)  # the same finding once
+            self.add("other.md", SHARED)
+            self.assertTrue(lab.scan_due(1_800_000_200))
+            lab.scan(now=1_800_000_200)
+            self.assertNotIn("&since=", seen[-1])  # new text to look for: everything again
+        lab.cmd_scan(SimpleNamespace(clear=True))
+        self.assertEqual(lab.last_report()["hits"], [])
+
+
+class LabdLibrary(unittest.TestCase):
+    def test_runs_mount_the_library_read_only_when_there_is_one(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(labd, "lab_uid", return_value=1000):
+            with mock.patch.object(labd, "LIBRARY", Path(d) / "missing"):
+                self.assertNotIn("/library", " ".join(labd.run_args(CFG, "lab-run-x")))
+            with mock.patch.object(labd, "LIBRARY", Path(d)):
+                args = labd.run_args(CFG, "lab-run-x")
+        self.assertIn(f"{d}:/library:ro", args)
+        self.assertEqual(args[-1], labd.RUN_IMAGE)
+
+    def test_prompt_lists_the_library_and_its_rules(self):
+        self.assertEqual(labd.library_prompt([]), "")
+        text = labd.library_prompt([
+            {"name": "phb.pdf", "text": "phb.pdf.txt", "title": "Player's Handbook", "open": False},
+            {"name": "srd.pdf", "text": "srd.pdf.txt", "open": True, "license": "CC-BY-4.0"}])
+        self.assertIn("`/library/phb.pdf` (text: `/library/phb.pdf.txt`): Player's Handbook. The user's own copy", text)
+        self.assertIn("Openly licensed (CC-BY-4.0)", text)
+        self.assertIn("never put their text", text)
+        self.assertIn("/var/lib/lab-library", text)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(labd, "LIBRARY", Path(d)):
+            self.assertEqual(labd.library_index(), [])
+            (Path(d) / "index.json").write_text('{"files": [{"name": "a.md"}, "junk", {"name": 3}]}')
+            self.assertEqual(labd.library_index(), [{"name": "a.md"}])
+
+    def test_open_data_hosts_are_allowed(self):
+        self.assertIn("api.open5e.com", labd.ALLOW)
+        self.assertIn("game-icons.net", labd.ALLOW)

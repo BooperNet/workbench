@@ -94,6 +94,8 @@ change is needed: the `*.boopernet.dev` route and Access app already cover it.
 | `bin/lab logs [RUN]` | Finished runs, or one run's transcript |
 | `bin/lab unlock` | Clears the gateway's kill-switch lock (repeated refusals or leaks) |
 | `bin/lab check` / `probe` | The VM's walls / the gateway and runs, any time |
+| `bin/lab library [add FILE \| remove NAME \| push]` | Reference files for the runs (see "The library") |
+| `bin/lab scan [--clear]` | Looks for the library's text in BooperLab now; `--clear` forgets the findings |
 
 Every tick (`labd.py tick`, as root) saves finished runs' output to
 `/var/lib/lab/runs`, where agents can't change it. It then starts a run if
@@ -108,6 +110,7 @@ The control plane's **Lab** tab (workbench.boopernet.dev, `#/lab`) shows:
 - finished runs with their summaries
 - BooperLab's recent issues and PRs
 - what's deployed
+- the library, and anything the leak scanner found
 - the walls the gateway enforced
 
 It also has Start and Stop.
@@ -121,6 +124,41 @@ that runs every minute (`bin/lab sync --install`):
   `$WB_HOME/lab/requests`. Nothing else is accepted.
 
 The LaunchAgent runs this checkout's `bin/lab`.
+
+## The library
+
+Reference files from the user, such as rulebooks, that runs can read but never
+change.
+
+```sh
+bin/lab library add ~/Downloads/SRD_CC_v5.2.1.pdf --open CC-BY-4.0 --title "SRD 5.2.1"
+bin/lab library add ~/Documents/phb-2024.pdf --title "Player's Handbook (2024)"
+```
+
+- **Where it lives.** The original is `$LAB_HOME/library` on the Mac. The VM
+  copy, `/var/lib/lab-library`, is root's and readable by `lab`. Runs mount it
+  read-only at `/library`, and the agents' own containers mount it from the
+  VM path. `bin/lab library push` rebuilds the VM copy, for example after
+  `lab destroy` and `create`.
+- **Text.** PDFs get a text copy, `NAME.txt`, made with `pdftotext`
+  (`brew install poppler`). A scan without OCR has no text: the runs can't
+  read it, and the scanner can't check for it.
+- **Prompt.** When the library has files, every run's prompt lists them and
+  says that files not marked open are the user's own copies: their text never
+  goes into a repo, issue, PR, comment, commit message or log.
+- **The leak scanner** (`bin/lab scan`, hourly from `bin/lab sync`). It
+  fingerprints the non-open files' text as runs of 12 words, minus the open
+  files' runs (the SRD copies much of the books, and the lab may publish it).
+  It then checks what's new in BooperLab:
+  - every commit on every ref, including pull request refs, from mirrors in
+    `$LAB_HOME/scan`
+  - issues, PRs, comments and review comments
+
+  Three matching runs (about 14 words in a row) count as a finding. Findings
+  show in the Lab tab until `bin/lab scan --clear`. A library change checks
+  everything again. Not checked: releases, wikis, discussions and the
+  deployed apps. The scanner only detects: the repos are private, so a
+  finding is an untidy situation to clean up, not a publication.
 
 ## Walls
 
