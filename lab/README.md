@@ -81,6 +81,12 @@ sidecar. The sidecar checks your login and passes the request to the lab's
 ingress (`host.containers.internal:8480`) with its Host header. No `infra`
 change is needed: the `*.boopernet.dev` route and Access app already cover it.
 
+One of them can be shared with friends. It needs its own Access application
+(infra has one for `lab-tabletop`), its AUD stored with `bin/wb secret
+lab-shared-aud`, and `bin/wb lab-preview on --shared tabletop`. There the
+sidecar accepts whoever that application lets in; every other `lab-` host
+still takes only your login. Run `on` without `--shared` to stop sharing.
+
 ## Running it
 
 | Command | What it does |
