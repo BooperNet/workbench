@@ -263,6 +263,11 @@ class Preview:
             return
         # sidecar
         req = flow.request
+        # cloudflared and the router speak HTTP/1. A request that claims another
+        # version has its host read from the request line, not the Host header.
+        if req.http_version not in ("HTTP/1.0", "HTTP/1.1"):
+            flow.response = http.Response.make(400, b"HTTP/1.1 only.\n", {"content-type": "text/plain"})
+            return
         host = (req.host_header or "").split(":", 1)[0].lower()
         if ctx.options.preview_lab_domain:
             allowed = is_lab_host(host, ctx.options.preview_lab_domain)
@@ -273,8 +278,7 @@ class Preview:
             return
         # An absolute-form request line carries its own host, which would be passed
         # on beside the Host checked here. Forward only the Host header.
-        if req.http_version.startswith("HTTP/1"):
-            req.authority = ""
+        req.authority = ""
         token = req.headers.get("cf-access-jwt-assertion", "")
         try:
             assert self.keys is not None
