@@ -139,7 +139,7 @@ class Tokens(unittest.TestCase):
 class SharedHost(unittest.IsolatedAsyncioTestCase):
     """The lab sidecar with one host that has its own Access application."""
 
-    async def status(self, host, authority="", **claims):
+    async def status(self, host, authority="", version="HTTP/1.1", **claims):
         from mitmproxy.test import taddons, tflow
         addon = preview.Preview()
         addon.keys = preview.Keys("https://x", lambda: {"keys": [jwk(KEY, "k1")]})
@@ -147,6 +147,7 @@ class SharedHost(unittest.IsolatedAsyncioTestCase):
         flow = tflow.tflow()
         flow.request.host_header = host
         flow.request.authority = authority
+        flow.request.http_version = version
         self.flow = flow
         now = int(time.time())
         flow.request.headers["cf-access-jwt-assertion"] = sign(
@@ -169,6 +170,12 @@ class SharedHost(unittest.IsolatedAsyncioTestCase):
                                            authority="lab-bike.boopernet.dev", **friend), 200)
         self.assertEqual(self.flow.request.authority, "")
         self.assertEqual(self.flow.request.headers["host"], "lab-game.boopernet.dev")
+
+    async def test_only_http_1(self):
+        friend = {"email": "friend@example.com", "aud": ["aud-shared"]}
+        for version in ("HTTP/2.0", "HTTP/3", "HTTP/9"):
+            self.assertEqual(await self.status("lab-bike.boopernet.dev", version=version,
+                                               authority="lab-game.boopernet.dev", **friend), 400)
 
     async def test_who_gets_in_where(self):
         game, other = "lab-game.boopernet.dev", "lab-bike.boopernet.dev"
