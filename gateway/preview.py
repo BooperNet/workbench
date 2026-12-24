@@ -271,6 +271,10 @@ class Preview:
         if not allowed:
             flow.response = http.Response.make(404, b"No such preview.\n", {"content-type": "text/plain"})
             return
+        # An absolute-form request line carries its own host, which would be passed
+        # on beside the Host checked here. Forward only the Host header.
+        if req.http_version.startswith("HTTP/1"):
+            req.authority = ""
         token = req.headers.get("cf-access-jwt-assertion", "")
         try:
             assert self.keys is not None
