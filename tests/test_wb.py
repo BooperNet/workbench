@@ -1413,9 +1413,9 @@ class PreviewContainers(unittest.TestCase):
 class LabPreview(PreviewContainers):
     """wb lab-preview: the autonomous lab's one sidecar."""
 
-    def lab(self, state):
+    def lab(self, state, shared=None):
         with mock.patch.object(wb, "load_config", return_value=CFG), redirect_stdout(io.StringIO()):
-            wb.cmd_lab_preview(SimpleNamespace(state=state))
+            wb.cmd_lab_preview(SimpleNamespace(state=state, shared=shared))
 
     def test_on(self):
         self.lab("on")
@@ -1430,10 +1430,21 @@ class LabPreview(PreviewContainers):
         self.assertFalse(any(a.startswith("preview_host=") for a in side))
         self.assertFalse(any("wb_claude" in a or "github" in a for a in side))
 
-    def test_on_again_keeps_it(self):
+    def test_on_again_makes_it_anew(self):
         self.containers.update({wb.LAB_PREVIEW: "running", "wb-preview-router": "running"})
         self.lab("on")
-        self.assertEqual(self.runs(wb.LAB_PREVIEW), [])
+        [side] = self.runs(wb.LAB_PREVIEW)
+        self.assertFalse(any("shared" in a for a in side))
+
+    def test_shared_host(self):
+        self.lab("on", "tabletop")
+        [side] = self.runs(wb.LAB_PREVIEW)
+        self.assertIn("preview_shared_host=lab-tabletop.boopernet.dev", side)
+        self.assertIn(f"{wb.SECRET_LAB_SHARED_AUD},target=shared_aud,uid=1000,mode=0400", side)
+
+    def test_shared_name_is_one_label(self):
+        with self.assertRaisesRegex(wb.WbError, "--shared"):
+            self.lab("on", "a.b")
 
     def test_off(self):
         self.containers[wb.LAB_PREVIEW] = "running"

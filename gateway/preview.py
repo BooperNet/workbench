@@ -30,6 +30,11 @@ a workbench's network except through its own sidecar:
   (cookies for the user's other services). The lab's sidecar also sets
   ``X-Lab-User``, an opaque ID of the signed-in user, so lab apps can tell
   users apart without seeing their email.
+
+  One lab host can be **shared** (``preview_shared_host``): it has its own
+  Access application, whose policy says who may open it, so there the sidecar
+  checks that application's audience and no email list. Every other host
+  still needs the previews application's token and an email on the list.
 """
 
 from __future__ import annotations
@@ -148,7 +153,7 @@ class Keys:
         return self._keys.get(kid)
 
 
-def verify(token: str, keys: Keys, issuer: str, audience: str, emails: set[str],
+def verify(token: str, keys: Keys, issuer: str, audience: str, emails: set[str] | None,
            now: float) -> str:
     """The signed-in user's email, if the Access token is valid for this app."""
     from cryptography.exceptions import InvalidSignature
@@ -182,7 +187,7 @@ def verify(token: str, keys: Keys, issuer: str, audience: str, emails: set[str],
     if not isinstance(nbf, (int, float)) or nbf - LEEWAY > now:
         raise AuthError("not yet valid")
     email = str(body.get("email") or "").lower()
-    if not email or email not in emails:
+    if not email or (emails is not None and email not in emails):
         raise AuthError("email not allowed")
     return email
 
@@ -202,6 +207,7 @@ class Preview:
         self.keys: Keys | None = None
         self.audience = ""
         self.emails: set[str] = set()
+        self.shared_audience = ""
 
     def load(self, loader: Any) -> None:
         loader.add_option("preview_role", str, "", "router or sidecar")
@@ -209,6 +215,9 @@ class Preview:
         loader.add_option("preview_host", str, "", "sidecar: its own host name")
         loader.add_option("preview_lab_domain", str, "",
                           "lab sidecar: accept every lab-<name>.<this domain> host instead")
+        loader.add_option("preview_shared_host", str, "",
+                          "lab sidecar: the host with its own Access application")
+        loader.add_option("preview_shared_aud_file", str, "/run/secrets/shared_aud", "lab sidecar")
         loader.add_option("preview_team", str, "", "sidecar: the Access team domain")
         loader.add_option("preview_aud_file", str, "/run/secrets/access_aud", "sidecar")
         loader.add_option("preview_emails_file", str, "/run/secrets/allowed_emails", "sidecar")
@@ -226,6 +235,12 @@ class Preview:
                                  "and preview_team")
             if o.preview_host and o.preview_lab_domain:
                 raise ValueError("a sidecar has preview_host or preview_lab_domain, not both")
+            if o.preview_shared_host:
+                if not o.preview_lab_domain:
+                    raise ValueError("only the lab sidecar has a shared host")
+                self.shared_audience = read_one(o.preview_shared_aud_file)
+                if not self.shared_audience:
+                    raise ValueError("the shared host's Access AUD must not be empty")
             self.audience = read_one(o.preview_aud_file)
             self.emails = read_list(o.preview_emails_file)
             if not self.audience or not self.emails:
@@ -263,8 +278,11 @@ class Preview:
             now = time.time()
             if kid and not self.keys.known(kid, now):
                 await asyncio.to_thread(self.keys.refresh, now)
+            audience, emails = self.audience, self.emails
+            if ctx.options.preview_shared_host and host == ctx.options.preview_shared_host.lower():
+                audience, emails = self.shared_audience, None
             email = verify(token, self.keys, f"https://{ctx.options.preview_team}",
-                           self.audience, self.emails, now)
+                           audience, emails, now)
         except AuthError as e:
             log.info("preview: refused %s %s: %s", req.method, req.path[:200], e)
             flow.response = http.Response.make(403, b"Sign in through Cloudflare Access.\n",

@@ -2,8 +2,10 @@
 
 import base64
 import json
+import tempfile
 import time
 import unittest
+from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -132,6 +134,44 @@ class Tokens(unittest.TestCase):
         with self.assertLogs("preview", "WARNING"):
             self.keys.refresh(time.time() + 3 * preview.KEYS_RETRY)
         self.assertIsNotNone(self.keys.get("k1"))
+
+
+class SharedHost(unittest.IsolatedAsyncioTestCase):
+    """The lab sidecar with one host that has its own Access application."""
+
+    async def status(self, host, **claims):
+        from mitmproxy.test import taddons, tflow
+        addon = preview.Preview()
+        addon.keys = preview.Keys("https://x", lambda: {"keys": [jwk(KEY, "k1")]})
+        addon.keys.refresh(time.time())
+        flow = tflow.tflow()
+        flow.request.host_header = host
+        now = int(time.time())
+        flow.request.headers["cf-access-jwt-assertion"] = sign(
+            KEY, {"iss": "https://team.example.com", "exp": now + 600, **claims})
+        with tempfile.TemporaryDirectory() as d, taddons.context(addon) as tctx:
+            files = {"aud": AUD, "shared": "aud-shared", "emails": " ".join(EMAILS)}
+            for name, value in files.items():
+                (Path(d) / name).write_text(value)
+            tctx.options.update(preview_role="sidecar", preview_lab_domain="boopernet.dev",
+                                preview_shared_host="lab-game.boopernet.dev",
+                                preview_team="team.example.com",
+                                preview_aud_file=f"{d}/aud", preview_shared_aud_file=f"{d}/shared",
+                                preview_emails_file=f"{d}/emails")
+            await addon.requestheaders(flow)
+        return flow.response.status_code if flow.response else 200
+
+    async def test_who_gets_in_where(self):
+        game, other = "lab-game.boopernet.dev", "lab-bike.boopernet.dev"
+        friend = {"email": "friend@example.com", "aud": ["aud-shared"]}
+        me = {"email": "me@example.com", "aud": [AUD]}
+        self.assertEqual(await self.status(game, **friend), 200)
+        self.assertEqual(await self.status(other, **friend), 403)
+        self.assertEqual(await self.status(other, **{**friend, "aud": [AUD]}), 403)
+        self.assertEqual(await self.status(other, **me), 200)
+        self.assertEqual(await self.status(other, **{**me, "aud": ["aud-shared"]}), 403)
+        self.assertEqual(await self.status(game, **me), 403)  # the other app's token
+        self.assertEqual(await self.status(game, aud=["aud-shared"]), 403)  # no email
 
 
 class UserId(unittest.TestCase):
