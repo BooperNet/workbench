@@ -134,6 +134,14 @@ class Tokens(unittest.TestCase):
         self.assertIsNotNone(self.keys.get("k1"))
 
 
+class UserId(unittest.TestCase):
+    def test_stable_opaque_and_per_user(self):
+        a = preview.user_id("a@example.com")
+        self.assertRegex(a, r"^[0-9a-f]{32}$")
+        self.assertEqual(a, preview.user_id("a@example.com"))
+        self.assertNotEqual(a, preview.user_id("b@example.com"))
+
+
 class Cookies(unittest.TestCase):
     def test_strip_access_cookies(self):
         self.assertEqual(preview.strip_cookies("CF_Authorization=abc; theme=dark; CF_Binding=x"),

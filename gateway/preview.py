@@ -27,13 +27,16 @@ a workbench's network except through its own sidecar:
   the tunnel network gets a 403, and so does the workbench itself. It then
   removes Access's headers and cookies, so code in the workbench never sees
   the user's token, and drops ``Set-Cookie`` headers with a ``Domain``
-  (cookies for the user's other services).
+  (cookies for the user's other services). The lab's sidecar also sets
+  ``X-Lab-User``, an opaque ID of the signed-in user, so lab apps can tell
+  users apart without seeing their email.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import re
@@ -48,6 +51,7 @@ NAME_RE = r"[a-z][a-z0-9-]{0,19}"
 PREFIX = "pv-"
 LAB_PREFIX = "lab-"
 LAB_SIDECAR = "wb-lab-preview"
+USER_HEADER = "x-lab-user"
 SIDECAR_PORT = 8080
 LEEWAY = 60  # seconds of clock skew allowed on exp and nbf
 KEYS_TTL = 3600
@@ -77,6 +81,11 @@ def b64url(s: str) -> bytes:
     if not re.fullmatch(r"[A-Za-z0-9_-]*", s):
         raise AuthError("bad encoding")
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def user_id(email: str) -> str:
+    """A stable ID for the signed-in user that doesn't hand lab code the email."""
+    return hashlib.sha256(f"boopernet-lab-user:{email}".encode()).hexdigest()[:32]
 
 
 def strip_cookies(value: str) -> str:
@@ -254,8 +263,8 @@ class Preview:
             now = time.time()
             if kid and not self.keys.known(kid, now):
                 await asyncio.to_thread(self.keys.refresh, now)
-            verify(token, self.keys, f"https://{ctx.options.preview_team}", self.audience,
-                   self.emails, now)
+            email = verify(token, self.keys, f"https://{ctx.options.preview_team}",
+                           self.audience, self.emails, now)
         except AuthError as e:
             log.info("preview: refused %s %s: %s", req.method, req.path[:200], e)
             flow.response = http.Response.make(403, b"Sign in through Cloudflare Access.\n",
@@ -263,6 +272,10 @@ class Preview:
             return
         for name in [k for k in req.headers if k.lower().startswith("cf-access-")]:
             req.headers.pop(name, None)
+        # Only this proxy says who is signed in. The lab's apps get an opaque ID.
+        req.headers.pop(USER_HEADER, None)
+        if ctx.options.preview_lab_domain:
+            req.headers[USER_HEADER] = user_id(email)
         cookies = [strip_cookies(c) for c in req.headers.get_all("cookie")]
         req.headers.set_all("cookie", [c for c in cookies if c])
         req.headers["x-forwarded-proto"] = "https"
