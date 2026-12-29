@@ -1,7 +1,7 @@
 # Control plane: Fastify API + web client, driving bin/wb through the Podman
 # API socket (podman-remote). Build from the repo root:
 #   podman build -f control/Containerfile -t localhost/boopernet-workbench-control .
-FROM docker.io/library/node:24-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS build
+FROM docker.io/library/node:25-slim@sha256:81db02c4b671288a03915da9534dbd54f96d0e7c24d80ccc54f5b36b2e684370 AS build
 WORKDIR /src
 COPY control/package.json control/package-lock.json ./
 RUN npm ci --ignore-scripts
@@ -11,7 +11,7 @@ RUN npm run build && npm prune --omit=dev
 
 # Debian has no podman-remote package: use the release's static binary,
 # pinned to the Podman machine's version and checked against its shasums.
-FROM docker.io/library/node:24-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS podman
+FROM docker.io/library/node:25-slim@sha256:81db02c4b671288a03915da9534dbd54f96d0e7c24d80ccc54f5b36b2e684370 AS podman
 ARG TARGETARCH
 ARG PODMAN_VERSION=6.2.1
 ADD --checksum=sha256:297c693a58d49fc3e42756b0105ba5dbf302b7d102fc162ef29090bd675491c6 \
@@ -20,7 +20,7 @@ ADD --checksum=sha256:e2cb9cf9e3aa486cda4dea18036ee3c99af7a80a8145d49a16e6ea9c59
     https://github.com/containers/podman/releases/download/v${PODMAN_VERSION}/podman-remote-static-linux_amd64.tar.gz /dl/amd64.tar.gz
 RUN tar -xzf /dl/${TARGETARCH}.tar.gz -C /dl && install -m 0755 /dl/bin/podman-remote-static-linux_${TARGETARCH} /podman
 
-FROM docker.io/library/node:24-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f
+FROM docker.io/library/node:25-slim@sha256:81db02c4b671288a03915da9534dbd54f96d0e7c24d80ccc54f5b36b2e684370
 LABEL dev.boopernet.workbench.image=control
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 ca-certificates \
