@@ -123,13 +123,16 @@ cat >/etc/systemd/user/podman.service.d/50-lab-proxy.conf <<EOF
 Environment=HTTPS_PROXY=http://127.0.0.1:$GATEWAY_PORT HTTP_PROXY=http://127.0.0.1:$GATEWAY_PORT
 Environment=NO_PROXY=localhost,127.0.0.1
 EOF
+# podman-restart starts the lab's deployed services (those with a restart
+# policy) again after the VM restarts or crashes. Runs have none.
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   [ -S "/run/user/$lab_uid/bus" ] && break
   sleep 1
 done
 runuser -u "$LAB_USER" -- env XDG_RUNTIME_DIR="/run/user/$lab_uid" \
   DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$lab_uid/bus" \
-  sh -c 'systemctl --user daemon-reload && systemctl --user enable --now podman.socket' >/dev/null
+  sh -c 'systemctl --user daemon-reload && systemctl --user enable --now podman.socket &&
+    systemctl --user enable podman-restart.service' >/dev/null
 
 # Root-owned state for the gateway and runs (labd.py).
 install -d -m 0755 /etc/lab /usr/local/lib/lab
